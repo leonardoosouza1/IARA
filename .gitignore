@@ -1,0 +1,8 @@
+/target
+**/*.hsaco
+**/*.o
+*.swp
+*.swo
+.env
+.vscode/
+.idea/

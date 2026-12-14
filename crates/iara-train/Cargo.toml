@@ -1,0 +1,15 @@
+[package]
+name = "iara-train"
+description = "Training loop: mixed precision, gradient accumulation, warmup schedule, logging."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-tensor = { path = "../iara-tensor" }
+iara-nn = { path = "../iara-nn" }
+iara-optim = { path = "../iara-optim" }
+iara-data = { path = "../iara-data" }
+iara-ckpt = { path = "../iara-ckpt" }

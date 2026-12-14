@@ -1,0 +1,11 @@
+[package]
+name = "iara-kernels"
+description = "Hand-written HIP kernels: GEMM, attention, layer norm, activations, Adam optimizer."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }

@@ -1,0 +1,12 @@
+[package]
+name = "iara-nn"
+description = "Neural network layers: Linear, LayerNorm, Attention, MoE, Embedding."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-tensor = { path = "../iara-tensor" }
+iara-kernels = { path = "../iara-kernels" }

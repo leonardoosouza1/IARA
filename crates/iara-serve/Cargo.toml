@@ -1,0 +1,13 @@
+[package]
+name = "iara-serve"
+description = "HTTP inference server: load model, generate text, stream tokens."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-tensor = { path = "../iara-tensor" }
+iara-nn = { path = "../iara-nn" }
+iara-ckpt = { path = "../iara-ckpt" }
