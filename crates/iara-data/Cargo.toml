@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 iara-hip = { path = "../iara-hip" }
 iara-tensor = { path = "../iara-tensor" }
+libc = "0.2"
