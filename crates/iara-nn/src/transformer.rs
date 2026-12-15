@@ -21,8 +21,16 @@ pub struct Layout {
     pub n_layers: usize,
     /// Model dimension (embedding / hidden size).
     pub d_model: usize,
-    /// Number of attention heads.
+    /// Number of query attention heads.
     pub n_heads: usize,
+    /// Number of key/value attention heads for GQA.
+    ///
+    /// - `n_kv_heads == n_heads` -> standard MHA (backward compatible).
+    /// - `n_kv_heads == 1` -> Multi-Query Attention (MQA).
+    /// - `1 < n_kv_heads < n_heads` -> Grouped Query Attention (GQA).
+    ///
+    /// Must divide `n_heads` evenly.
+    pub n_kv_heads: usize,
     /// Feed-forward intermediate dimension.
     pub d_ff: usize,
     /// Vocabulary size.
@@ -33,12 +41,20 @@ pub struct Layout {
 
 impl Layout {
     /// Total number of trainable parameters (approximate).
+    ///
+    /// Accounts for GQA: K and V projections use `n_kv_heads` instead of `n_heads`.
     pub fn n_params(&self) -> usize {
         let d = self.d_model;
+        let d_head = d / self.n_heads;
+        let kv_dim = self.n_kv_heads * d_head;
         let v = self.vocab_size;
         let embed = v * d + self.max_seq_len * d; // tok + pos
         let per_layer = {
-            let attn = 3 * d * d + 3 * d + d * d + d; // QKV + out proj (with bias)
+            // Q: [d, d] + bias [d]
+            // K: [kv_dim, d] + bias [kv_dim]
+            // V: [kv_dim, d] + bias [kv_dim]
+            // Out: [d, d] + bias [d]
+            let attn = d * d + d + kv_dim * d + kv_dim + kv_dim * d + kv_dim + d * d + d;
             let mlp = d * self.d_ff + self.d_ff + self.d_ff * d + d; // fc1 + fc2 (with bias)
             let norm = 2 * (d + d); // LN1 + LN2 (weight + bias each)
             attn + mlp + norm
@@ -118,11 +134,14 @@ pub struct TransformerBlock {
 
 impl TransformerBlock {
     /// Create a new pre-LN transformer block with standard MLP (GELU).
+    ///
+    /// `n_kv_heads` controls GQA: set equal to `n_heads` for standard MHA.
     pub fn new_preln(
         name: &str,
         layer_idx: usize,
         d_model: usize,
         n_heads: usize,
+        n_kv_heads: usize,
         d_ff: usize,
         norm_type: NormType,
         eps: f32,
@@ -138,7 +157,7 @@ impl TransformerBlock {
         };
         Self {
             norm1: make_norm("ln1"),
-            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, bias, dtype),
+            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, n_kv_heads, bias, dtype),
             norm2: make_norm("ln2"),
             mlp: MlpBlock::Standard(Mlp::new(
                 &format!("{name}.mlp"),
@@ -153,11 +172,14 @@ impl TransformerBlock {
     }
 
     /// Create a new pre-RMSNorm transformer block with SwiGLU MLP (LLaMA/Qwen style).
+    ///
+    /// `n_kv_heads` controls GQA: set equal to `n_heads` for standard MHA.
     pub fn new_swiglu(
         name: &str,
         layer_idx: usize,
         d_model: usize,
         n_heads: usize,
+        n_kv_heads: usize,
         d_ff: usize,
         eps: f32,
         bias: bool,
@@ -168,7 +190,7 @@ impl TransformerBlock {
         };
         Self {
             norm1: make_norm("ln1"),
-            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, bias, dtype),
+            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, n_kv_heads, bias, dtype),
             norm2: make_norm("ln2"),
             mlp: MlpBlock::Swiglu(SwigluMlp::new(
                 &format!("{name}.mlp"),

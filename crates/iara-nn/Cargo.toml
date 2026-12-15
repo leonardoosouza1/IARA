@@ -6,6 +6,9 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+gpu-tests = []
+
 [dependencies]
 iara-hip = { path = "../iara-hip" }
 iara-tensor = { path = "../iara-tensor" }
