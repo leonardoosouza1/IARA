@@ -23,7 +23,7 @@ impl LayerNorm {
     /// Create a new LayerNorm with ones for weight and zeros for bias.
     pub fn new(name: &str, d_model: usize, eps: f32, dtype: DType) -> Self {
         Self {
-            weight: Param::new(format!("{name}.weight"), &[1, d_model], dtype),
+            weight: Param::ones(format!("{name}.weight"), &[1, d_model], dtype),
             bias: Param::new(format!("{name}.bias"), &[1, d_model], dtype),
             eps,
             d_model,
@@ -87,7 +87,7 @@ impl RmsNorm {
     /// Create a new RMSNorm with ones for weight.
     pub fn new(name: &str, d_model: usize, eps: f32, dtype: DType) -> Self {
         Self {
-            weight: Param::new(format!("{name}.weight"), &[1, d_model], dtype),
+            weight: Param::ones(format!("{name}.weight"), &[1, d_model], dtype),
             eps,
             d_model,
         }

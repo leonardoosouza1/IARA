@@ -4,7 +4,7 @@ use iara_tensor::{DType, Tensor};
 
 /// A named trainable parameter with weight, gradient, and Adam moments (m, v).
 pub struct Param {
-    /// Human-readable name (e.g. "attn.qkv.weight").
+    /// Human-readable name (e.g. "attn.q_proj.weight").
     name: String,
     /// Weight tensor on the device.
     weight: Tensor,
@@ -20,7 +20,6 @@ impl Param {
     /// Create a new parameter with zero-initialized weight, gradient, and moments.
     pub fn new(name: impl Into<String>, shape: &[usize], dtype: DType) -> Self {
         let name = name.into();
-        // All four tensors share the same shape and dtype.
         let weight = Tensor::zeros(shape, dtype)
             .unwrap_or_else(|e| panic!("Param::new({name}): weight alloc failed: {e}"));
         let grad = Tensor::zeros(shape, dtype)
@@ -46,8 +45,24 @@ impl Param {
         Self { name, weight, grad, m, v }
     }
 
+    /// Create a new parameter with ones-initialized weight (for norm layers).
+    pub fn ones(name: impl Into<String>, shape: &[usize], dtype: DType) -> Self {
+        let name = name.into();
+        let n: usize = shape.iter().product();
+        let ones_data = vec![1.0f32; n];
+        let weight = Tensor::from_host_f32(&ones_data, shape)
+            .unwrap_or_else(|e| panic!("Param::ones({name}): weight upload failed: {e}"));
+        let grad = Tensor::zeros(shape, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones({name}): grad alloc failed: {e}"));
+        let m = Tensor::zeros(shape, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones({name}): m alloc failed: {e}"));
+        let v = Tensor::zeros(shape, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones({name}): v alloc failed: {e}"));
+        Self { name, weight, grad, m, v }
+    }
+
     /// Zero out the gradient tensor.
-    pub fn zero_grad(&self) {
+    pub fn zero_grad(&mut self) {
         todo!("zero_grad: fill grad tensor with zeros via iara-hip")
     }
 
@@ -108,8 +123,8 @@ impl Param {
 }
 
 /// Zero the gradient of every parameter in the slice.
-pub fn zero_grads(params: &[&Param]) {
-    for p in params {
+pub fn zero_grads(params: &mut [&mut Param]) {
+    for p in params.iter_mut() {
         p.zero_grad();
     }
 }

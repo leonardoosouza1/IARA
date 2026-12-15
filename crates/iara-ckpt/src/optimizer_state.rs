@@ -42,12 +42,14 @@ pub fn save_optimizer_state(path: &Path, params: &[OptimizerParam]) -> CkptResul
     buf.extend_from_slice(&(params.len() as u64).to_le_bytes());
 
     for p in params {
-        assert_eq!(
-            p.m.len(),
-            p.v.len(),
-            "m and v must have same length for param '{}'",
-            p.name
-        );
+        if p.m.len() != p.v.len() {
+            return Err(CkptError::InvalidFormat(format!(
+                "m and v have different lengths ({} vs {}) for param '{}'",
+                p.m.len(),
+                p.v.len(),
+                p.name
+            )));
+        }
 
         let name_bytes = p.name.as_bytes();
         buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
@@ -108,14 +110,19 @@ pub fn load_optimizer_state(path: &Path) -> CkptResult<Vec<OptimizerParam>> {
         let num_elements = u64::from_le_bytes(ne_bytes.try_into().unwrap()) as usize;
 
         // First moment (m).
-        let m_bytes = read_chunk(&data, &mut pos, num_elements * 4)?;
+        let byte_len = num_elements.checked_mul(4).ok_or_else(|| {
+            CkptError::InvalidFormat(format!(
+                "overflow computing byte length for param '{name}' ({num_elements} elements)"
+            ))
+        })?;
+        let m_bytes = read_chunk(&data, &mut pos, byte_len)?;
         let m: Vec<f32> = m_bytes
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
         // Second moment (v).
-        let v_bytes = read_chunk(&data, &mut pos, num_elements * 4)?;
+        let v_bytes = read_chunk(&data, &mut pos, byte_len)?;
         let v: Vec<f32> = v_bytes
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

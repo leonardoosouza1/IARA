@@ -362,7 +362,14 @@ pub unsafe fn qr_f32(
 
         let work2 = if lwork2 > lwork {
             let _ = hip_free(work);
-            hip_malloc::<f32>(lwork2.max(1) as usize)?
+            match hip_malloc::<f32>(lwork2.max(1) as usize) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = hip_free(tau);
+                    let _ = hip_free(dev_info);
+                    return Err(e);
+                }
+            }
         } else {
             work
         };
