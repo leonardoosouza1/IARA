@@ -1,0 +1,47 @@
+# IARA Training Configuration
+# Byte-level language model (40M parameters)
+#
+# Run:   iara train examples/train_byte_model.toml
+# Resume: iara train --resume /media/llm-data/universe-runs/iara-train/
+
+[model]
+vocab_size = 256
+d_model = 512
+n_heads = 8
+d_ff = 2048
+n_layers = 8
+norm_type = "rmsnorm"
+activation = "swiglu"
+context_length = 512
+
+[optimizer]
+type = "adamw"
+lr = 3e-4
+beta1 = 0.9
+beta2 = 0.95
+eps = 1e-8
+weight_decay = 0.1
+
+[schedule]
+warmup_steps = 1000
+total_steps = 50000
+lr_min = 3e-5
+
+[data]
+dataset_path = "/media/llm-data/datasets/byte_corpus.bin"
+batch_size = 16
+seq_len = 512
+shuffle = true
+seed = 42
+
+[training]
+epochs = 1
+grad_accum_steps = 4
+grad_clip_norm = 1.0
+checkpoint_every_steps = 5000
+log_every_steps = 100
+output_dir = "/media/llm-data/universe-runs/iara-train/"
+
+[hardware]
+gpu_arch = "gfx1030"
+mixed_precision = true

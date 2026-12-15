@@ -7,13 +7,21 @@ name = "iara-ckpt"
 version = "0.1.0"
 dependencies = [
  "iara-tensor",
+ "libc",
 ]
 
 [[package]]
 name = "iara-cli"
 version = "0.1.0"
 dependencies = [
+ "iara-ckpt",
+ "iara-data",
+ "iara-hip",
+ "iara-kernels",
+ "iara-nn",
+ "iara-optim",
  "iara-serve",
+ "iara-tensor",
  "iara-train",
 ]
 
@@ -23,11 +31,15 @@ version = "0.1.0"
 dependencies = [
  "iara-hip",
  "iara-tensor",
+ "libc",
 ]
 
 [[package]]
 name = "iara-hip"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "iara-kernels"
@@ -78,7 +90,14 @@ dependencies = [
  "iara-ckpt",
  "iara-data",
  "iara-hip",
+ "iara-kernels",
  "iara-nn",
  "iara-optim",
  "iara-tensor",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"

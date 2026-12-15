@@ -1,0 +1,116 @@
+# IARA — CLAUDE.md
+
+**Independent Acceleration — Rust Architected.**
+Native Rust + HIP training/inference engine for AMD GPUs. No PyTorch, no CUDA, no wrappers.
+
+Repository: https://github.com/leonardoosouza1/IARA
+License: MIT OR Apache-2.0
+
+## Architecture (10 crates)
+
+Dependency chain (bottom to top):
+
+```
+iara-hip          HIP FFI: device, memory, streams, kernel launch, hipBLAS, hipSOLVER
+  └─ iara-kernels Compiled .hip kernels (embedded HSACO). GEMM, attention, norms, adam, MoE
+  └─ iara-tensor  GPU tensors (bf16/f32), basic ops, autograd tape
+       └─ iara-nn       Layers: Linear, LayerNorm, RMSNorm, Attention, MLP, SwiGLU, MoE, Transformer
+       └─ iara-optim    AdamW, gradient clipping, mixed-precision scaler
+       └─ iara-data     Data loading, tokenization, batching to VRAM
+       └─ iara-ckpt     Checkpoint I/O (safetensors compatible)
+            └─ iara-train  Training loop, gradient accumulation, warmup, logging
+            └─ iara-serve  HTTP inference server
+            └─ iara-cli    CLI: `iara train`, `iara serve`, `iara bench`
+```
+
+`iara-hip` is the ONLY crate that calls the HIP runtime. Everything else goes through `iara-tensor` or higher.
+
+## Building
+
+```bash
+# Local dev (RX 6750 XT, gfx1030 — default)
+cargo build --release
+
+# MI300X datacenter target
+IARA_GPU_ARCH=gfx942 cargo build --release
+
+# Check without GPU (type checking only)
+cargo check
+```
+
+Requirements: Rust 1.85+ (edition 2024), ROCm 6.x+ (hipcc, hipBLAS), AMD GPU.
+
+## GPU targeting
+
+Controlled by environment variables consumed by `build_common.rs`:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `IARA_GPU_ARCH` | `gfx1030` | Target GPU arch (gfx1030=RDNA2, gfx942=CDNA3/MI300X) |
+| `IARA_WAVE` | `native` | Wave size: `32`, `64`, or `native` (auto from arch) |
+| `ROCM_PATH` | `/opt/rocm` | ROCm install root (auto-detects `/opt/rocm-7.2.1`) |
+| `HIPCC` | `$ROCM_PATH/bin/hipcc` | HIP compiler path |
+| `IARA_HIPCC_EXTRA` | (none) | Additional hipcc flags |
+
+Each crate with a `build.rs` pulls in the shared logic via `include!("../../build_common.rs")`.
+
+Local dev machine: RX 6750 XT (12 GB GDDR6, gfx1031 running as gfx1030 via `HSA_OVERRIDE_GFX_VERSION=10.3.0`), wave32 native.
+
+## Kernel conventions
+
+All HIP kernels live in `kernels/*.hip` and include `kernels/common.h`.
+
+- **WAVE macro**: The build system passes `-DWAVE=32` or `-DWAVE=64`. Use `WAVE` for all wave-level operations. Never hardcode 32 or 64 in kernel code.
+- **Wave-aware reductions**: Use `wave_sum_f32`, `wave_max_f32`, `block_sum_f32`, `block_max_f32` from `common.h`. These are correct for both wave sizes.
+- **Grid-stride loops**: Use the `GS_LOOP(i, n)` macro for element-wise kernels.
+- **Deterministic reductions**: Block reductions use shared memory with deterministic ordering. No atomics for final reductions unless explicitly needed.
+- **Embedding**: Kernels are compiled to HSACO code objects by `build.rs` and embedded in the binary via `include_bytes!`. No external files at runtime.
+
+## Code conventions
+
+- **Rust edition 2024** — `unsafe` blocks must be explicit even inside `unsafe fn`.
+- **No external crates** except `libc`. The engine is self-contained. Do not add dependencies without discussion.
+- **English only** — all code, comments, variable names, error messages, and log output.
+- **Doc comments** — all public types and functions need at least a one-line `///` doc comment.
+- **bf16 on device, f32 on host.** Conversion: `f32::from_bits((bf16_bits as u32) << 16)`.
+- **No Python.** Everything is Rust, from data loading to gradient update.
+
+## Testing
+
+```bash
+# CPU-side unit tests (no GPU needed)
+cargo test
+
+# GPU tests require ROCm + AMD GPU physically present
+cargo test --features gpu-tests
+```
+
+- Never mock GPU operations. GPU tests run on real hardware or they don't run.
+- `iara-nn` has a `reference` module (CPU f64 oracle) for gradient correctness tests.
+
+## Storage
+
+Data outputs (checkpoints, training runs, benchmarks) go to `/media/llm-data/`, never `/tmp` or the system disk. The system disk has limited space.
+
+```
+/media/llm-data/
+├── models/          # Weights, GGUF, checkpoints
+├── universe-runs/   # Training outputs
+├── datasets/        # Corpora
+└── scratch/         # Temporary heavy data
+```
+
+## Contributing
+
+- PRs welcome. Each crate is independent — you can work on `iara-kernels` without touching `iara-nn`.
+- Keep the crate dependency chain clean. No circular dependencies.
+- One concern per crate. If a change doesn't fit an existing crate, propose a new one.
+
+## What NOT to do
+
+- **Never hardcode wave size** (32 or 64) in kernels. Use `WAVE` from the build system.
+- **Never add external crates** without discussion. The engine must stay self-contained.
+- **Never use Python.** This is a Rust-only project.
+- **Never mock GPU tests.** Real hardware or skip the test.
+- **Never write data to the system disk.** Use `/media/llm-data/`.
+- **Never introduce circular crate dependencies.** The chain flows one way: hip -> kernels/tensor -> nn/optim/data/ckpt -> train/serve/cli.
