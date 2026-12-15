@@ -34,17 +34,21 @@ pub struct Linear {
 impl Linear {
     /// Create a new linear layer with zero-initialized parameters.
     pub fn new(name: &str, in_features: usize, out_features: usize, bias: bool, dtype: DType) -> Self {
-        let w = Param::new(
-            format!("{name}.weight"),
-            &[out_features, in_features],
-            dtype,
-        );
+        Self::create(name, in_features, out_features, bias, dtype, false)
+    }
+
+    /// Create an inference-only linear layer (no grad/m/v to save VRAM).
+    pub fn new_inference(name: &str, in_features: usize, out_features: usize, bias: bool, dtype: DType) -> Self {
+        Self::create(name, in_features, out_features, bias, dtype, true)
+    }
+
+    fn create(name: &str, in_features: usize, out_features: usize, bias: bool, dtype: DType, infer_only: bool) -> Self {
+        let mk = |n: String, s: &[usize]| -> Param {
+            if infer_only { Param::inference_only(n, s, dtype) } else { Param::new(n, s, dtype) }
+        };
+        let w = mk(format!("{name}.weight"), &[out_features, in_features]);
         let b = if bias {
-            Some(Param::new(
-                format!("{name}.bias"),
-                &[1, out_features],
-                dtype,
-            ))
+            Some(mk(format!("{name}.bias"), &[1, out_features]))
         } else {
             None
         };
@@ -92,7 +96,7 @@ impl Linear {
     /// Forward pass: y [N, out] = x [N, in] @ W^T + b.
     ///
     /// Uses hipBLAS GEMM. `y` must be pre-allocated with shape `[N, out_features]`.
-    pub fn forward(&self, gpu: &GpuContext, x: TensorView<'_>, y: TensorView<'_>) {
+    pub fn forward(&self, gpu: &mut GpuContext, x: TensorView<'_>, y: TensorView<'_>) {
         let n = x.rows();
         let k = self.in_features();
         let m = self.out_features();
@@ -103,6 +107,14 @@ impl Linear {
                 1.0, 0.0,
                 false, true, // x @ W^T
             ).expect("Linear::forward: gemm");
+        }
+        if let Some(ref bias) = self.bias {
+            unsafe {
+                gpu.bias_add(
+                    vptr(y), GpuPtr(bias.weight().ptr() as *mut c_void),
+                    n, m,
+                ).expect("Linear::forward: bias_add");
+            }
         }
     }
 

@@ -108,21 +108,22 @@ pub struct ModelBuffers {
 impl ModelBuffers {
     /// Allocate all scratch tensors for the given dimensions.
     ///
-    /// `n` = `batch_size * seq_len` (the maximum micro-batch token count).
+    /// `batch` and `seq_len` are explicit to avoid division-based inference
+    /// of batch size from `n / max_seq_len` (which fails when seq_len < max_seq_len).
     fn alloc(
-        n: usize,
+        batch: usize,
+        seq_len: usize,
         layout: &Layout,
         dtype: DType,
     ) -> Self {
+        let n = batch * seq_len;
         let d = layout.d_model;
         let d_head = layout.d_head();
         let kv_dim = layout.n_kv_heads * d_head;
         let q_dim = layout.n_heads * d_head; // == d_model
         let ff = layout.d_ff;
         let v = layout.vocab_size;
-        let t = layout.max_seq_len;
-        let b_max = n / t.max(1);
-        let scores_rows = b_max * layout.n_heads * t;
+        let scores_rows = batch * layout.n_heads * seq_len;
 
         // Helper: allocate a 2D tensor; all todo!()s live inside Tensor::zeros.
         let z = |rows: usize, cols: usize| -> Tensor {
@@ -147,7 +148,7 @@ impl ModelBuffers {
             k_exp:          z(n, q_dim),
             v_exp:          z(n, q_dim),
             attn_buf:       z(n, q_dim),
-            attn_scores:    z(scores_rows, t),
+            attn_scores:    z(scores_rows, seq_len),
             mlp_hidden:     z(n, ff),
             mlp_pre_act:    z(n, ff),
             mlp_gate:       z(n, ff),
@@ -163,7 +164,7 @@ impl ModelBuffers {
             d_k:            z(n, q_dim),
             d_v:            z(n, q_dim),
             d_attn:         z(n, q_dim),
-            d_scores:       z(scores_rows, t),
+            d_scores:       z(scores_rows, seq_len),
             d_mlp_hidden:   z(n, ff),
             d_mlp_gate:     z(n, ff),
             d_mlp_up:       z(n, ff),
@@ -222,6 +223,12 @@ pub struct TransformerModel {
     last_batch: usize,
     /// Actual sequence length from the last forward pass, used by backward.
     last_seq_len: usize,
+    /// Inference scratch buffers (lazily allocated for the right seq_len).
+    infer_bufs: Option<(ModelBuffers, usize)>, // (bufs, seq_len they were alloc'd for)
+    /// GPU device pointer for RoPE cosine cache: `[max_seq_len, d_head/2]`.
+    rope_cos_dev: GpuPtr,
+    /// GPU device pointer for RoPE sine cache: `[max_seq_len, d_head/2]`.
+    rope_sin_dev: GpuPtr,
 }
 
 impl TransformerModel {
@@ -248,26 +255,58 @@ impl TransformerModel {
         batch_size: usize,
         seq_len: usize,
     ) -> Self {
+        Self::create(layout, blocks, norm_type, eps, bias, dtype, batch_size, seq_len, false)
+    }
+
+    /// Inference-only model (no grad/m/v — saves ~3× VRAM on parameters).
+    pub fn new_inference(
+        layout: Layout,
+        blocks: Vec<TransformerBlock>,
+        norm_type: NormType,
+        eps: f32,
+        bias: bool,
+        dtype: DType,
+    ) -> Self {
+        Self::create(layout, blocks, norm_type, eps, bias, dtype, 1, 1, true)
+    }
+
+    fn create(
+        layout: Layout,
+        blocks: Vec<TransformerBlock>,
+        norm_type: NormType,
+        eps: f32,
+        bias: bool,
+        dtype: DType,
+        batch_size: usize,
+        seq_len: usize,
+        inference_only: bool,
+    ) -> Self {
         let d = layout.d_model;
         let v = layout.vocab_size;
         let t = layout.max_seq_len;
 
-        // Embedding parameters.
-        let tok_embed = Param::new("tok_embed", &[v, d], dtype);
-        let pos_embed = Param::new("pos_embed", &[t, d], dtype);
-
-        // Final layer norm.
-        let ln_f: NormLayer = match norm_type {
-            NormType::LayerNorm => NormLayer::LN(LayerNorm::new("ln_f", d, eps, dtype)),
-            NormType::RmsNorm  => NormLayer::RMS(RmsNorm::new("ln_f", d, eps, dtype)),
+        let (tok_embed, pos_embed, ln_f, head) = if inference_only {
+            let tok = Param::inference_only("tok_embed", &[v, d], dtype);
+            let pos = Param::inference_only("pos_embed", &[t, d], dtype);
+            let ln: NormLayer = match norm_type {
+                NormType::LayerNorm => NormLayer::LN(LayerNorm::new("ln_f", d, eps, dtype)),
+                NormType::RmsNorm  => NormLayer::RMS(RmsNorm::new_inference("ln_f", d, eps, dtype)),
+            };
+            let hd = Linear::new_inference("head", d, v, bias, dtype);
+            (tok, pos, ln, hd)
+        } else {
+            let tok = Param::new("tok_embed", &[v, d], dtype);
+            let pos = Param::new("pos_embed", &[t, d], dtype);
+            let ln: NormLayer = match norm_type {
+                NormType::LayerNorm => NormLayer::LN(LayerNorm::new("ln_f", d, eps, dtype)),
+                NormType::RmsNorm  => NormLayer::RMS(RmsNorm::new("ln_f", d, eps, dtype)),
+            };
+            let hd = Linear::new("head", d, v, bias, dtype);
+            (tok, pos, ln, hd)
         };
 
-        // Output head (linear projection to vocab).
-        let head = Linear::new("head", d, v, bias, dtype);
-
         // Scratch buffers for the maximum micro-batch.
-        let n = batch_size * seq_len;
-        let bufs = ModelBuffers::alloc(n, &layout, dtype);
+        let bufs = ModelBuffers::alloc(batch_size, seq_len, &layout, dtype);
 
         Self {
             tok_embed,
@@ -282,7 +321,39 @@ impl TransformerModel {
             dev_buf_cap: 0,
             last_batch: 0,
             last_seq_len: 0,
+            infer_bufs: None,
+            rope_cos_dev: GpuPtr::null(),
+            rope_sin_dev: GpuPtr::null(),
         }
+    }
+
+    /// Precompute cos/sin cache for RoPE on CPU and upload to GPU.
+    ///
+    /// Must be called before the first forward/inference pass.
+    /// `rope_base` is the base frequency (10000 for Llama, 1000000 for Qwen).
+    pub fn init_rope_cache(&mut self, rope_base: f32, gpu: &mut GpuContext) {
+        let d_head = self.layout.d_model / self.layout.n_heads;
+        let half_d = d_head / 2;
+        let max_seq = self.layout.max_seq_len;
+        let total = max_seq * half_d;
+
+        let mut cos_cache = vec![0.0f32; total];
+        let mut sin_cache = vec![0.0f32; total];
+
+        for p in 0..max_seq {
+            for i in 0..half_d {
+                let freq = (-(rope_base.ln()) * (2.0 * i as f32 / d_head as f32)).exp();
+                let angle = p as f32 * freq;
+                let idx = p * half_d + i;
+                cos_cache[idx] = angle.cos();
+                sin_cache[idx] = angle.sin();
+            }
+        }
+
+        self.rope_cos_dev = gpu.alloc_f32(total).expect("alloc rope cos cache");
+        unsafe { gpu.copy_h2d(&cos_cache, self.rope_cos_dev).expect("H2D rope cos"); }
+        self.rope_sin_dev = gpu.alloc_f32(total).expect("alloc rope sin cache");
+        unsafe { gpu.copy_h2d(&sin_cache, self.rope_sin_dev).expect("H2D rope sin"); }
     }
 
     /// Ensure device-side ID buffers are large enough for `n` tokens.
@@ -377,6 +448,158 @@ impl TransformerModel {
         total / n as f64
     }
 
+    /// Run the forward pass for inference: tokens -> logits (no loss computation).
+    ///
+    /// Returns the logits for the last token in the sequence as a Vec<f32>
+    /// of size `vocab_size`. Used by the inference server.
+    ///
+    /// Allocates separate inference scratch buffers sized exactly for
+    /// `batch=1, seq_len=tokens.len()`. Buffers are cached and reused when
+    /// the sequence length does not grow.
+    pub fn forward_inference(&mut self, tokens: &[u32], gpu: &mut GpuContext) -> Vec<f32> {
+        let b = 1usize;
+        let t = tokens.len();
+        let n = b * t;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+
+        // (Re)allocate inference buffers if needed.
+        let need_realloc = match &self.infer_bufs {
+            Some((_, alloc_t)) => t > *alloc_t,
+            None => true,
+        };
+        if need_realloc {
+            let new_bufs = ModelBuffers::alloc(b, t, &self.layout, DType::F32);
+            self.infer_bufs = Some((new_bufs, t));
+        }
+
+        // Upload token IDs to GPU (must happen before we borrow infer_bufs).
+        self.ensure_id_buffers(n, gpu);
+        let ids_i32: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+        }
+
+        // Token + positional embedding.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let x_ptr = gpu_ptr_of(&ibufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, n, max_pos, d)
+                .expect("embed_fwd");
+        }
+
+        // Transformer block stack.
+        for block_idx in 0..self.blocks.len() {
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+
+            // norm1
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+            }
+
+            // Save residual
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
+
+            // attention
+            self.blocks[block_idx].attention.forward(
+                ibufs.norm_out.view(),
+                ibufs.q_buf.view(),
+                ibufs.k_buf.view(),
+                ibufs.v_buf.view(),
+                ibufs.k_exp.view(),
+                ibufs.v_exp.view(),
+                ibufs.attn_buf.view(),
+                ibufs.attn_scores.view(),
+                ibufs.x.view(),
+                b,
+                t,
+                self.rope_cos_dev,
+                self.rope_sin_dev,
+                gpu,
+            );
+
+            // residual add
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n * d)
+                    .expect("residual add post-attn");
+            }
+
+            // norm2
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+            }
+
+            // Save residual for MLP
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
+
+            // MLP
+            match &self.blocks[block_idx].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.forward(
+                        gpu,
+                        ibufs.norm_out.view(),
+                        ibufs.mlp_hidden.view(),
+                        ibufs.mlp_pre_act.view(),
+                        ibufs.x.view(),
+                    );
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.forward(
+                        gpu,
+                        ibufs.norm_out.view(),
+                        ibufs.mlp_gate.view(),
+                        ibufs.mlp_up.view(),
+                        ibufs.mlp_hidden.view(),
+                        ibufs.mlp_gate_pre_act.view(),
+                        ibufs.x.view(),
+                    );
+                }
+            }
+
+            // residual add
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n * d)
+                    .expect("residual add post-mlp");
+            }
+
+        }
+
+        // Final layer norm.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        match &self.ln_f {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+
+        // Output projection: logits = norm_out @ head.weight^T.
+        self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
+
+        // D2H the last token's logits.
+        let last_offset = (n - 1) * v;
+        let mut logits_host = vec![0.0f32; n * v];
+        let logits_ptr = gpu_ptr_of(&ibufs.logits);
+        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
+        let logits_slice = &logits_host[last_offset..last_offset + v];
+
+        logits_slice.to_vec()
+    }
+
     /// Forward one transformer block (norm1 -> attn -> residual -> norm2 -> mlp -> residual).
     ///
     /// Uses block index to avoid borrow conflicts with `self.bufs`.
@@ -421,6 +644,8 @@ impl TransformerModel {
             self.bufs.x.view(),   // attention output overwrites x
             batch,
             seq_len,
+            self.rope_cos_dev,
+            self.rope_sin_dev,
             gpu,
         );
 
@@ -740,5 +965,68 @@ impl TransformerModel {
     /// Borrow the model layout.
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// Load HuggingFace weights into the model's parameters.
+    ///
+    /// `weights` is the HashMap from [`HfLoader::load_weights`] with names
+    /// already mapped to IARA convention (e.g. "embed.weight", "layers.0.attn.q.weight").
+    /// Returns the number of parameters successfully loaded.
+    pub fn load_hf_weights(&mut self, weights: &std::collections::HashMap<String, Vec<f32>>) -> usize {
+        let mut loaded = 0;
+
+        for param in self.params_mut() {
+            let pname = param.name().to_string();
+
+            // Map model param name → HfLoader key
+            let hf_key = match pname.as_str() {
+                "tok_embed" => "embed.weight".to_string(),
+                "pos_embed" => continue, // Qwen uses RoPE, no learned pos embed
+                "ln_f.weight" => "final_norm.weight".to_string(),
+                "head.weight" => "lm_head.weight".to_string(),
+                _ => {
+                    // Layer params: "layer.{i}.X" → "layers.{i}.X"
+                    // Renames: ln1→norm1, ln2→norm2,
+                    //          q_proj→q, k_proj→k, v_proj→v, out_proj→out,
+                    //          gate_proj→gate, up_proj→up, down_proj→down
+                    if let Some(rest) = pname.strip_prefix("layer.") {
+                        let mapped = rest
+                            .replacen(".ln1.", ".norm1.", 1)
+                            .replacen(".ln2.", ".norm2.", 1)
+                            .replace(".q_proj.weight", ".q.weight")
+                            .replace(".k_proj.weight", ".k.weight")
+                            .replace(".v_proj.weight", ".v.weight")
+                            .replace(".out_proj.weight", ".out.weight")
+                            .replace(".q_proj.bias", ".q.bias")
+                            .replace(".k_proj.bias", ".k.bias")
+                            .replace(".v_proj.bias", ".v.bias")
+                            .replace(".out_proj.bias", ".out.bias")
+                            .replace(".gate_proj.", ".gate.")
+                            .replace(".up_proj.", ".up.")
+                            .replace(".down_proj.", ".down.");
+                        format!("layers.{mapped}")
+                    } else {
+                        pname.clone()
+                    }
+                }
+            };
+
+            // For tied embeddings: lm_head.weight = embed.weight
+            let data = weights.get(&hf_key).or_else(|| {
+                if hf_key == "lm_head.weight" {
+                    weights.get("embed.weight")
+                } else {
+                    None
+                }
+            });
+
+            if let Some(data) = data {
+                if data.len() == param.len() {
+                    let _ = param.weight_mut().upload_f32(data);
+                    loaded += 1;
+                }
+            }
+        }
+        loaded
     }
 }

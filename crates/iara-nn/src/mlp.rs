@@ -126,6 +126,17 @@ impl SwigluMlp {
         }
     }
 
+    /// Inference-only SwigluMlp (no grad/m/v to save VRAM).
+    pub fn new_inference(name: &str, d_model: usize, d_ff: usize, bias: bool, dtype: DType) -> Self {
+        Self {
+            gate_proj: Linear::new_inference(&format!("{name}.gate_proj"), d_model, d_ff, bias, dtype),
+            up_proj: Linear::new_inference(&format!("{name}.up_proj"), d_model, d_ff, bias, dtype),
+            down_proj: Linear::new_inference(&format!("{name}.down_proj"), d_ff, d_model, bias, dtype),
+            d_model,
+            d_ff,
+        }
+    }
+
     /// Collect references to all trainable parameters.
     pub fn params(&self) -> Vec<&Param> {
         let mut ps = self.gate_proj.params();

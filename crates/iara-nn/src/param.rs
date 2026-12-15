@@ -61,6 +61,39 @@ impl Param {
         Self { name, weight, grad, m, v }
     }
 
+    /// Create an inference-only parameter (no grad/m/v allocation to save VRAM).
+    /// Grad, m, v are 1-element dummies. Do NOT use for training.
+    pub fn inference_only(name: impl Into<String>, shape: &[usize], dtype: DType) -> Self {
+        let name = name.into();
+        let weight = Tensor::zeros(shape, dtype)
+            .unwrap_or_else(|e| panic!("Param::inference_only({name}): weight alloc failed: {e}"));
+        let dummy = &[1usize];
+        let grad = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::inference_only({name}): grad dummy failed: {e}"));
+        let m = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::inference_only({name}): m dummy failed: {e}"));
+        let v = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::inference_only({name}): v dummy failed: {e}"));
+        Self { name, weight, grad, m, v }
+    }
+
+    /// Create an inference-only parameter initialized with ones (for norm layers).
+    pub fn ones_inference_only(name: impl Into<String>, shape: &[usize], dtype: DType) -> Self {
+        let name = name.into();
+        let n: usize = shape.iter().product();
+        let ones_data = vec![1.0f32; n];
+        let weight = Tensor::from_host_f32(&ones_data, shape)
+            .unwrap_or_else(|e| panic!("Param::ones_inference_only({name}): weight failed: {e}"));
+        let dummy = &[1usize];
+        let grad = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones_inference_only({name}): grad dummy failed: {e}"));
+        let m = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones_inference_only({name}): m dummy failed: {e}"));
+        let v = Tensor::zeros(dummy, dtype)
+            .unwrap_or_else(|e| panic!("Param::ones_inference_only({name}): v dummy failed: {e}"));
+        Self { name, weight, grad, m, v }
+    }
+
     /// Zero out the gradient tensor.
     pub fn zero_grad(&mut self) {
         self.grad.fill_zero();

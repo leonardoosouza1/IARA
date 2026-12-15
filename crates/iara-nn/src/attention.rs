@@ -90,6 +90,30 @@ impl Attention {
         bias: bool,
         dtype: DType,
     ) -> Self {
+        Self::create(name, d_model, n_heads, n_kv_heads, bias, dtype, false)
+    }
+
+    /// Inference-only Attention (no grad/m/v to save VRAM).
+    pub fn new_inference(
+        name: &str,
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        bias: bool,
+        dtype: DType,
+    ) -> Self {
+        Self::create(name, d_model, n_heads, n_kv_heads, bias, dtype, true)
+    }
+
+    fn create(
+        name: &str,
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        bias: bool,
+        dtype: DType,
+        infer_only: bool,
+    ) -> Self {
         assert!(n_kv_heads > 0, "n_kv_heads must be > 0");
         assert_eq!(
             d_model % n_heads, 0,
@@ -101,13 +125,16 @@ impl Attention {
         );
         let d_head = d_model / n_heads;
         let n_rep = n_heads / n_kv_heads;
-        let q_dim = n_heads * d_head; // == d_model
+        let q_dim = n_heads * d_head;
         let kv_dim = n_kv_heads * d_head;
+        let mk_linear = |n: &str, i: usize, o: usize| -> Linear {
+            if infer_only { Linear::new_inference(n, i, o, bias, dtype) } else { Linear::new(n, i, o, bias, dtype) }
+        };
         Self {
-            q_proj: Linear::new(&format!("{name}.q_proj"), d_model, q_dim, bias, dtype),
-            k_proj: Linear::new(&format!("{name}.k_proj"), d_model, kv_dim, bias, dtype),
-            v_proj: Linear::new(&format!("{name}.v_proj"), d_model, kv_dim, bias, dtype),
-            out_proj: Linear::new(&format!("{name}.out_proj"), d_model, d_model, bias, dtype),
+            q_proj: mk_linear(&format!("{name}.q_proj"), d_model, q_dim),
+            k_proj: mk_linear(&format!("{name}.k_proj"), d_model, kv_dim),
+            v_proj: mk_linear(&format!("{name}.v_proj"), d_model, kv_dim),
+            out_proj: mk_linear(&format!("{name}.out_proj"), d_model, d_model),
             n_heads,
             n_kv_heads,
             d_model,
@@ -174,6 +201,8 @@ impl Attention {
         out: TensorView<'_>,
         batch: usize,
         seq_len: usize,
+        rope_cos: GpuPtr,
+        rope_sin: GpuPtr,
         gpu: &mut GpuContext,
     ) {
         // 1. Q/K/V projections
@@ -181,14 +210,14 @@ impl Attention {
         self.k_proj.forward(gpu, x, k_buf);
         self.v_proj.forward(gpu, x, v_buf);
 
-        // 2. Apply RoPE to Q and K (the kernel uses attention.hip's rope_f32)
+        // 2. Apply RoPE to Q and K
         unsafe {
-            gpu.rope_fwd(vptr(q_buf), GpuPtr::null(), GpuPtr::null(),
+            gpu.rope_fwd(vptr(q_buf), rope_cos, rope_sin,
                          batch, seq_len, self.n_heads, self.d_head)
         }
         .expect("Attention::forward: Q RoPE failed");
         unsafe {
-            gpu.rope_fwd(vptr(k_buf), GpuPtr::null(), GpuPtr::null(),
+            gpu.rope_fwd(vptr(k_buf), rope_cos, rope_sin,
                          batch, seq_len, self.n_kv_heads, self.d_head)
         }
         .expect("Attention::forward: K RoPE failed");

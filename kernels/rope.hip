@@ -1,9 +1,10 @@
 // rope.hip — Rotary Position Embedding (RoPE) forward, backward, and cache precomputation.
 //
-// RoPE rotates pairs of dimensions in Q/K by position-dependent angles:
-//   q_new[2i]   = q[2i] * cos(theta) - q[2i+1] * sin(theta)
-//   q_new[2i+1] = q[2i] * sin(theta) + q[2i+1] * cos(theta)
-// where theta = position / base^(2i/d_head).
+// RoPE rotates pairs of dimensions in Q/K by position-dependent angles.
+// Uses the "halves" convention (HuggingFace/Qwen/Llama):
+//   q_new[i]          = q[i]          * cos(theta) - q[i + half_d] * sin(theta)
+//   q_new[i + half_d] = q[i + half_d] * cos(theta) + q[i]          * sin(theta)
+// where theta = position / base^(2i/d_head), i in [0, d_head/2).
 //
 // Applied in-place to Q and K tensors BEFORE attention. Base is 10000 (Llama)
 // or 1000000 (Qwen). The backward pass negates the sin term (inverse rotation).
@@ -57,25 +58,26 @@ void rope_fwd_f32(float* __restrict__ data,
         // b = tmp / seq_len (not needed for data offset computation below)
 
         // Offset into the data tensor: [b, s, h, d_head]
-        // flat = ((b * seq_len + s) * n_heads + h) * d_head + 2*i
-        size_t base_off = (size_t)idx / half_d * (size_t)d_head + (size_t)(2 * i);
+        // head_base = ((b * seq_len + s) * n_heads + h) * d_head
+        size_t head_base = (size_t)idx / half_d * (size_t)d_head;
 
         // Cache offset: [s, half_d] -> s * half_d + i
         int cache_off = s * half_d + i;
         float c = cos_cache[cache_off];
         float sn = sin_cache[cache_off];
 
-        float x0 = data[base_off];
-        float x1 = data[base_off + 1];
-        data[base_off]     = x0 * c - x1 * sn;
-        data[base_off + 1] = x0 * sn + x1 * c;
+        // Halves convention: pair (data[i], data[i + half_d])
+        float x0 = data[head_base + i];
+        float x1 = data[head_base + half_d + i];
+        data[head_base + i]          = x0 * c - x1 * sn;
+        data[head_base + half_d + i] = x1 * c + x0 * sn;
     }
 }
 
 // ---- RoPE backward (in-place, inverse rotation) ----
-// Negates the sin term to reverse the rotation:
-//   dq[2i]   =  dout[2i] * cos + dout[2i+1] * sin
-//   dq[2i+1] = -dout[2i] * sin + dout[2i+1] * cos
+// Halves convention — negates the sin term to reverse the rotation:
+//   dq[i]          =  dout[i] * cos + dout[i + half_d] * sin
+//   dq[i + half_d] = -dout[i] * sin + dout[i + half_d] * cos
 extern "C" __global__ __launch_bounds__(256, 4)
 void rope_bwd_f32(float* __restrict__ grad,
                   const float* __restrict__ cos_cache,
@@ -90,15 +92,16 @@ void rope_bwd_f32(float* __restrict__ grad,
         tmp = tmp / n_heads;
         int s = tmp % seq_len;
 
-        size_t base_off = (size_t)idx / half_d * (size_t)d_head + (size_t)(2 * i);
+        size_t head_base = (size_t)idx / half_d * (size_t)d_head;
 
         int cache_off = s * half_d + i;
         float c = cos_cache[cache_off];
         float sn = sin_cache[cache_off];
 
-        float g0 = grad[base_off];
-        float g1 = grad[base_off + 1];
-        grad[base_off]     =  g0 * c + g1 * sn;
-        grad[base_off + 1] = -g0 * sn + g1 * c;
+        // Halves convention: pair (grad[i], grad[i + half_d])
+        float g0 = grad[head_base + i];
+        float g1 = grad[head_base + half_d + i];
+        grad[head_base + i]          =  g0 * c + g1 * sn;
+        grad[head_base + half_d + i] = -g0 * sn + g1 * c;
     }
 }

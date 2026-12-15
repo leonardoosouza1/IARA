@@ -28,7 +28,7 @@ pub use config::{
 pub use hf_config::HfModelConfig;
 pub use hf_loader::HfLoader;
 pub use init::{
-    init_model, init_model_flat, kaiming_uniform, model_param_specs, Rng,
+    create_blocks, create_blocks_inference, init_model, init_model_flat, kaiming_uniform, model_param_specs, Rng,
     ParamKind, ParamSpec,
 };
 pub use metrics::Metrics;

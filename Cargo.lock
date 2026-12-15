@@ -86,6 +86,7 @@ dependencies = [
  "iara-ckpt",
  "iara-data",
  "iara-hip",
+ "iara-kernels",
  "iara-nn",
  "iara-tensor",
  "iara-train",

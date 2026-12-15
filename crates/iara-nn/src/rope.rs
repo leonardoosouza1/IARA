@@ -148,7 +148,8 @@ impl RoPE {
         Self::rotate_backward(&self.cos_cache, &self.sin_cache, dk, batch, seq_len, n_kv_heads, self.d_head);
     }
 
-    /// Forward rotation: x[2i]' = x[2i]*cos - x[2i+1]*sin, x[2i+1]' = x[2i]*sin + x[2i+1]*cos.
+    /// Forward rotation (halves convention):
+    /// x[i]' = x[i]*cos - x[i+half_d]*sin, x[i+half_d]' = x[i+half_d]*cos + x[i]*sin.
     fn rotate_forward(
         cos_cache: &[f32],
         sin_cache: &[f32],
@@ -167,17 +168,18 @@ impl RoPE {
                     for i in 0..half_d {
                         let c = cos_cache[cache_off + i];
                         let sn = sin_cache[cache_off + i];
-                        let x0 = data[head_off + 2 * i];
-                        let x1 = data[head_off + 2 * i + 1];
-                        data[head_off + 2 * i] = x0 * c - x1 * sn;
-                        data[head_off + 2 * i + 1] = x0 * sn + x1 * c;
+                        let x0 = data[head_off + i];
+                        let x1 = data[head_off + half_d + i];
+                        data[head_off + i] = x0 * c - x1 * sn;
+                        data[head_off + half_d + i] = x1 * c + x0 * sn;
                     }
                 }
             }
         }
     }
 
-    /// Backward rotation (inverse): x[2i]' = x[2i]*cos + x[2i+1]*sin, x[2i+1]' = -x[2i]*sin + x[2i+1]*cos.
+    /// Backward rotation (halves convention, inverse):
+    /// x[i]' = x[i]*cos + x[i+half_d]*sin, x[i+half_d]' = -x[i]*sin + x[i+half_d]*cos.
     fn rotate_backward(
         cos_cache: &[f32],
         sin_cache: &[f32],
@@ -196,10 +198,10 @@ impl RoPE {
                     for i in 0..half_d {
                         let c = cos_cache[cache_off + i];
                         let sn = sin_cache[cache_off + i];
-                        let g0 = data[head_off + 2 * i];
-                        let g1 = data[head_off + 2 * i + 1];
-                        data[head_off + 2 * i] = g0 * c + g1 * sn;
-                        data[head_off + 2 * i + 1] = -g0 * sn + g1 * c;
+                        let g0 = data[head_off + i];
+                        let g1 = data[head_off + half_d + i];
+                        data[head_off + i] = g0 * c + g1 * sn;
+                        data[head_off + half_d + i] = -g0 * sn + g1 * c;
                     }
                 }
             }
@@ -236,7 +238,7 @@ mod tests {
         }
     }
 
-    // ---- Test 2: known output for d_head=4, seq=2 (hand-computed) ----
+    // ---- Test 2: known output for d_head=4, seq=2 (hand-computed, halves convention) ----
     #[test]
     fn forward_known_values() {
         // d_head=4, so half_d=2, dim pairs i=0 and i=1
@@ -246,15 +248,15 @@ mod tests {
         //
         // Position 0: angle(i=0)=0, angle(i=1)=0 => cos=1, sin=0 (identity)
         // Position 1: angle(i=0)=1.0, angle(i=1)=0.01
-        //   cos(1.0) = 0.5403023, sin(1.0) = 0.8414710
-        //   cos(0.01) = 0.9999500, sin(0.01) = 0.0099998
+        //
+        // Halves convention: for d_head=4, pair i=0 is (d[0], d[2]), pair i=1 is (d[1], d[3])
         let rope = RoPE::new(4, 2, 10000.0);
 
         // Input: 1 batch, 2 positions, 1 head, d_head=4
         // q = [1.0, 2.0, 3.0, 4.0,   5.0, 6.0, 7.0, 8.0]
         //      pos=0, head=0           pos=1, head=0
         let mut q = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let mut k = vec![0.0; 8]; // zeros for K, just to exercise apply_forward
+        let mut k = vec![0.0; 8];
 
         rope.apply_forward(&mut q, &mut k, 1, 2, 1, 1);
 
@@ -264,22 +266,24 @@ mod tests {
         assert!(approx_eq(q[2], 3.0, EPS), "pos0 d2: got {}", q[2]);
         assert!(approx_eq(q[3], 4.0, EPS), "pos0 d3: got {}", q[3]);
 
-        // Position 1, pair i=0: angle=1.0
-        // q_new[0] = 5*cos(1) - 6*sin(1) = 5*0.5403023 - 6*0.8414710 = 2.7015 - 5.0488 = -2.3473
-        // q_new[1] = 5*sin(1) + 6*cos(1) = 5*0.8414710 + 6*0.5403023 = 4.2074 + 3.2418 = 7.4492
+        // Position 1, pair i=0 (angle=1.0): d[0]=5.0, d[2]=7.0
+        // q_new[0] = 5*cos(1) - 7*sin(1)
+        // q_new[2] = 7*cos(1) + 5*sin(1)
         let cos1 = 1.0f32.cos();
         let sin1 = 1.0f32.sin();
-        let expected_0 = 5.0 * cos1 - 6.0 * sin1;
-        let expected_1 = 5.0 * sin1 + 6.0 * cos1;
+        let expected_0 = 5.0 * cos1 - 7.0 * sin1;
+        let expected_2 = 7.0 * cos1 + 5.0 * sin1;
         assert!(approx_eq(q[4], expected_0, EPS), "pos1 d0: expected {expected_0}, got {}", q[4]);
-        assert!(approx_eq(q[5], expected_1, EPS), "pos1 d1: expected {expected_1}, got {}", q[5]);
+        assert!(approx_eq(q[6], expected_2, EPS), "pos1 d2: expected {expected_2}, got {}", q[6]);
 
-        // Position 1, pair i=1: angle=0.01
+        // Position 1, pair i=1 (angle=0.01): d[1]=6.0, d[3]=8.0
+        // q_new[1] = 6*cos(0.01) - 8*sin(0.01)
+        // q_new[3] = 8*cos(0.01) + 6*sin(0.01)
         let cos2 = 0.01f32.cos();
         let sin2 = 0.01f32.sin();
-        let expected_2 = 7.0 * cos2 - 8.0 * sin2;
-        let expected_3 = 7.0 * sin2 + 8.0 * cos2;
-        assert!(approx_eq(q[6], expected_2, EPS), "pos1 d2: expected {expected_2}, got {}", q[6]);
+        let expected_1 = 6.0 * cos2 - 8.0 * sin2;
+        let expected_3 = 8.0 * cos2 + 6.0 * sin2;
+        assert!(approx_eq(q[5], expected_1, EPS), "pos1 d1: expected {expected_1}, got {}", q[5]);
         assert!(approx_eq(q[7], expected_3, EPS), "pos1 d3: expected {expected_3}, got {}", q[7]);
     }
 
@@ -534,44 +538,38 @@ mod tests {
         }
     }
 
-    // ---- Test 11: forward preserves vector magnitude ----
+    // ---- Test 11: forward preserves vector magnitude (halves convention) ----
     #[test]
     fn forward_preserves_magnitude() {
-        // Rotation is an orthogonal transformation: it preserves norms.
-        // For each pair (x0, x1), the rotated (x0', x1') should have the same L2 norm.
+        // Rotation is orthogonal: for each pair (x[i], x[i+half_d]), the L2 norm is preserved.
         let rope = RoPE::new(8, 8, 10000.0);
         let d_head = 8;
         let half_d = 4;
 
-        let mut q = vec![3.0, 4.0, 1.0, 2.0, 5.0, 12.0, 7.0, 24.0]; // known norms: 5, sqrt(5), 13, 25
-        let mut k = vec![0.0; d_head];
-
-        // Apply at position 3 (non-trivial rotation)
-        rope.apply_forward(&mut q, &mut k, 1, 1, 1, 1);
-        // Wait — position is always 0 for seq_len=1. Let me use seq_len > 1.
-
-        // Reset and use multiple positions
         let mut q2 = vec![
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // pos 0 (placeholder)
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // pos 0
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // pos 1
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // pos 2
             3.0, 4.0, 1.0, 2.0, 5.0, 12.0, 7.0, 24.0, // pos 3
         ];
         let mut k2 = vec![0.0; 4 * d_head];
 
+        // Halves: pair i is (q[head_off + i], q[head_off + half_d + i])
+        let head_off = 3 * d_head;
         let norms_before: Vec<f32> = (0..half_d)
             .map(|i| {
-                let off = 3 * d_head + 2 * i;
-                let sum: f32 = q2[off] * q2[off] + q2[off + 1] * q2[off + 1];
-                sum.sqrt()
+                let x0: f32 = q2[head_off + i];
+                let x1: f32 = q2[head_off + half_d + i];
+                (x0 * x0 + x1 * x1).sqrt()
             })
             .collect();
 
         rope.apply_forward(&mut q2, &mut k2, 1, 4, 1, 1);
 
         for i in 0..half_d {
-            let off = 3 * d_head + 2 * i;
-            let norm_after = (q2[off] * q2[off] + q2[off + 1] * q2[off + 1]).sqrt();
+            let x0 = q2[head_off + i];
+            let x1 = q2[head_off + half_d + i];
+            let norm_after = (x0 * x0 + x1 * x1).sqrt();
             assert!(
                 approx_eq(norm_after, norms_before[i], 1e-4),
                 "pair {i}: magnitude changed from {} to {norm_after}",

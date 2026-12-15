@@ -576,7 +576,26 @@ impl BpeTokenizer {
 
         // ── Detect byte-level pre-tokenizer ───────────────────────────────
         let byte_level = match jobj_get(&root, "pre_tokenizer") {
-            Some(JVal::Obj(pt)) => matches!(jobj_get(pt, "type"), Some(JVal::Str(s)) if s == "ByteLevel"),
+            Some(JVal::Obj(pt)) => {
+                match jobj_get(pt, "type") {
+                    Some(JVal::Str(s)) if s == "ByteLevel" => true,
+                    Some(JVal::Str(s)) if s == "Sequence" => {
+                        // Qwen-style: Sequence wrapping [Split, ByteLevel]
+                        if let Some(JVal::Arr(subs)) = jobj_get(pt, "pretokenizers") {
+                            subs.iter().any(|sub| {
+                                if let JVal::Obj(o) = sub {
+                                    matches!(jobj_get(o, "type"), Some(JVal::Str(t)) if t == "ByteLevel")
+                                } else {
+                                    false
+                                }
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         };
 
@@ -666,6 +685,11 @@ impl BpeTokenizer {
     /// Vocabulary size (number of distinct token strings with assigned IDs).
     pub fn vocab_size(&self) -> usize {
         self.token_to_id.len()
+    }
+
+    /// Whether this tokenizer uses byte-level encoding (GPT-2 convention).
+    pub fn is_byte_level(&self) -> bool {
+        self.byte_level
     }
 
     /// Encode text into a sequence of token IDs.
@@ -1198,6 +1222,23 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, DataError::Io(_)));
+    }
+
+    #[test]
+    fn bpe_qwen_byte_level_decode() {
+        let path = "/media/llm-data/models/qwen2.5-0.5b/tokenizer.json";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skip: qwen tokenizer not found at {path}");
+            return;
+        }
+        let tok = BpeTokenizer::from_file(path).unwrap();
+        assert!(tok.byte_level, "Qwen tokenizer must detect as byte_level");
+
+        let text = "The capital of France is Paris";
+        let ids = tok.encode(text);
+        let decoded = tok.decode(&ids);
+        assert!(!decoded.contains('Ġ'), "decoded text must not contain raw Ġ: {decoded}");
+        assert_eq!(decoded, text, "roundtrip must match");
     }
 
     #[test]

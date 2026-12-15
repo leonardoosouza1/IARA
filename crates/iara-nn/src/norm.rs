@@ -126,6 +126,15 @@ impl RmsNorm {
         }
     }
 
+    /// Create an inference-only RMSNorm (no grad/m/v to save VRAM).
+    pub fn new_inference(name: &str, d_model: usize, eps: f32, dtype: DType) -> Self {
+        Self {
+            weight: Param::ones_inference_only(format!("{name}.weight"), &[1, d_model], dtype),
+            eps,
+            d_model,
+        }
+    }
+
     /// Collect references to trainable parameters.
     pub fn params(&self) -> Vec<&Param> {
         vec![&self.weight]

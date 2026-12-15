@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 iara-hip = { path = "../iara-hip" }
+iara-kernels = { path = "../iara-kernels" }
 iara-tensor = { path = "../iara-tensor" }
 iara-nn = { path = "../iara-nn" }
 iara-ckpt = { path = "../iara-ckpt" }

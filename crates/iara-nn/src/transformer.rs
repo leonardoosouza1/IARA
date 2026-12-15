@@ -185,20 +185,42 @@ impl TransformerBlock {
         bias: bool,
         dtype: DType,
     ) -> Self {
+        Self::new_swiglu_ex(name, layer_idx, d_model, n_heads, n_kv_heads, d_ff, eps, bias, dtype, false)
+    }
+
+    /// Create a SwiGLU block, optionally inference-only (no grad/m/v).
+    pub fn new_swiglu_ex(
+        name: &str,
+        layer_idx: usize,
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        d_ff: usize,
+        eps: f32,
+        bias: bool,
+        dtype: DType,
+        inference_only: bool,
+    ) -> Self {
         let make_norm = |suffix: &str| -> NormLayer {
-            NormLayer::RMS(RmsNorm::new(&format!("{name}.{suffix}"), d_model, eps, dtype))
+            if inference_only {
+                NormLayer::RMS(RmsNorm::new_inference(&format!("{name}.{suffix}"), d_model, eps, dtype))
+            } else {
+                NormLayer::RMS(RmsNorm::new(&format!("{name}.{suffix}"), d_model, eps, dtype))
+            }
         };
         Self {
             norm1: make_norm("ln1"),
-            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, n_kv_heads, bias, dtype),
+            attention: if inference_only {
+                Attention::new_inference(&format!("{name}.attn"), d_model, n_heads, n_kv_heads, bias, dtype)
+            } else {
+                Attention::new(&format!("{name}.attn"), d_model, n_heads, n_kv_heads, bias, dtype)
+            },
             norm2: make_norm("ln2"),
-            mlp: MlpBlock::Swiglu(SwigluMlp::new(
-                &format!("{name}.mlp"),
-                d_model,
-                d_ff,
-                bias,
-                dtype,
-            )),
+            mlp: if inference_only {
+                MlpBlock::Swiglu(SwigluMlp::new_inference(&format!("{name}.mlp"), d_model, d_ff, bias, dtype))
+            } else {
+                MlpBlock::Swiglu(SwigluMlp::new(&format!("{name}.mlp"), d_model, d_ff, bias, dtype))
+            },
             layer_idx,
         }
     }

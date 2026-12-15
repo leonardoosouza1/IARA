@@ -11,8 +11,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use iara_data::BpeTokenizer;
-use iara_nn::Layout;
-use iara_train::{HfLoader, HfModelConfig};
+use iara_hip::dispatch::GpuContext;
+use iara_nn::{Layout, NormType};
+use iara_tensor::DType;
+use iara_train::{create_blocks_inference, HfLoader, HfModelConfig, TransformerModel};
 
 use crate::generate::{self, ForwardPass, GenerateConfig};
 
@@ -28,6 +30,14 @@ pub struct ModelServer {
     weights: HashMap<String, Vec<f32>>,
     /// HF model config (rope_theta, rms_norm_eps, etc.)
     hf_config: HfModelConfig,
+    /// GPU forward pass (None if GPU init failed).
+    gpu_fwd: Option<GpuInferenceState>,
+}
+
+/// GPU state for real transformer forward pass.
+struct GpuInferenceState {
+    model: TransformerModel,
+    gpu: GpuContext,
 }
 
 impl ModelServer {
@@ -78,8 +88,8 @@ impl ModelServer {
         let tokenizer = BpeTokenizer::from_file(&tokenizer_path)
             .map_err(|e| format!("failed to load tokenizer: {e}"))?;
         eprintln!(
-            "[iara-serve] tokenizer: {} vocab entries",
-            tokenizer.vocab_size(),
+            "[iara-serve] tokenizer: {} vocab entries, byte_level={}",
+            tokenizer.vocab_size(), tokenizer.is_byte_level(),
         );
 
         // 3. Load weights.
@@ -94,6 +104,21 @@ impl ModelServer {
             total_params,
         );
 
+        // 4. Initialize GPU and build TransformerModel.
+        let gpu_fwd = match Self::init_gpu(&layout, &hf_config, &weights) {
+            Ok(state) => {
+                eprintln!(
+                    "[iara-serve] GPU forward pass ready ({} params loaded)",
+                    state.model.n_params(),
+                );
+                Some(state)
+            }
+            Err(e) => {
+                eprintln!("[iara-serve] GPU init failed, using host fallback: {e}");
+                None
+            }
+        };
+
         let path_str = dir_str.to_string();
         Ok(Self {
             layout,
@@ -101,23 +126,110 @@ impl ModelServer {
             tokenizer,
             weights,
             hf_config,
+            gpu_fwd,
         })
+    }
+
+    /// Initialize GPU context and build a TransformerModel with loaded weights.
+    fn init_gpu(
+        layout: &Layout,
+        hf_config: &HfModelConfig,
+        weights: &HashMap<String, Vec<f32>>,
+    ) -> Result<GpuInferenceState, String> {
+        let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE)
+            .map_err(|e| format!("GpuContext: {e}"))?;
+
+        let eps = hf_config.rms_norm_eps as f32;
+        let has_bias = true; // Qwen2 uses bias on Q/K/V attention projections
+        let blocks = create_blocks_inference(layout, NormType::RmsNorm, eps, has_bias, DType::F32);
+        let mut model = TransformerModel::new_inference(
+            layout.clone(),
+            blocks,
+            NormType::RmsNorm,
+            eps,
+            has_bias,
+            DType::F32,
+        );
+
+        // Debug: dump a few reference values BEFORE uploading to GPU
+        if let Some(emb_data) = weights.get("embed.weight") {
+            let d = layout.d_model;
+            let tok = 785; // "The" in Qwen2.5
+            let start = tok * d;
+            eprintln!("[diag] embed.weight[{tok}][0..8] = {:?}", &emb_data[start..start+8]);
+        }
+        if let Some(norm_data) = weights.get("final_norm.weight") {
+            eprintln!("[diag] final_norm.weight[0..8] = {:?}", &norm_data[..8]);
+        }
+        if let Some(q0) = weights.get("layers.0.attn.q.weight") {
+            eprintln!("[diag] layers.0.attn.q.weight[0..8] = {:?}", &q0[..8]);
+        }
+
+        let loaded = model.load_hf_weights(weights);
+        let expected = weights.len();
+        eprintln!("[iara-serve] loaded {loaded}/{expected} weight tensors to GPU");
+
+        // Debug: download first 8 values of tok_embed from GPU and compare
+        {
+            let emb_w = model.tok_embed.weight();
+            let d = layout.d_model;
+            let tok = 785usize;
+            let mut buf = vec![0.0f32; 8];
+            let src_offset = (tok * d) * std::mem::size_of::<f32>();
+            unsafe {
+                let src = (emb_w.ptr() as *const u8).add(src_offset) as *const f32;
+                iara_hip::ffi::hipMemcpy(
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    src as *const std::ffi::c_void,
+                    8 * std::mem::size_of::<f32>(),
+                    iara_hip::ffi::HIP_MEMCPY_D2H,
+                );
+            }
+            eprintln!("[diag] GPU tok_embed[{tok}][0..8] = {:?}", buf);
+        }
+
+        let rope_base = hf_config.rope_theta as f32;
+        model.init_rope_cache(rope_base, &mut gpu);
+        eprintln!("[iara-serve] RoPE cache initialized (base={rope_base})");
+
+        Ok(GpuInferenceState { model, gpu })
     }
 
     /// Run a completion: tokenize prompt, generate tokens, decode to string.
     pub fn complete(&mut self, prompt: &str, config: &GenerateConfig) -> CompletionResult {
+        let t0 = std::time::Instant::now();
+
         // 1. Tokenize.
         let prompt_ids = self.tokenizer.encode(prompt);
         let prompt_tokens = prompt_ids.len();
 
         // 2. Generate via the ForwardPass trait.
-        let mut fwd = HostForwardPass {
-            weights: &self.weights,
-            layout: &self.layout,
-            hf_config: &self.hf_config,
+        let generated_ids = if let Some(ref mut gpu_state) = self.gpu_fwd {
+            let mut fwd = GpuForwardPass {
+                model: &mut gpu_state.model,
+                gpu: &mut gpu_state.gpu,
+            };
+            generate::generate(&mut fwd, &prompt_ids, config)
+        } else {
+            let mut fwd = HostForwardPass {
+                weights: &self.weights,
+                layout: &self.layout,
+                hf_config: &self.hf_config,
+            };
+            generate::generate(&mut fwd, &prompt_ids, config)
         };
-        let generated_ids = generate::generate(&mut fwd, &prompt_ids, config);
         let completion_tokens = generated_ids.len();
+
+        let elapsed = t0.elapsed();
+        let gen_tok_s = if completion_tokens > 0 && elapsed.as_secs_f64() > 0.0 {
+            completion_tokens as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[perf] prompt={} gen={} elapsed={:.1}ms  {:.1} tok/s",
+            prompt_tokens, completion_tokens, elapsed.as_secs_f64() * 1000.0, gen_tok_s
+        );
 
         // 3. Decode.
         let text = self.tokenizer.decode(&generated_ids);
@@ -127,6 +239,11 @@ impl ModelServer {
             prompt_tokens,
             completion_tokens,
         }
+    }
+
+    /// Whether the GPU forward pass is active.
+    pub fn has_gpu(&self) -> bool {
+        self.gpu_fwd.is_some()
     }
 
     /// The model's layout.
@@ -158,6 +275,24 @@ pub struct CompletionResult {
     pub prompt_tokens: usize,
     /// Number of generated tokens.
     pub completion_tokens: usize,
+}
+
+/// GPU forward pass using the full TransformerModel.
+struct GpuForwardPass<'a> {
+    model: &'a mut TransformerModel,
+    gpu: &'a mut GpuContext,
+}
+
+impl ForwardPass for GpuForwardPass<'_> {
+    fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+        self.model.forward_inference(tokens, self.gpu)
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.model.layout().vocab_size
+    }
+
+    fn reset(&mut self) {}
 }
 
 /// Host-side forward pass using loaded weights.

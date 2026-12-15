@@ -383,6 +383,28 @@ pub fn create_blocks(
     bias: bool,
     dtype: DType,
 ) -> Vec<TransformerBlock> {
+    create_blocks_ex(layout, norm_type, eps, bias, dtype, false)
+}
+
+/// Create blocks for inference only (no grad/m/v to save VRAM).
+pub fn create_blocks_inference(
+    layout: &Layout,
+    norm_type: NormType,
+    eps: f32,
+    bias: bool,
+    dtype: DType,
+) -> Vec<TransformerBlock> {
+    create_blocks_ex(layout, norm_type, eps, bias, dtype, true)
+}
+
+fn create_blocks_ex(
+    layout: &Layout,
+    norm_type: NormType,
+    eps: f32,
+    bias: bool,
+    dtype: DType,
+    inference_only: bool,
+) -> Vec<TransformerBlock> {
     (0..layout.n_layers)
         .map(|i| {
             let name = format!("layer.{i}");
@@ -399,7 +421,7 @@ pub fn create_blocks(
                     bias,
                     dtype,
                 ),
-                NormType::RmsNorm => TransformerBlock::new_swiglu(
+                NormType::RmsNorm => TransformerBlock::new_swiglu_ex(
                     &name,
                     i,
                     layout.d_model,
@@ -409,6 +431,7 @@ pub fn create_blocks(
                     eps,
                     bias,
                     dtype,
+                    inference_only,
                 ),
             }
         })
