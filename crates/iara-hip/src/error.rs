@@ -13,12 +13,19 @@ pub enum HipError {
         /// Human-readable description.
         msg: String,
     },
+    /// The HIP/hipBLAS/hipSOLVER library could not be loaded at runtime
+    /// (ROCm not installed, library not found, symbol missing, etc.).
+    NotAvailable {
+        /// Human-readable description of the loading failure.
+        msg: String,
+    },
 }
 
 impl std::fmt::Display for HipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HipError::Hip { code, msg } => write!(f, "HIP error {code}: {msg}"),
+            HipError::NotAvailable { msg } => write!(f, "HIP runtime not available: {msg}"),
         }
     }
 }

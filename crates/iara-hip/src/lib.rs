@@ -7,10 +7,12 @@
 //! This crate is the only one that talks to the HIP runtime directly.
 //! Everything else goes through [`iara-tensor`] or higher.
 
+pub mod dynload;
 pub mod ffi;
 pub mod error;
 pub mod device;
 pub mod memory;
+pub mod pool;
 pub mod stream;
 pub mod kernel;
 pub mod blas;
