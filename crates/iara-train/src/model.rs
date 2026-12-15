@@ -1375,8 +1375,10 @@ impl TransformerModel {
         let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
         let cache_len = cache.current_len;
         let total_len = all_tokens.len();
+        if total_len <= cache_len {
+            return vec![0.0; self.layout.vocab_size];
+        }
         let new_len = total_len - cache_len;
-        assert!(new_len >= 1, "no new tokens");
         assert!(total_len <= cache.max_seq, "sequence exceeds KV cache max_seq");
         let n_layers = n_layers.min(self.blocks.len());
 
@@ -1422,9 +1424,9 @@ impl TransformerModel {
                                        n_kv_heads, kv_dim, kv_len, cache_len, gpu);
         }
 
-        // Fill KV cache for remaining layers with zeros/skip — but we DON'T
-        // update kv_cache.current_len here. The caller must handle cache state.
-        // The draft tokens' KV entries will be overwritten during validation.
+        // Update cache.current_len so the next early-exit call processes
+        // only new tokens, not the ones we already cached.
+        self.kv_cache.as_mut().unwrap().current_len = total_len;
 
         // Final norm + head on the early-exit hidden states.
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
