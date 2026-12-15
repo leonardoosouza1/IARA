@@ -77,6 +77,8 @@ pub struct ModelBuffers {
     pub logits: Tensor,
     /// Per-token cross-entropy loss: `[N]`.
     pub loss_buf: Tensor,
+    /// Scalar buffer for GPU-side loss reduction: `[1]`.
+    pub loss_scalar: Tensor,
 
     // ── Backward gradient scratch ────────────────────────────────────
 
@@ -157,6 +159,7 @@ impl ModelBuffers {
             mlp_gate_pre_act: z(n, ff),
             logits:         z(n, v),
             loss_buf:       z1(n),
+            loss_scalar:    z1(1),
             // Backward
             dx:             z(n, d),
             d_residual:     z(n, d),
@@ -249,6 +252,7 @@ impl ModelBuffers {
             mlp_gate_pre_act: z(n, ff),
             logits:         z(n, v),
             loss_buf:       z1(n),
+            loss_scalar:    z1(1),
             // Backward
             dx:             z(n, d),
             d_residual:     z(n, d),
@@ -288,7 +292,7 @@ impl ModelBuffers {
         // Backward: 3×(n*d) + 4×(n*q_dim) + (scores_rows*seq) + 3×(n*ff) + (n*v)
         let forward_2d = 3 * (n * d) + 3 * (n * kv_dim) + 4 * (n * q_dim)
             + (scores_rows * seq_len) + 5 * (n * ff) + (n * v);
-        let forward_1d = 2 * n + n; // mean, rstd, loss_buf
+        let forward_1d = 2 * n + n + 1; // mean, rstd, loss_buf, loss_scalar
         let backward_2d = 3 * (n * d) + 4 * (n * q_dim)
             + (scores_rows * seq_len) + 3 * (n * ff) + (n * v);
         (forward_2d + forward_1d + backward_2d) * el
@@ -421,6 +425,11 @@ pub struct TransformerModel {
     kv_scores_dev: GpuPtr,
     /// Capacity (elements) of kv_scores_dev.
     kv_scores_cap: usize,
+    /// GPU allocation for argmax result: 1 i32 on device. Lazily allocated.
+    argmax_dev: GpuPtr,
+    /// Reusable host-side logits buffer to avoid alloc per token.
+    /// Size is vocab_size once allocated.
+    logits_host_buf: Vec<f32>,
 
     // ── Activation checkpointing ────────────────────────────────────
 
@@ -543,6 +552,8 @@ impl TransformerModel {
             kv_cache: None,
             kv_scores_dev: GpuPtr::null(),
             kv_scores_cap: 0,
+            argmax_dev: GpuPtr::null(),
+            logits_host_buf: Vec::new(),
             saved_block_inputs,
         }
     }
@@ -670,11 +681,16 @@ impl TransformerModel {
             ).expect("cross_entropy_fwd");
         }
 
-        // D2H the per-token losses and compute mean on host.
-        let mut loss_host = vec![0.0f32; n];
-        unsafe { gpu.copy_d2h(loss_ptr, &mut loss_host).expect("D2H loss"); }
-        let total: f64 = loss_host.iter().map(|&x| x as f64).sum();
-        total / n as f64
+        // Reduce per-token losses on GPU, D2H only the scalar sum.
+        // Avoids downloading all N losses + CPU sum (forced GPU sync per step).
+        let scalar_ptr = gpu_ptr_of(&self.bufs.loss_scalar);
+        unsafe {
+            gpu.reduce_sum_f32(loss_ptr, scalar_ptr, n)
+                .expect("reduce_sum loss");
+        }
+        let mut loss_scalar = [0.0f32; 1];
+        unsafe { gpu.copy_d2h(scalar_ptr, &mut loss_scalar).expect("D2H loss scalar"); }
+        loss_scalar[0] as f64 / n as f64
     }
 
     /// Run the forward pass for inference: tokens -> logits (no loss computation).
@@ -723,18 +739,27 @@ impl TransformerModel {
         // Transformer block stack.
         for block_idx in 0..self.blocks.len() {
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
-
-            // norm1
-            match &self.blocks[block_idx].norm1 {
-                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
-            }
-
-            // Save residual
+            let x_ptr = gpu_ptr_of(&ibufs.x);
             let res_ptr = gpu_ptr_of(&ibufs.residual);
-            unsafe {
-                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n * d * size_of::<f32>())
-                    .expect("D2D residual save");
+
+            // ── norm1 + save residual (fused: 1 launch instead of 2) ─
+            if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm1.rms_params() {
+                unsafe {
+                    gpu.fused_rmsnorm_residual(
+                        x_ptr, gpu_ptr_of(&ibufs.norm_out), res_ptr,
+                        w_ptr, gpu_ptr_of(&ibufs.norm_rstd),
+                        n, d, eps,
+                    ).expect("fused_rmsnorm_residual norm1");
+                }
+            } else {
+                match &self.blocks[block_idx].norm1 {
+                    NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                    NormLayer::RMS(_) => unreachable!(),
+                }
+                unsafe {
+                    gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                        .expect("D2D residual save");
+                }
             }
 
             // attention
@@ -755,24 +780,32 @@ impl TransformerModel {
                 gpu,
             );
 
-            // residual add
+            // ── post-attn add + norm2 + save residual (fused: 1 launch instead of 3) ─
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let x_ptr = gpu_ptr_of(&ibufs.x);
             let res_ptr = gpu_ptr_of(&ibufs.residual);
-            unsafe {
-                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n * d)
-                    .expect("residual add post-attn");
-            }
-
-            // norm2
-            match &self.blocks[block_idx].norm2 {
-                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
-            }
-
-            // Save residual for MLP
-            unsafe {
-                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n * d * size_of::<f32>())
-                    .expect("D2D residual save mlp");
+            if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm2.rms_params() {
+                unsafe {
+                    gpu.fused_residual_add_rmsnorm(
+                        x_ptr, res_ptr, res_ptr,
+                        gpu_ptr_of(&ibufs.norm_out), w_ptr,
+                        gpu_ptr_of(&ibufs.norm_rstd),
+                        n, d, eps,
+                    ).expect("fused_residual_add_rmsnorm post-attn");
+                }
+            } else {
+                unsafe {
+                    gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                        .expect("residual add post-attn");
+                }
+                match &self.blocks[block_idx].norm2 {
+                    NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                    NormLayer::RMS(_) => unreachable!(),
+                }
+                unsafe {
+                    gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                        .expect("D2D residual save mlp");
+                }
             }
 
             // MLP
@@ -799,7 +832,7 @@ impl TransformerModel {
                 }
             }
 
-            // residual add
+            // residual add post-mlp
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
             let res_ptr = gpu_ptr_of(&ibufs.residual);
             unsafe {
@@ -952,18 +985,27 @@ impl TransformerModel {
         for block_idx in 0..self.blocks.len() {
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
             let n_new = b * new_len;
-
-            // norm1
-            match &self.blocks[block_idx].norm1 {
-                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
-            }
-
-            // Save residual
+            let x_ptr = gpu_ptr_of(&ibufs.x);
             let res_ptr = gpu_ptr_of(&ibufs.residual);
-            unsafe {
-                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
-                    .expect("D2D residual save");
+
+            // ── norm1 + save residual (fused: 1 launch instead of 2) ─
+            if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm1.rms_params() {
+                unsafe {
+                    gpu.fused_rmsnorm_residual(
+                        x_ptr, gpu_ptr_of(&ibufs.norm_out), res_ptr,
+                        w_ptr, gpu_ptr_of(&ibufs.norm_rstd),
+                        n_new, d, eps,
+                    ).expect("fused_rmsnorm_residual norm1");
+                }
+            } else {
+                match &self.blocks[block_idx].norm1 {
+                    NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                    NormLayer::RMS(_) => unreachable!(),
+                }
+                unsafe {
+                    gpu.copy_d2d(x_ptr, res_ptr, n_new * d * size_of::<f32>())
+                        .expect("D2D residual save");
+                }
             }
 
             // Q/K/V projections (only for new tokens)
@@ -1011,7 +1053,7 @@ impl TransformerModel {
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
 
             if new_len == 1 {
-                // Fused decode: Q·K→softmax→·V in one kernel, no score matrix.
+                // Fused decode: Q·K->softmax->·V in one kernel, no score matrix.
                 unsafe {
                     gpu.fused_attn_decode_f32(
                         view_gpu_ptr(ibufs.q_buf.view()),
@@ -1038,24 +1080,32 @@ impl TransformerModel {
             // Output projection
             self.blocks[block_idx].attention.out_proj.forward(gpu, ibufs.attn_buf.view(), ibufs.x.view());
 
-            // residual add
+            // ── post-attn add + norm2 + save residual (fused: 1 launch instead of 3) ─
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let x_ptr = gpu_ptr_of(&ibufs.x);
             let res_ptr = gpu_ptr_of(&ibufs.residual);
-            unsafe {
-                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
-                    .expect("residual add post-attn");
-            }
-
-            // norm2
-            match &self.blocks[block_idx].norm2 {
-                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
-            }
-
-            // Save residual for MLP
-            unsafe {
-                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
-                    .expect("D2D residual save mlp");
+            if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm2.rms_params() {
+                unsafe {
+                    gpu.fused_residual_add_rmsnorm(
+                        x_ptr, res_ptr, res_ptr,
+                        gpu_ptr_of(&ibufs.norm_out), w_ptr,
+                        gpu_ptr_of(&ibufs.norm_rstd),
+                        n_new, d, eps,
+                    ).expect("fused_residual_add_rmsnorm post-attn");
+                }
+            } else {
+                unsafe {
+                    gpu.add_f32(x_ptr, res_ptr, x_ptr, n_new * d)
+                        .expect("residual add post-attn");
+                }
+                match &self.blocks[block_idx].norm2 {
+                    NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                    NormLayer::RMS(_) => unreachable!(),
+                }
+                unsafe {
+                    gpu.copy_d2d(x_ptr, res_ptr, n_new * d * size_of::<f32>())
+                        .expect("D2D residual save mlp");
+                }
             }
 
             // MLP
@@ -1071,7 +1121,7 @@ impl TransformerModel {
                 }
             }
 
-            // residual add
+            // residual add post-mlp
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
             let res_ptr = gpu_ptr_of(&ibufs.residual);
             unsafe {
@@ -1100,10 +1150,116 @@ impl TransformerModel {
         let logits_dev_last = GpuPtr(unsafe {
             (logits_ptr.0 as *mut f32).add(last_offset) as *mut c_void
         });
-        let mut logits_host = vec![0.0f32; v];
-        unsafe { gpu.copy_d2h(logits_dev_last, &mut logits_host).expect("D2H logits"); }
+        // Reuse host buffer to avoid alloc per token.
+        if self.logits_host_buf.len() < v {
+            self.logits_host_buf.resize(v, 0.0);
+        }
+        unsafe { gpu.copy_d2h(logits_dev_last, &mut self.logits_host_buf[..v]).expect("D2H logits"); }
 
-        logits_host
+        self.logits_host_buf[..v].to_vec()
+    }
+
+    /// GPU-only argmax for cached inference: runs the full forward pass but
+    /// returns ONLY the token index (argmax of logits) without transferring the
+    /// full vocab-size logits vector to the host.
+    ///
+    /// For greedy decoding this replaces `forward_inference_cached` + CPU argmax,
+    /// eliminating a D2H of ~600 KB per token (for vocab_size=151936).
+    /// Only 4 bytes (one i32) come back from the GPU.
+    pub fn forward_inference_cached_argmax(
+        &mut self,
+        all_tokens: &[u32],
+        gpu: &mut GpuContext,
+    ) -> u32 {
+        let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
+        let cache_len = cache.current_len;
+        let total_len = all_tokens.len();
+        let new_len = total_len - cache_len;
+        assert!(new_len >= 1, "no new tokens");
+        assert!(total_len <= cache.max_seq, "sequence exceeds KV cache max_seq");
+
+        let new_tokens = &all_tokens[cache_len..];
+
+        let b = 1usize;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+        let d_head = self.layout.d_head();
+        let n_heads = self.layout.n_heads;
+        let n_kv_heads = self.layout.n_kv_heads;
+        let kv_dim = n_kv_heads * d_head;
+        let kv_len = total_len;
+
+        // (Re)allocate inference buffers for the new_len tokens.
+        let need_realloc = match &self.infer_bufs {
+            Some((_, alloc_t)) => new_len > *alloc_t,
+            None => true,
+        };
+        if need_realloc {
+            let new_bufs = ModelBuffers::alloc(b, new_len, &self.layout, DType::F32);
+            self.infer_bufs = Some((new_bufs, new_len));
+        }
+
+        // Upload only the new token IDs.
+        self.ensure_id_buffers(new_len, gpu);
+        let ids_i32: Vec<i32> = new_tokens.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+        }
+
+        // Token embedding.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let x_ptr = gpu_ptr_of(&ibufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd_offset(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d, cache_len)
+                .expect("embed_fwd");
+        }
+
+        // Transformer block stack with KV caching.
+        for block_idx in 0..self.blocks.len() {
+            self.forward_cached_block(block_idx, b, new_len, d, d_head, n_heads,
+                                       n_kv_heads, kv_dim, kv_len, cache_len, gpu);
+        }
+
+        // Update cache length.
+        self.kv_cache.as_mut().unwrap().current_len = total_len;
+
+        // Final layer norm.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        match &self.ln_f {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+
+        // Output projection.
+        self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
+
+        // GPU argmax on the last token's logits — no D2H of the full vocab vector.
+        let n_new = b * new_len;
+        let last_offset = (n_new - 1) * v;
+        let logits_ptr = gpu_ptr_of(&ibufs.logits);
+        let logits_dev_last = GpuPtr(unsafe {
+            (logits_ptr.0 as *mut f32).add(last_offset) as *mut c_void
+        });
+
+        // Lazily allocate the 1-element argmax result buffer on GPU.
+        if self.argmax_dev.is_null() {
+            self.argmax_dev = gpu.alloc_i32(1).expect("alloc argmax_dev");
+        }
+
+        unsafe {
+            gpu.argmax_f32(logits_dev_last, self.argmax_dev, v).expect("argmax_f32");
+        }
+
+        // D2H just 1 i32 (4 bytes) instead of vocab_size * 4 bytes.
+        let mut result = [0i32; 1];
+        unsafe {
+            gpu.copy_d2h_i32(self.argmax_dev, &mut result).expect("D2H argmax");
+        }
+
+        result[0] as u32
     }
 
     /// Forward one transformer block (norm1 -> attn -> residual -> norm2 -> mlp -> residual).
@@ -1118,23 +1274,30 @@ impl TransformerModel {
         d: usize,
         gpu: &mut GpuContext,
     ) {
-        let x_view = self.bufs.x.view();
-        let norm_out = self.bufs.norm_out.view();
-        let mean_view = self.bufs.norm_mean.view();
-        let rstd_view = self.bufs.norm_rstd.view();
-
-        // ── norm1 ────────────────────────────────────────────────────
-        match &self.blocks[block_idx].norm1 {
-            NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
-            NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
-        }
-
-        // ── Save residual: residual = x (D2D copy) ──────────────────
         let x_ptr = gpu_ptr_of(&self.bufs.x);
         let res_ptr = gpu_ptr_of(&self.bufs.residual);
-        unsafe {
-            gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
-                .expect("D2D residual save");
+
+        // ── norm1 + save residual ────────────────────────────────────
+        // Fused: 1 launch instead of 2 (rms_norm_fwd + D2D copy).
+        if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm1.rms_params() {
+            unsafe {
+                gpu.fused_rmsnorm_residual(
+                    x_ptr, gpu_ptr_of(&self.bufs.norm_out), res_ptr,
+                    w_ptr, gpu_ptr_of(&self.bufs.norm_rstd),
+                    n, d, eps,
+                ).expect("fused_rmsnorm_residual norm1");
+            }
+        } else {
+            // LayerNorm fallback: separate norm + D2D copy.
+            let x_view = self.bufs.x.view();
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.forward(gpu, x_view, self.bufs.norm_out.view(), self.bufs.norm_mean.view(), self.bufs.norm_rstd.view()),
+                NormLayer::RMS(_) => unreachable!(),
+            }
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
         }
 
         // ── attention ────────────────────────────────────────────────
@@ -1155,26 +1318,32 @@ impl TransformerModel {
             gpu,
         );
 
-        // ── residual add: x = attn_out + residual ───────────────────
-        unsafe {
-            gpu.add_f32(gpu_ptr_of(&self.bufs.x), res_ptr, gpu_ptr_of(&self.bufs.x), n * d)
-                .expect("residual add post-attn");
-        }
-
-        // ── norm2 ────────────────────────────────────────────────────
-        let x_view = self.bufs.x.view();
-        let norm_out = self.bufs.norm_out.view();
-        let mean_view = self.bufs.norm_mean.view();
-        let rstd_view = self.bufs.norm_rstd.view();
-        match &self.blocks[block_idx].norm2 {
-            NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
-            NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
-        }
-
-        // ── Save residual for MLP path ──────────────────────────────
-        unsafe {
-            gpu.copy_d2d(gpu_ptr_of(&self.bufs.x), res_ptr, n * d * size_of::<f32>())
-                .expect("D2D residual save mlp");
+        // ── post-attn add + norm2 + save residual for MLP ───────────
+        // Fused: 1 launch instead of 3 (add + rms_norm_fwd + D2D copy).
+        if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm2.rms_params() {
+            unsafe {
+                gpu.fused_residual_add_rmsnorm(
+                    gpu_ptr_of(&self.bufs.x), res_ptr, res_ptr,
+                    gpu_ptr_of(&self.bufs.norm_out), w_ptr,
+                    gpu_ptr_of(&self.bufs.norm_rstd),
+                    n, d, eps,
+                ).expect("fused_residual_add_rmsnorm post-attn");
+            }
+        } else {
+            // LayerNorm fallback: separate add + norm + D2D copy.
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&self.bufs.x), res_ptr, gpu_ptr_of(&self.bufs.x), n * d)
+                    .expect("residual add post-attn");
+            }
+            let x_view = self.bufs.x.view();
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::LN(ln) => ln.forward(gpu, x_view, self.bufs.norm_out.view(), self.bufs.norm_mean.view(), self.bufs.norm_rstd.view()),
+                NormLayer::RMS(_) => unreachable!(),
+            }
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&self.bufs.x), res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
         }
 
         // ── MLP ──────────────────────────────────────────────────────
@@ -1428,6 +1597,8 @@ impl TransformerModel {
             self.bufs.d_v.view(),       // d_v_exp
             self.bufs.d_attn.view(),
             self.bufs.d_scores.view(),
+            self.bufs.k_buf.view(),     // scratch for dk_reduced (GQA) — free after Phase 1 recompute
+            self.bufs.v_buf.view(),     // scratch for dv_reduced (GQA) — free after Phase 1 recompute
             batch,
             seq_len,
             gpu,
@@ -1534,12 +1705,16 @@ impl TransformerModel {
         }
         self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
 
+        // D2H only the last new token's logits (not the full n_new * v buffer).
         let n_new = b * new_len;
         let last_offset = (n_new - 1) * v;
-        let mut logits_host = vec![0.0f32; n_new * v];
         let logits_ptr = gpu_ptr_of(&ibufs.logits);
-        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
-        logits_host[last_offset..last_offset + v].to_vec()
+        let logits_dev_last = GpuPtr(unsafe {
+            (logits_ptr.0 as *mut f32).add(last_offset) as *mut c_void
+        });
+        let mut logits_host = vec![0.0f32; v];
+        unsafe { gpu.copy_d2h(logits_dev_last, &mut logits_host).expect("D2H logits"); }
+        logits_host
     }
 
     /// Forward inference for validation: process multiple new tokens at once,
@@ -1742,21 +1917,36 @@ impl TransformerModel {
         // Output projection
         self.blocks[block_idx].attention.out_proj.forward(gpu, ibufs.attn_buf.view(), ibufs.x.view());
 
-        // Residual add post-attn
+        // Fused residual add + norm2: saves 1 kernel launch + 1 VRAM round-trip per block.
+        // x = x + residual (in-place), then norm_out = rms_norm(x).
+        // Falls back to separate add + norm for LayerNorm.
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
         let res_ptr = gpu_ptr_of(&ibufs.residual);
-        unsafe {
-            gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
-                .expect("residual add post-attn");
-        }
-
-        // norm2
         match &self.blocks[block_idx].norm2 {
-            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => {
+                unsafe {
+                    gpu.fused_add_rms_norm_fwd(
+                        gpu_ptr_of(&ibufs.x),
+                        res_ptr,
+                        gpu_ptr_of(&ibufs.norm_out),
+                        gpu_ptr_of(rms.weight.weight()),
+                        gpu_ptr_of(&ibufs.norm_rstd),
+                        n_new,
+                        d,
+                        rms.eps,
+                    ).expect("fused_add_rms_norm post-attn");
+                }
+            }
+            NormLayer::LN(ln) => {
+                unsafe {
+                    gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                        .expect("residual add post-attn");
+                }
+                ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view());
+            }
         }
 
-        // Save residual for MLP
+        // Save residual for MLP (x now contains x + residual from fused/separate add above)
         unsafe {
             gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
                 .expect("D2D residual save mlp");
@@ -2036,6 +2226,10 @@ impl Drop for TransformerModel {
         // KV-cached attention score buffer.
         if !self.kv_scores_dev.is_null() {
             unsafe { hip_ffi::hipFree(self.kv_scores_dev.0); }
+        }
+        // Argmax result buffer.
+        if !self.argmax_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.argmax_dev.0); }
         }
         // Quantized weight buffers on GPU (not managed by Tensor RAII).
         fn free_linear_quant(linear: &mut Linear) {

@@ -70,6 +70,10 @@ pub fn silu_backward(gpu: &mut GpuContext, pre_act: TensorView<'_>, dy: TensorVi
 
 /// SwiGLU forward: out = SiLU(gate) * up.
 ///
+/// Uses the fused kernel (`fused_swiglu_save`) that saves the gate
+/// pre-activation and computes silu(gate)*up in a single launch,
+/// eliminating a separate D2D copy.
+///
 /// - `gate`: gate input [N, d_ff]
 /// - `up`: up-projection input [N, d_ff]
 /// - `out`: output [N, d_ff]
@@ -83,8 +87,8 @@ pub fn swiglu_forward(
 ) {
     let n = gate.len();
     unsafe {
-        gpu.copy_d2d(vptr(gate), vptr(pre_act), n * 4).expect("swiglu_fwd: save pre_act");
-        gpu.swiglu_fwd(vptr(gate), vptr(up), vptr(out), n).expect("swiglu_fwd: kernel");
+        gpu.fused_swiglu_save(vptr(gate), vptr(up), vptr(out), vptr(pre_act), n)
+            .expect("fused_swiglu_save: kernel");
     }
 }
 

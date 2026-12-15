@@ -18,6 +18,7 @@
 //! | `gemm_matcore` | MFMA/WMMA/scalar GEMM with matrix-core acceleration |
 //! | `loss`       | Cross-entropy, softmax, one-hot, reductions |
 //! | `moe`        | MoE top-K gate, combine, backward |
+//! | `fused`      | Fused residual+norm, fused SwiGLU+save (launch reduction) |
 //! | `norm`       | LayerNorm, RMSNorm fwd/bwd |
 
 /// GPU architecture this was compiled for (e.g. `"gfx1030"`).

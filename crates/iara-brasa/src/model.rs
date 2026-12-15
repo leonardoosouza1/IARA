@@ -1006,6 +1006,8 @@ impl BrasaModel {
                 scratch.d_v_exp.view(),
                 scratch.d_attn.view(),
                 scratch.d_scores.view(),
+                scratch.k_buf.view(),   // scratch for dk_reduced (GQA)
+                scratch.v_buf.view(),   // scratch for dv_reduced (GQA)
                 batch, seq_len,
                 gpu,
             );

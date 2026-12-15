@@ -234,6 +234,44 @@ void rms_norm_fwd_f32_v4(const float* __restrict__ x, float* __restrict__ y,
     if (threadIdx.x == 0) rstd_out[row] = rs;
 }
 
+// ---- Fused residual add + RMSNorm forward ----
+// y[row] = rms_norm(x[row] + residual[row], g, eps)
+// Also writes the summed value back: x[row] = x[row] + residual[row]
+// Saves one VRAM round-trip compared to separate add + rms_norm.
+// One block per row.
+extern "C" __global__ __launch_bounds__(256, 4)
+void fused_add_rms_norm_fwd_f32(
+    float* __restrict__ x,              // [rows, D] input (overwritten with x+residual)
+    const float* __restrict__ residual, // [rows, D] residual to add
+    float* __restrict__ y,              // [rows, D] normalized output
+    const float* __restrict__ g,        // [D] gain
+    float* __restrict__ rstd_out,       // [rows] inverse RMS
+    int rows, int D, float eps
+) {
+    __shared__ float sh[32];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    float* xr = x + (size_t)row * D;
+    const float* rr = residual + (size_t)row * D;
+
+    // Pass 1: add residual and compute sum of squares.
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d] + rr[d];
+        xr[d] = v;         // write back summed value
+        ss += v * v;
+    }
+    float ms = block_sum_f32(ss, sh) / (float)D;
+    float rs = rsqrtf(ms + eps);
+
+    // Pass 2: normalize.
+    float* yr = y + (size_t)row * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        yr[d] = xr[d] * rs * g[d];
+
+    if (threadIdx.x == 0) rstd_out[row] = rs;
+}
+
 // ---- Gain/bias gradients (column sums) ----
 // dg[c] = sum_r dy[r,c] * xhat[r,c], db[c] = sum_r dy[r,c].
 // Works for both LayerNorm and RMSNorm: for RMSNorm pass mean = NULL (treated as 0).

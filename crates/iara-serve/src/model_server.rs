@@ -540,6 +540,10 @@ impl ForwardPass for GpuForwardPass<'_> {
         self.model.forward_inference_cached(tokens, self.gpu)
     }
 
+    fn forward_argmax(&mut self, tokens: &[u32]) -> u32 {
+        self.model.forward_inference_cached_argmax(tokens, self.gpu)
+    }
+
     fn vocab_size(&self) -> usize {
         self.model.layout().vocab_size
     }

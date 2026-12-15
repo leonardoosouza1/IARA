@@ -371,6 +371,11 @@ impl Attention {
     ///
     /// Uses the saved Q, K, V, and attention scores from forward.
     /// For GQA, dK and dV from expanded heads are reduced back via `reduce_kv`.
+    ///
+    /// `dk_reduced` / `dv_reduced` are pre-allocated scratch buffers `[N, kv_dim]`
+    /// used only when `n_rep > 1` (GQA). Pass any valid GPU tensor for MHA (unused).
+    /// Pre-allocating these avoids `hipMalloc`/`hipFree` per backward step (each is a
+    /// GPU sync point that stalls the pipeline).
     #[allow(clippy::too_many_arguments)]
     pub fn backward(
         &self,
@@ -387,6 +392,8 @@ impl Attention {
         d_v_exp: TensorView<'_>,
         d_attn: TensorView<'_>,
         d_scores: TensorView<'_>,
+        dk_reduced: TensorView<'_>,
+        dv_reduced: TensorView<'_>,
         batch: usize,
         seq_len: usize,
         gpu: &mut GpuContext,
@@ -438,19 +445,21 @@ impl Attention {
             let n = batch * seq_len;
             let kv_dim = self.n_kv_heads * self.d_head;
 
-            // Reduce expanded gradients on GPU (sum n_rep heads back to n_kv_heads)
-            let dk_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dk_reduced");
-            let dv_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dv_reduced");
+            // Reduce expanded gradients into pre-allocated scratch buffers.
+            // Previously this did hipMalloc+hipFree per backward step per block,
+            // causing GPU pipeline stalls (each is a sync point).
+            let dk_ptr = vptr(dk_reduced);
+            let dv_ptr = vptr(dv_reduced);
             unsafe {
                 gpu.reduce_kv_f32(
-                    vptr(d_k_exp), dk_dev,
+                    vptr(d_k_exp), dk_ptr,
                     batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
                 )
             }
             .expect("Attention::backward: dK reduce_kv");
             unsafe {
                 gpu.reduce_kv_f32(
-                    vptr(d_v_exp), dv_dev,
+                    vptr(d_v_exp), dv_ptr,
                     batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
                 )
             }
@@ -465,12 +474,12 @@ impl Attention {
             unsafe {
                 // dW_k += dK^T @ x
                 gpu.gemm_f32(
-                    dk_dev, vptr(x), gptr(&self.k_proj.weight),
+                    dk_ptr, vptr(x), gptr(&self.k_proj.weight),
                     kv_dim, in_dim, n, 1.0, 1.0, true, false,
                 ).expect("Attention::backward: dW_k");
                 // dx += dK @ W_k
                 gpu.gemm_f32(
-                    dk_dev, pptr(&self.k_proj.weight), vptr(dx),
+                    dk_ptr, pptr(&self.k_proj.weight), vptr(dx),
                     n, in_dim, kv_dim, 1.0, 1.0, false, false,
                 ).expect("Attention::backward: dx += dK @ W_k");
             }
@@ -479,19 +488,14 @@ impl Attention {
             unsafe {
                 // dW_v += dV^T @ x
                 gpu.gemm_f32(
-                    dv_dev, vptr(x), gptr(&self.v_proj.weight),
+                    dv_ptr, vptr(x), gptr(&self.v_proj.weight),
                     kv_dim, in_dim, n, 1.0, 1.0, true, false,
                 ).expect("Attention::backward: dW_v");
                 // dx += dV @ W_v
                 gpu.gemm_f32(
-                    dv_dev, pptr(&self.v_proj.weight), vptr(dx),
+                    dv_ptr, pptr(&self.v_proj.weight), vptr(dx),
                     n, in_dim, kv_dim, 1.0, 1.0, false, false,
                 ).expect("Attention::backward: dx += dV @ W_v");
-            }
-
-            unsafe {
-                let _ = gpu.free(dk_dev);
-                let _ = gpu.free(dv_dev);
             }
         } else {
             // MHA: d_k_exp and d_v_exp are already KV-sized

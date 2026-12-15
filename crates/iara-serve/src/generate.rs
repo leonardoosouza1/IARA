@@ -48,6 +48,16 @@ pub trait ForwardPass {
     /// Returns a Vec<f32> of length vocab_size.
     fn forward(&mut self, tokens: &[u32]) -> Vec<f32>;
 
+    /// GPU-side argmax: run forward and return only the token index with the
+    /// highest logit value, without transferring the full logits vector to host.
+    ///
+    /// Default implementation falls back to `forward()` + CPU argmax.
+    /// GPU implementations override this to avoid the ~600 KB D2H per token.
+    fn forward_argmax(&mut self, tokens: &[u32]) -> u32 {
+        let logits = self.forward(tokens);
+        sampling::argmax(&logits) as u32
+    }
+
     /// Vocabulary size.
     fn vocab_size(&self) -> usize;
 
@@ -96,19 +106,22 @@ pub fn generate(
     let mut sequence: Vec<u32> = prompt_tokens.to_vec();
     let mut generated: Vec<u32> = Vec::with_capacity(config.max_tokens);
 
-    for _ in 0..config.max_tokens {
-        // Forward pass: get logits for next token.
-        let mut logits = model.forward(&sequence);
+    // Greedy decoding: use GPU argmax to avoid D2H of full logits.
+    let is_greedy = config.temperature < 0.001;
 
-        // Sample.
-        let token_id = sampling::sample_token(
-            &mut logits,
-            config.temperature,
-            config.top_k,
-            config.top_p,
-            &mut rng,
-        );
-        let token_id = token_id as u32;
+    for _ in 0..config.max_tokens {
+        let token_id = if is_greedy {
+            model.forward_argmax(&sequence)
+        } else {
+            let mut logits = model.forward(&sequence);
+            sampling::sample_token(
+                &mut logits,
+                config.temperature,
+                config.top_k,
+                config.top_p,
+                &mut rng,
+            ) as u32
+        };
 
         // Check stop condition.
         if let Some(eos) = config.stop_token {
@@ -306,16 +319,21 @@ where
     let mut sequence: Vec<u32> = prompt_tokens.to_vec();
     let mut generated: Vec<u32> = Vec::with_capacity(config.max_tokens);
 
-    for _ in 0..config.max_tokens {
-        let mut logits = model.forward(&sequence);
+    let is_greedy = config.temperature < 0.001;
 
-        let token_id = sampling::sample_token(
-            &mut logits,
-            config.temperature,
-            config.top_k,
-            config.top_p,
-            &mut rng,
-        ) as u32;
+    for _ in 0..config.max_tokens {
+        let token_id = if is_greedy {
+            model.forward_argmax(&sequence)
+        } else {
+            let mut logits = model.forward(&sequence);
+            sampling::sample_token(
+                &mut logits,
+                config.temperature,
+                config.top_k,
+                config.top_p,
+                &mut rng,
+            ) as u32
+        };
 
         if let Some(eos) = config.stop_token {
             if token_id == eos {

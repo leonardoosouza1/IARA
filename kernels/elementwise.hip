@@ -203,3 +203,60 @@ extern "C" __global__ void init_normal_f32(float* p, int n, unsigned int seed_lo
         p[i] = (float)(z * (double)stdv);
     }
 }
+
+// ---- argmax reduction ----
+// Finds the index of the maximum element in x[0..n].
+// out[0] = argmax index (as int). Launch with 1 block of 256 threads.
+// Works for any n (including vocab sizes like 151936).
+extern "C" __global__ __launch_bounds__(256, 4)
+void argmax_f32(const float* __restrict__ x, int* __restrict__ out, int n) {
+    __shared__ float sh_val[32];
+    __shared__ int   sh_idx[32];
+
+    float best_val = -INFINITY;
+    int   best_idx = 0;
+
+    // Grid-stride scan: each thread finds its local max.
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = x[i];
+        if (v > best_val) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+    // Wave-level reduction.
+    for (int o = WAVE / 2; o > 0; o >>= 1) {
+        float other_val = __shfl_xor(best_val, o, WAVE);
+        int   other_idx = __shfl_xor(best_idx, o, WAVE);
+        if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
+            best_val = other_val;
+            best_idx = other_idx;
+        }
+    }
+
+    // Block-level reduction via shared memory.
+    int lane = threadIdx.x & (WAVE - 1);
+    int w    = threadIdx.x / WAVE;
+    int nw   = blockDim.x / WAVE;
+    if (lane == 0) {
+        sh_val[w] = best_val;
+        sh_idx[w] = best_idx;
+    }
+    __syncthreads();
+
+    if (w == 0) {
+        best_val = (threadIdx.x < nw) ? sh_val[threadIdx.x] : -INFINITY;
+        best_idx = (threadIdx.x < nw) ? sh_idx[threadIdx.x] : 0;
+        for (int o = WAVE / 2; o > 0; o >>= 1) {
+            float other_val = __shfl_xor(best_val, o, WAVE);
+            int   other_idx = __shfl_xor(best_idx, o, WAVE);
+            if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
+                best_val = other_val;
+                best_idx = other_idx;
+            }
+        }
+    }
+
+    if (threadIdx.x == 0) out[0] = best_idx;
+}

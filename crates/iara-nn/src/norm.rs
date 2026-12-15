@@ -140,6 +140,11 @@ impl RmsNorm {
         }
     }
 
+    /// Return a GPU pointer to the weight (gain) buffer.
+    pub fn weight_ptr(&self) -> GpuPtr {
+        pptr(&self.weight)
+    }
+
     /// Collect references to trainable parameters.
     pub fn params(&self) -> Vec<&Param> {
         vec![&self.weight]

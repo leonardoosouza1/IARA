@@ -4,6 +4,7 @@
 //! LayerNorm/RMSNorm -> MLP -> residual. The Layout struct describes
 //! the shape of the full model (similar to d1-train40's Layout).
 
+use iara_hip::dispatch::GpuPtr;
 use iara_tensor::DType;
 
 use crate::attention::Attention;
@@ -130,6 +131,15 @@ impl NormLayer {
         match self {
             NormLayer::LN(ln) => ln.params_mut(),
             NormLayer::RMS(rms) => rms.params_mut(),
+        }
+    }
+
+    /// If this is an RMSNorm, return `Some((weight_ptr, d_model, eps))` for fused dispatch.
+    /// Returns `None` for LayerNorm (fused residual+norm only supports RMSNorm).
+    pub fn rms_params(&self) -> Option<(GpuPtr, usize, f32)> {
+        match self {
+            NormLayer::RMS(rms) => Some((rms.weight_ptr(), rms.d_model, rms.eps)),
+            NormLayer::LN(_) => None,
         }
     }
 }

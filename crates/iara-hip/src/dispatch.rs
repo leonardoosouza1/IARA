@@ -2181,4 +2181,242 @@ impl GpuContext {
     pub unsafe fn copy_h2d_u16(&self, host: &[u16], device: GpuPtr) -> Result<()> {
         unsafe { crate::memory::hip_h2d(device.0 as *mut u16, host) }
     }
+
+    /// Copy `host.len()` i32 values from device to host memory.
+    ///
+    /// # Safety
+    /// `device` must point to at least `host.len()` valid i32 values.
+    pub unsafe fn copy_d2h_i32(&self, device: GpuPtr, host: &mut [i32]) -> Result<()> {
+        unsafe { crate::memory::hip_d2h(host, device.0 as *const i32) }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Inference-optimized kernels
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// GPU-side argmax over `n` floats. Returns the index of the maximum element.
+    ///
+    /// Dispatches `argmax_f32` from `elementwise.hip`. Runs in a single block
+    /// of 256 threads with grid-stride scan over the full vocabulary. Writes the
+    /// result to `out_idx` (1 i32 on device).
+    ///
+    /// For greedy inference decoding, this replaces the D2H of all logits +
+    /// CPU argmax pattern. Only 4 bytes come back instead of vocab_size * 4.
+    ///
+    /// # Safety
+    /// - `x`: valid device allocation of at least `n` floats.
+    /// - `out_idx`: valid device allocation of at least 1 i32.
+    pub unsafe fn argmax_f32(
+        &mut self,
+        x: GpuPtr,
+        out_idx: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out_idx.0 as *mut i32)
+            .dim(n);
+        unsafe {
+            self.launch_kernel(
+                "elementwise",
+                "argmax_f32",
+                (1, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Fused residual add + RMSNorm forward.
+    ///
+    /// Computes `x = x + residual` in-place, then `y = rms_norm(x, g, eps)`.
+    /// Saves one VRAM round-trip compared to separate `add_f32` + `rms_norm_fwd`.
+    ///
+    /// Dispatches `fused_add_rms_norm_fwd_f32` from `norm.hip`. One block per row.
+    ///
+    /// # Safety
+    /// - `x`: `[rows, d]` input, overwritten with `x + residual`.
+    /// - `residual`: `[rows, d]` read-only.
+    /// - `out`: `[rows, d]` normalized output.
+    /// - `weight`: `[d]` gain vector.
+    /// - `rstd_out`: `[rows]` reciprocal RMS, for backward.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_add_rms_norm_fwd(
+        &mut self,
+        x: GpuPtr,
+        residual: GpuPtr,
+        out: GpuPtr,
+        weight: GpuPtr,
+        rstd_out: GpuPtr,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("fused_add_rms_norm_fwd: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr_mut(x.0 as *mut f32)
+            .ptr(residual.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .ptr(weight.0 as *const f32)
+            .ptr_mut(rstd_out.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .f32(eps);
+        unsafe {
+            self.launch_kernel(
+                "norm",
+                "fused_add_rms_norm_fwd_f32",
+                (grid_x, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Fused residual + norm kernels (fused.hip)
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Fused RMSNorm + residual save: norm + copy in one kernel.
+    ///
+    /// Replaces `rms_norm_fwd(x, norm_out) + copy_d2d(x, residual)` with
+    /// a single kernel launch. Reads x once, writes both norm_out and residual.
+    ///
+    /// Used at the start of block 0 where there is no prior residual to add.
+    ///
+    /// # Safety
+    /// - `x`: `[rows, d]` input (read-only).
+    /// - `norm_out`: `[rows, d]` normalized output.
+    /// - `residual`: `[rows, d]` copy of x (saved for residual connection).
+    /// - `weight`: `[d]` RMSNorm gain.
+    /// - `rstd_out`: `[rows]` reciprocal RMS, saved for backward.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_rmsnorm_residual(
+        &mut self,
+        x: GpuPtr,
+        norm_out: GpuPtr,
+        residual: GpuPtr,
+        weight: GpuPtr,
+        rstd_out: GpuPtr,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("fused_rmsnorm_residual: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(norm_out.0 as *mut f32)
+            .ptr_mut(residual.0 as *mut f32)
+            .ptr(weight.0 as *const f32)
+            .ptr_mut(rstd_out.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .f32(eps);
+        unsafe {
+            self.launch_kernel(
+                "fused",
+                "fused_rmsnorm_residual_f32",
+                (grid_x, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Fused residual add + RMSNorm + residual save: three ops in one kernel.
+    ///
+    /// Replaces `add_f32(x, residual, x) + rms_norm_fwd(x, norm_out) + copy_d2d(x, residual)`
+    /// with a single kernel launch. This is the dominant pattern in transformer
+    /// forward passes (called 2x per block x 24 blocks = 48 times).
+    ///
+    /// Steps per row:
+    /// 1. `x[r,:] = x[r,:] + residual_in[r,:]`     (residual add)
+    /// 2. `residual_out[r,:] = x[r,:]`              (save for next connection)
+    /// 3. `norm_out[r,:] = x[r,:] * rstd * g[:]`    (RMSNorm)
+    ///
+    /// `residual_in` and `residual_out` may alias (same buffer).
+    ///
+    /// # Safety
+    /// - `x`: `[rows, d]` input (read-write: updated with residual add).
+    /// - `residual_in`: `[rows, d]` previous residual (read-only).
+    /// - `residual_out`: `[rows, d]` new residual = x + residual_in (write).
+    /// - `norm_out`: `[rows, d]` normalized output (write).
+    /// - `weight`: `[d]` RMSNorm gain.
+    /// - `rstd_out`: `[rows]` reciprocal RMS, for backward.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_residual_add_rmsnorm(
+        &mut self,
+        x: GpuPtr,
+        residual_in: GpuPtr,
+        residual_out: GpuPtr,
+        norm_out: GpuPtr,
+        weight: GpuPtr,
+        rstd_out: GpuPtr,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("fused_residual_add_rmsnorm: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr_mut(x.0 as *mut f32)
+            .ptr(residual_in.0 as *const f32)
+            .ptr_mut(residual_out.0 as *mut f32)
+            .ptr_mut(norm_out.0 as *mut f32)
+            .ptr(weight.0 as *const f32)
+            .ptr_mut(rstd_out.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .f32(eps);
+        unsafe {
+            self.launch_kernel(
+                "fused",
+                "fused_residual_add_rmsnorm_f32",
+                (grid_x, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Fused SwiGLU with pre-activation save: silu(gate)*up + save gate.
+    ///
+    /// Replaces `copy_d2d(gate, pre_act) + swiglu_fwd(gate, up, out)` with
+    /// a single kernel launch. Reads gate once, writes both pre_act and out.
+    ///
+    /// # Safety
+    /// - `gate`: `[n]` gate projection (read-only).
+    /// - `up`: `[n]` up projection (read-only).
+    /// - `out`: `[n]` SwiGLU output = silu(gate) * up.
+    /// - `pre_act`: `[n]` saved gate values for backward.
+    pub unsafe fn fused_swiglu_save(
+        &mut self,
+        gate: GpuPtr,
+        up: GpuPtr,
+        out: GpuPtr,
+        pre_act: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(gate.0 as *const f32)
+            .ptr(up.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .ptr_mut(pre_act.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("fused", "fused_swiglu_save_f32", n, BLOCK, 0, &mut args)
+        }
+    }
 }
