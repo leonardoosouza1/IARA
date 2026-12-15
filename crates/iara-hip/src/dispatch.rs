@@ -249,6 +249,44 @@ impl GpuContext {
         unsafe { crate::memory::hip_free(ptr.0 as *mut u8) }
     }
 
+    /// Allocate `n` 32-bit integers on the GPU via `hipMalloc`.
+    ///
+    /// Returns an untyped [`GpuPtr`]. The caller is responsible for freeing
+    /// it with [`free`](Self::free).
+    pub fn alloc_i32(&self, n: usize) -> Result<GpuPtr> {
+        let ptr = unsafe { crate::memory::hip_malloc::<i32>(n)? };
+        Ok(GpuPtr(ptr as *mut c_void))
+    }
+
+    /// Copy `host.len()` i32 values from host memory to device memory.
+    ///
+    /// Used for uploading token-ID buffers (`u32` IDs reinterpreted as `i32`).
+    ///
+    /// # Safety
+    /// `device` must point to an allocation large enough for `host.len()` i32 values.
+    pub unsafe fn copy_h2d_i32(&self, host: &[i32], device: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_h2d(device.0 as *mut i32, host) }
+    }
+
+    /// Device-to-device copy of raw bytes.
+    ///
+    /// Wraps `hipMemcpy` with `hipMemcpyDeviceToDevice`. Use this for buffer
+    /// duplication (e.g. saving the residual stream before a residual add).
+    ///
+    /// # Safety
+    /// Both `src` and `dst` must be valid device allocations of at least
+    /// `n_bytes` bytes.
+    pub unsafe fn copy_d2d(&self, src: GpuPtr, dst: GpuPtr, n_bytes: usize) -> Result<()> {
+        unsafe {
+            crate::error::hip_check(ffi::hipMemcpy(
+                dst.0,
+                src.0 as *const c_void,
+                n_bytes,
+                ffi::HIP_MEMCPY_D2D,
+            ))
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // BLAS (via hipBLAS)
     // ═══════════════════════════════════════════════════════════════════
@@ -599,6 +637,84 @@ impl GpuContext {
             .dim(d);
         unsafe {
             self.launch_1d_kernel("embed", "embed_fwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Embedding backward: scatter-add hidden gradients into the embedding weight gradient.
+    ///
+    /// For each vocabulary entry `v` and dimension `c`:
+    /// `d_embed[v, c] += sum of dh[row, c]` for all rows where `ids[row] == v`.
+    ///
+    /// Dispatches `embed_bwd_f32` from `embed.hip`. Grid-stride loop over
+    /// `vocab * d` elements. Each thread iterates over all `n` rows, so the
+    /// reduction is deterministic (no atomics).
+    ///
+    /// # Safety
+    /// - `ids`: `[n]` i32 token indices (must be in `0..vocab`).
+    /// - `dh`: `[n, d]` upstream gradient (read-only).
+    /// - `d_embed`: `[vocab, d]` output gradient (**accumulated**, not overwritten).
+    pub unsafe fn embed_bwd(
+        &mut self,
+        ids: GpuPtr,
+        dh: GpuPtr,
+        d_embed: GpuPtr,
+        n: usize,
+        vocab: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = vocab.checked_mul(d).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "embed_bwd: vocab * d overflows".into(),
+        })?;
+        // Kernel signature: (const int* ids, const float* dh, float* dE,
+        //                     int N, int V, int D)
+        let mut args = Args::new()
+            .ptr(ids.0 as *const i32)
+            .ptr(dh.0 as *const f32)
+            .ptr_mut(d_embed.0 as *mut f32)
+            .dim(n)
+            .dim(vocab)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("embed", "embed_bwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Positional embedding backward: sum hidden gradients over the batch dimension.
+    ///
+    /// `d_pos[t, c] = sum_b dh[b * seq_len + t, c]` for `t < seq_len`.
+    /// Rows with `t >= rows_p` are zeroed.
+    ///
+    /// Dispatches `pos_bwd_f32` from `embed.hip`. Grid-stride loop over
+    /// `rows_p * d` elements.
+    ///
+    /// # Safety
+    /// - `dh`: `[batch * seq_len, d]` upstream gradient (read-only).
+    /// - `d_pos`: `[rows_p, d]` output gradient (**overwritten**, not accumulated).
+    pub unsafe fn pos_embed_bwd(
+        &mut self,
+        dh: GpuPtr,
+        d_pos: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        rows_p: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = rows_p.checked_mul(d).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "pos_embed_bwd: rows_p * d overflows".into(),
+        })?;
+        // Kernel signature: (const float* dh, float* dP,
+        //                     int B, int T, int rowsP, int D)
+        let mut args = Args::new()
+            .ptr(dh.0 as *const f32)
+            .ptr_mut(d_pos.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(rows_p)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("embed", "pos_bwd_f32", total, BLOCK, 0, &mut args)
         }
     }
 

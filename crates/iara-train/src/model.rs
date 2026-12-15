@@ -9,12 +9,16 @@
 //! training step.  The model never owns the optimizer state — that stays
 //! in [`Trainer`](crate::Trainer).
 
+use std::ffi::c_void;
+use std::mem::size_of;
+
 use iara_data::Batch;
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_nn::linear::Linear;
 use iara_nn::param::Param;
 use iara_nn::transformer::{Layout, MlpBlock, NormLayer, NormType, TransformerBlock};
 use iara_nn::norm::{LayerNorm, RmsNorm};
-use iara_tensor::{DType, Tensor};
+use iara_tensor::{DType, Tensor, TensorView};
 
 // ── Scratch buffers ────────────────────────────────────────────────────
 
@@ -162,6 +166,20 @@ impl ModelBuffers {
     }
 }
 
+// ── Pointer helpers ─────────────────────────────────────────────────────
+
+/// Convert an owned [`Tensor`]'s device pointer to a [`GpuPtr`] for dispatch.
+#[inline]
+fn gpu_ptr_of(tensor: &Tensor) -> GpuPtr {
+    GpuPtr(tensor.ptr() as *mut c_void)
+}
+
+/// Convert a borrowed [`TensorView`]'s device pointer to a [`GpuPtr`] for dispatch.
+#[inline]
+fn view_gpu_ptr(view: TensorView<'_>) -> GpuPtr {
+    GpuPtr(view.ptr() as *mut c_void)
+}
+
 // ── TransformerModel ────────────────────────────────────────────────────
 
 /// Full transformer model: embedding -> N blocks -> norm -> head.
@@ -185,6 +203,19 @@ pub struct TransformerModel {
     pub layout: Layout,
     /// Pre-allocated scratch buffers.
     bufs: ModelBuffers,
+
+    // ── Device-side batch buffers (lazily allocated) ─────────────────
+
+    /// Device buffer for input token IDs: `[N]` as i32. Allocated on first forward call.
+    input_ids_dev: GpuPtr,
+    /// Device buffer for target token IDs: `[N]` as i32. Allocated on first forward call.
+    target_ids_dev: GpuPtr,
+    /// Capacity (in tokens) of the device ID buffers. Zero means not yet allocated.
+    dev_buf_cap: usize,
+    /// Actual batch size from the last forward pass, used by backward.
+    last_batch: usize,
+    /// Actual sequence length from the last forward pass, used by backward.
+    last_seq_len: usize,
 }
 
 impl TransformerModel {
@@ -240,7 +271,29 @@ impl TransformerModel {
             head,
             layout,
             bufs,
+            input_ids_dev: GpuPtr::null(),
+            target_ids_dev: GpuPtr::null(),
+            dev_buf_cap: 0,
+            last_batch: 0,
+            last_seq_len: 0,
         }
+    }
+
+    /// Ensure device-side ID buffers are large enough for `n` tokens.
+    fn ensure_id_buffers(&mut self, n: usize, gpu: &mut GpuContext) {
+        if n <= self.dev_buf_cap {
+            return;
+        }
+        // Free old buffers if they exist.
+        if !self.input_ids_dev.is_null() {
+            unsafe {
+                let _ = gpu.free(self.input_ids_dev);
+                let _ = gpu.free(self.target_ids_dev);
+            }
+        }
+        self.input_ids_dev = gpu.alloc_i32(n).expect("alloc input_ids_dev");
+        self.target_ids_dev = gpu.alloc_i32(n).expect("alloc target_ids_dev");
+        self.dev_buf_cap = n;
     }
 
     // ── Forward pass ─────────────────────────────────────────────────
@@ -258,38 +311,38 @@ impl TransformerModel {
     /// 4. Final layer norm.
     /// 5. Output projection (logits).
     /// 6. Cross-entropy loss against target tokens.
-    pub fn forward(&self, batch: &Batch) -> f64 {
+    pub fn forward(&mut self, batch: &Batch, gpu: &mut GpuContext) -> f64 {
         let b = batch.batch_size;
         let t = batch.seq_len;
-        let _n = b * t;
-        let _d = self.layout.d_model;
-        let _v = self.layout.vocab_size;
+        let n = b * t;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+
+        self.last_batch = b;
+        self.last_seq_len = t;
 
         // ── 1. Upload batch to GPU ───────────────────────────────────
-        // TODO(gpu): H2D copy of input_ids [B*T] as u32 device buffer
-        // TODO(gpu): H2D copy of target_ids [B*T] as u32 device buffer
-        let _input_ids = &batch.input_ids;
-        let _target_ids = &batch.target_ids;
+        self.ensure_id_buffers(n, gpu);
+        let ids_i32: Vec<i32> = batch.input_ids.iter().map(|&x| x as i32).collect();
+        let tgt_i32: Vec<i32> = batch.target_ids.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+            gpu.copy_h2d_i32(&tgt_i32, self.target_ids_dev).expect("H2D target_ids");
+        }
 
-        // ── 2. Token embedding lookup ────────────────────────────────
-        // x[i, :] = tok_embed.weight[input_ids[i], :]  for i in 0..N
-        // TODO(gpu): dispatch embed_lookup_f32 from iara-kernels/embed.hip
-        //   embed_lookup_f32<<<grid, 256>>>(
-        //       tok_embed.weight.ptr, input_ids_dev, x.ptr, N, d_model
-        //   )
-        let _tok_w = self.tok_embed.weight();
-
-        // ── 3. Add positional embeddings ─────────────────────────────
-        // x[b*T + t, :] += pos_embed.weight[t, :] for each b, t
-        // TODO(gpu): dispatch add_pos_embed_f32 from iara-kernels/embed.hip
-        //   add_pos_embed_f32<<<grid, 256>>>(
-        //       pos_embed.weight.ptr, x.ptr, B, T, d_model
-        //   )
-        let _pos_w = self.pos_embed.weight();
+        // ── 2. Token + positional embedding ──────────────────────────
+        let x_ptr = gpu_ptr_of(&self.bufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, n, max_pos, d)
+                .expect("embed_fwd");
+        }
 
         // ── 4. Transformer block stack ───────────────────────────────
-        for block in &self.blocks {
-            self.forward_block(block, b, t);
+        for i in 0..self.blocks.len() {
+            self.forward_block_gpu(i, b, t, n, d, gpu);
         }
 
         // ── 5. Final layer norm ──────────────────────────────────────
@@ -300,90 +353,117 @@ impl TransformerModel {
         self.head.forward(self.bufs.norm_out.view(), self.bufs.logits.view());
 
         // ── 7. Cross-entropy loss ────────────────────────────────────
-        // For each token i:
-        //   loss[i] = -log(softmax(logits[i, :])[target_ids[i]])
-        // mean_loss = sum(loss) / num_valid_tokens
-        //
-        // TODO(gpu): dispatch cross_entropy_fwd_f32 from iara-kernels/loss.hip
-        //   cross_entropy_fwd_f32<<<grid, 256>>>(
-        //       logits.ptr, target_ids_dev, loss_buf.ptr, N, vocab_size
-        //   )
-        // TODO(gpu): dispatch reduce_sum_f32 to compute mean loss
-        //   reduce_sum_f32<<<...>>>(loss_buf.ptr, &scalar_loss, N)
-        //   mean_loss = scalar_loss / N
+        let logits_ptr = gpu_ptr_of(&self.bufs.logits);
+        let loss_ptr = gpu_ptr_of(&self.bufs.loss_buf);
+        let d_logits_ptr = gpu_ptr_of(&self.bufs.d_logits);
+        let scale = 1.0 / n as f32;
+        unsafe {
+            gpu.cross_entropy_fwd(
+                logits_ptr, self.target_ids_dev, loss_ptr, d_logits_ptr,
+                n, v, scale,
+            ).expect("cross_entropy_fwd");
+        }
 
-        // Return NaN until GPU kernels are wired — the training loop
-        // records this via Metrics and it is obvious from the log that
-        // the kernel dispatch is not yet live.
-        f64::NAN
+        // D2H the per-token losses and compute mean on host.
+        let mut loss_host = vec![0.0f32; n];
+        unsafe { gpu.copy_d2h(loss_ptr, &mut loss_host).expect("D2H loss"); }
+        let total: f64 = loss_host.iter().map(|&x| x as f64).sum();
+        total / n as f64
     }
 
     /// Forward one transformer block (norm1 -> attn -> residual -> norm2 -> mlp -> residual).
     ///
-    /// Reads from `bufs.x`, writes back into `bufs.x` (in-place residual stream).
-    fn forward_block(&self, block: &TransformerBlock, batch: usize, seq_len: usize) {
+    /// Uses block index to avoid borrow conflicts with `self.bufs`.
+    fn forward_block_gpu(
+        &mut self,
+        block_idx: usize,
+        batch: usize,
+        seq_len: usize,
+        n: usize,
+        d: usize,
+        gpu: &mut GpuContext,
+    ) {
         let x_view = self.bufs.x.view();
         let norm_out = self.bufs.norm_out.view();
         let mean_view = self.bufs.norm_mean.view();
         let rstd_view = self.bufs.norm_rstd.view();
 
         // ── norm1 ────────────────────────────────────────────────────
-        match &block.norm1 {
+        match &self.blocks[block_idx].norm1 {
             NormLayer::LN(ln) => ln.forward(x_view, norm_out, mean_view, rstd_view),
             NormLayer::RMS(rms) => rms.forward(x_view, norm_out, rstd_view),
         }
 
+        // ── Save residual: residual = x (D2D copy) ──────────────────
+        let x_ptr = gpu_ptr_of(&self.bufs.x);
+        let res_ptr = gpu_ptr_of(&self.bufs.residual);
+        unsafe {
+            gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                .expect("D2D residual save");
+        }
+
         // ── attention ────────────────────────────────────────────────
-        // Save residual: residual = x (copy)
-        // TODO(gpu): dispatch memcpy_d2d or copy kernel
-        block.attention.forward(
-            norm_out,
+        self.blocks[block_idx].attention.forward(
+            self.bufs.norm_out.view(),
             self.bufs.q_buf.view(),
             self.bufs.k_buf.view(),
             self.bufs.v_buf.view(),
             self.bufs.attn_buf.view(),
             self.bufs.attn_scores.view(),
-            self.bufs.residual.view(),   // attention output goes into residual scratch
+            self.bufs.x.view(),   // attention output overwrites x
             batch,
             seq_len,
         );
 
-        // ── residual add ─────────────────────────────────────────────
-        // x = x + attn_out  (element-wise add)
-        // TODO(gpu): dispatch add_f32 from iara-kernels/elementwise.hip
-        //   add_f32<<<grid, 256>>>(x.ptr, residual.ptr, x.ptr, N * d_model)
+        // ── residual add: x = attn_out + residual ───────────────────
+        unsafe {
+            gpu.add_f32(gpu_ptr_of(&self.bufs.x), res_ptr, gpu_ptr_of(&self.bufs.x), n * d)
+                .expect("residual add post-attn");
+        }
 
         // ── norm2 ────────────────────────────────────────────────────
-        match &block.norm2 {
+        let x_view = self.bufs.x.view();
+        let norm_out = self.bufs.norm_out.view();
+        let mean_view = self.bufs.norm_mean.view();
+        let rstd_view = self.bufs.norm_rstd.view();
+        match &self.blocks[block_idx].norm2 {
             NormLayer::LN(ln) => ln.forward(x_view, norm_out, mean_view, rstd_view),
             NormLayer::RMS(rms) => rms.forward(x_view, norm_out, rstd_view),
         }
 
+        // ── Save residual for MLP path ──────────────────────────────
+        unsafe {
+            gpu.copy_d2d(gpu_ptr_of(&self.bufs.x), res_ptr, n * d * size_of::<f32>())
+                .expect("D2D residual save mlp");
+        }
+
         // ── MLP ──────────────────────────────────────────────────────
-        match &block.mlp {
+        match &self.blocks[block_idx].mlp {
             MlpBlock::Standard(mlp) => {
                 mlp.forward(
-                    norm_out,
+                    self.bufs.norm_out.view(),
                     self.bufs.mlp_hidden.view(),
                     self.bufs.mlp_pre_act.view(),
-                    self.bufs.residual.view(),
+                    self.bufs.x.view(), // MLP output overwrites x
                 );
             }
             MlpBlock::Swiglu(mlp) => {
                 mlp.forward(
-                    norm_out,
+                    self.bufs.norm_out.view(),
                     self.bufs.mlp_gate.view(),
                     self.bufs.mlp_up.view(),
                     self.bufs.mlp_hidden.view(),
                     self.bufs.mlp_gate_pre_act.view(),
-                    self.bufs.residual.view(),
+                    self.bufs.x.view(), // MLP output overwrites x
                 );
             }
         }
 
-        // ── residual add ─────────────────────────────────────────────
-        // x = x + mlp_out
-        // TODO(gpu): dispatch add_f32 from iara-kernels/elementwise.hip
+        // ── residual add: x = mlp_out + residual ────────────────────
+        unsafe {
+            gpu.add_f32(gpu_ptr_of(&self.bufs.x), res_ptr, gpu_ptr_of(&self.bufs.x), n * d)
+                .expect("residual add post-mlp");
+        }
     }
 
     /// Forward the final layer norm (after all transformer blocks).
@@ -413,29 +493,21 @@ impl TransformerModel {
     /// 3. Final layer norm backward -> `dx`.
     /// 4. For each block (reversed): block backward -> parameter grads + `dx`.
     /// 5. Embedding gradients (tok_embed, pos_embed).
-    pub fn backward(&self) {
-        // Recover batch dimensions from the scratch buffer allocation.
-        // bufs.x has shape [N, d_model] where N = batch * seq_len.
-        let _n = self.bufs.x.len() / self.layout.d_model.max(1);
+    pub fn backward(&mut self, gpu: &mut GpuContext) {
+        let d = self.layout.d_model.max(1);
+        let n = self.last_batch * self.last_seq_len;
+        let v = self.layout.vocab_size;
 
         // ── 1. Cross-entropy backward ────────────────────────────────
-        // d_logits[i, j] = softmax(logits[i, :])[j] - one_hot(target[i])[j]
-        // Scaled by 1/N for mean reduction.
-        //
-        // TODO(gpu): dispatch cross_entropy_bwd_f32 from iara-kernels/loss.hip
-        //   cross_entropy_bwd_f32<<<grid, 256>>>(
-        //       logits.ptr, target_ids_dev, d_logits.ptr, N, vocab_size
-        //   )
-        //   scale_f32<<<grid, 256>>>(d_logits.ptr, d_logits.ptr, 1.0/N, N*V)
+        // d_logits was already computed by cross_entropy_fwd (fused softmax+CE).
+        // It contains: scale * (softmax(logits) - one_hot(target)).
+        // No separate backward dispatch needed — d_logits is ready.
 
         // ── 2. Output head backward ──────────────────────────────────
-        // d_norm = d_logits @ head.weight (overwrite)
-        // dW_head += d_logits^T @ norm_out (accumulate)
-        // db_head += colsum(d_logits) (accumulate)
         self.head.backward(
-            self.bufs.norm_out.view(),   // x (saved activation)
-            self.bufs.d_logits.view(),   // dy
-            Some(self.bufs.d_norm.view()), // dx
+            self.bufs.norm_out.view(),
+            self.bufs.d_logits.view(),
+            Some(self.bufs.d_norm.view()),
         );
 
         // ── 3. Final layer norm backward ─────────────────────────────
@@ -447,113 +519,116 @@ impl TransformerModel {
         );
 
         // ── 4. Transformer block stack (reversed) ────────────────────
-        // Recover batch/seq dimensions from scratch buffer allocation.
-        let d = self.layout.d_model.max(1);
-        let n_tokens = self.bufs.x.len() / d;
-        let seq_len = self.layout.max_seq_len;
-        let batch = n_tokens / seq_len.max(1);
-        for block in self.blocks.iter().rev() {
-            self.backward_block(block, batch, seq_len);
+        let seq_len = self.last_seq_len;
+        let batch = self.last_batch;
+        for i in (0..self.blocks.len()).rev() {
+            self.backward_block_gpu(i, batch, seq_len, n, d, gpu);
         }
 
         // ── 5. Embedding gradients ───────────────────────────────────
-        // d_tok_embed: scatter-add dx rows into tok_embed.grad by input_ids
-        // TODO(gpu): dispatch embed_backward_f32 from iara-kernels/embed.hip
-        //   embed_backward_f32<<<grid, 256>>>(
-        //       dx.ptr, input_ids_dev, tok_embed.grad.ptr, N, d_model
-        //   )
-        //
-        // d_pos_embed: for each position t, sum dx[b*T+t, :] over all b
-        // TODO(gpu): dispatch pos_embed_backward_f32 from iara-kernels/embed.hip
-        //   pos_embed_backward_f32<<<grid, 256>>>(
-        //       dx.ptr, pos_embed.grad.ptr, B, T, d_model
-        //   )
+        let dx_ptr = gpu_ptr_of(&self.bufs.dx);
+        let d_tok = gpu_ptr_of(self.tok_embed.grad());
+        let d_pos = gpu_ptr_of(self.pos_embed.grad());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_bwd(self.input_ids_dev, dx_ptr, d_tok, n, v, d)
+                .expect("embed_bwd");
+            gpu.pos_embed_bwd(dx_ptr, d_pos, batch, seq_len, max_pos, d)
+                .expect("pos_embed_bwd");
+        }
     }
 
     /// Backward through one transformer block (reverse of forward_block).
-    ///
-    /// Reads upstream gradient from `bufs.dx`, writes updated gradient back
-    /// into `bufs.dx` for the next block down.
-    fn backward_block(&self, block: &TransformerBlock, batch: usize, seq_len: usize) {
-        let _dx_view = self.bufs.dx.view();
-        let d_residual = self.bufs.d_residual.view();
-        let d_norm = self.bufs.d_norm.view();
-        let x_view = self.bufs.x.view();
+    fn backward_block_gpu(
+        &mut self,
+        block_idx: usize,
+        batch: usize,
+        seq_len: usize,
+        n: usize,
+        d: usize,
+        gpu: &mut GpuContext,
+    ) {
+        let dx_ptr = gpu_ptr_of(&self.bufs.dx);
+        let d_res_ptr = gpu_ptr_of(&self.bufs.d_residual);
+        let bytes = n * d * size_of::<f32>();
 
-        // ── MLP residual backward ────────────────────────────────────
-        // d_residual = dx (copy — gradient splits at the residual add)
-        // TODO(gpu): dispatch memcpy_d2d
+        // ── MLP residual backward: d_residual = dx (gradient splits) ─
+        unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd mlp res"); }
 
         // ── MLP backward ─────────────────────────────────────────────
-        match &block.mlp {
+        match &self.blocks[block_idx].mlp {
             MlpBlock::Standard(mlp) => {
                 mlp.backward(
-                    self.bufs.norm_out.view(),     // x (norm2 output, saved)
-                    self.bufs.mlp_hidden.view(),   // activated hidden
-                    self.bufs.mlp_pre_act.view(),  // pre-activation
-                    d_residual,                    // dy (upstream)
-                    d_norm,                        // dx (output)
-                    self.bufs.d_mlp_hidden.view(), // scratch
+                    self.bufs.norm_out.view(),
+                    self.bufs.mlp_hidden.view(),
+                    self.bufs.mlp_pre_act.view(),
+                    self.bufs.d_residual.view(),
+                    self.bufs.d_norm.view(),
+                    self.bufs.d_mlp_hidden.view(),
                 );
             }
             MlpBlock::Swiglu(mlp) => {
                 mlp.backward(
-                    self.bufs.norm_out.view(),           // x
-                    self.bufs.mlp_gate_pre_act.view(),   // gate pre-act
-                    self.bufs.mlp_up.view(),             // up
-                    self.bufs.mlp_hidden.view(),         // hidden
-                    d_residual,                          // dy
-                    d_norm,                              // dx
-                    self.bufs.d_mlp_gate.view(),         // d_gate
-                    self.bufs.d_mlp_up.view(),           // d_up
-                    self.bufs.d_mlp_hidden.view(),       // d_hidden
+                    self.bufs.norm_out.view(),
+                    self.bufs.mlp_gate_pre_act.view(),
+                    self.bufs.mlp_up.view(),
+                    self.bufs.mlp_hidden.view(),
+                    self.bufs.d_residual.view(),
+                    self.bufs.d_norm.view(),
+                    self.bufs.d_mlp_gate.view(),
+                    self.bufs.d_mlp_up.view(),
+                    self.bufs.d_mlp_hidden.view(),
                 );
             }
         }
 
         // ── norm2 backward ───────────────────────────────────────────
         self.backward_norm(
-            &block.norm2,
-            d_norm,
-            x_view,
+            &self.blocks[block_idx].norm2,
+            self.bufs.d_norm.view(),
+            self.bufs.x.view(),
             self.bufs.d_residual.view(),
         );
 
-        // ── Add residual gradient from norm2 path ────────────────────
-        // dx = dx + d_residual (the skip connection splits the gradient)
-        // TODO(gpu): dispatch add_f32 from iara-kernels/elementwise.hip
+        // ── Add residual gradient from norm2 path: dx += d_residual ──
+        unsafe {
+            gpu.add_f32(dx_ptr, d_res_ptr, dx_ptr, n * d)
+                .expect("add grad norm2");
+        }
 
-        // ── Attention backward ───────────────────────────────────────
-        // d_residual = dx (copy, gradient splits at the attention residual)
-        // TODO(gpu): dispatch memcpy_d2d
-        block.attention.backward(
-            self.bufs.norm_out.view(),     // x (norm1 output, saved)
-            self.bufs.q_buf.view(),        // saved Q
-            self.bufs.k_buf.view(),        // saved K
-            self.bufs.v_buf.view(),        // saved V
-            self.bufs.attn_scores.view(),  // saved attention weights
-            d_residual,                    // dy
-            d_norm,                        // dx
-            self.bufs.d_q.view(),          // scratch
-            self.bufs.d_k.view(),          // scratch
-            self.bufs.d_v.view(),          // scratch
-            self.bufs.d_attn.view(),       // scratch
-            self.bufs.d_scores.view(),     // scratch
+        // ── Attention backward: d_residual = dx (gradient splits) ────
+        unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd attn res"); }
+
+        self.blocks[block_idx].attention.backward(
+            self.bufs.norm_out.view(),
+            self.bufs.q_buf.view(),
+            self.bufs.k_buf.view(),
+            self.bufs.v_buf.view(),
+            self.bufs.attn_scores.view(),
+            self.bufs.d_residual.view(),
+            self.bufs.d_norm.view(),
+            self.bufs.d_q.view(),
+            self.bufs.d_k.view(),
+            self.bufs.d_v.view(),
+            self.bufs.d_attn.view(),
+            self.bufs.d_scores.view(),
             batch,
             seq_len,
         );
 
         // ── norm1 backward ───────────────────────────────────────────
         self.backward_norm(
-            &block.norm1,
-            d_norm,
-            x_view,
+            &self.blocks[block_idx].norm1,
+            self.bufs.d_norm.view(),
+            self.bufs.x.view(),
             self.bufs.d_residual.view(),
         );
 
-        // ── Add residual gradient from norm1 path ────────────────────
-        // dx = dx + d_residual
-        // TODO(gpu): dispatch add_f32 from iara-kernels/elementwise.hip
+        // ── Add residual gradient from norm1 path: dx += d_residual ──
+        unsafe {
+            gpu.add_f32(dx_ptr, d_res_ptr, dx_ptr, n * d)
+                .expect("add grad norm1");
+        }
     }
 
     /// Dispatch norm backward for either LayerNorm or RmsNorm.

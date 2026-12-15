@@ -104,6 +104,8 @@ pub struct Trainer {
     global_step: u64,
     /// Checkpoint output directory.
     checkpoint_dir: PathBuf,
+    /// GPU context for kernel dispatch. `None` when no GPU is available.
+    gpu: Option<iara_hip::GpuContext>,
 }
 
 impl Trainer {
@@ -195,6 +197,7 @@ impl Trainer {
             metrics: Metrics::new(),
             global_step: 0,
             checkpoint_dir,
+            gpu: None,
         })
     }
 
@@ -294,12 +297,17 @@ impl Trainer {
 
         // 1. Forward pass: embed -> transformer blocks -> output head -> loss.
         //    Dispatches through TransformerModel which calls iara-nn layers.
-        let loss = self.model.forward(batch);
+        let loss = if let Some(ref mut gpu) = self.gpu {
+            self.model.forward(batch, gpu)
+        } else {
+            f64::NAN
+        };
 
         // 2. Backward pass: loss -> output head -> transformer blocks -> embed.
         //    Dispatches through TransformerModel in reverse order.
-        //    Recovers batch dimensions from scratch buffer shapes.
-        self.model.backward();
+        if let Some(ref mut gpu) = self.gpu {
+            self.model.backward(gpu);
+        }
 
         // 3. Gradient accumulation.
         if self.config.training.grad_accum_steps > 1 {
