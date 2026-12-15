@@ -399,16 +399,24 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
     let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
     let message_objects = json_split_array_objects(&messages_raw);
 
-    // Build a concatenated prompt from messages (role: content).
+    // Build prompt using Qwen/ChatML template: <|im_start|>role\ncontent<|im_end|>\n
     let mut prompt = String::new();
+    let mut has_system = false;
     for obj in &message_objects {
         let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
         let content = json_get_string(obj, "content").unwrap_or_default();
+        if role == "system" { has_system = true; }
+        prompt.push_str("<|im_start|>");
         prompt.push_str(&role);
-        prompt.push_str(": ");
-        prompt.push_str(&content);
         prompt.push('\n');
+        prompt.push_str(&content);
+        prompt.push_str("<|im_end|>\n");
     }
+    if !has_system {
+        let sys = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
+        prompt.insert_str(0, sys);
+    }
+    prompt.push_str("<|im_start|>assistant\n");
 
     let model = match model {
         Some(m) => m,
@@ -421,18 +429,23 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
         }
     };
 
+    let im_end_id = model.special_token_id("<|im_end|>");
+    let eos_id = model.special_token_id("<|endoftext|>");
+    let stop_token = im_end_id.or(eos_id);
+
     let config = GenerateConfig {
         max_tokens,
         temperature,
         top_k: top_k_val,
         top_p: top_p_val,
         seed,
-        stop_token: None,
+        stop_token,
     };
 
     let result = model.complete(&prompt, &config);
     let content_escaped = json_escape(&result.text);
-    let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
+    let stopped = stop_token.is_some() && result.completion_tokens < max_tokens;
+    let finish = if stopped { "stop" } else { "length" };
     let total = result.prompt_tokens + result.completion_tokens;
 
     let response = format!(

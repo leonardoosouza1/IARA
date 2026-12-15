@@ -488,6 +488,8 @@ pub struct BpeTokenizer {
     byte_to_char: [char; 256],
     /// Reverse mapping: GPT-2 unicode char -> byte (used for decoding).
     char_to_byte: HashMap<char, u8>,
+    /// Special token strings sorted by descending length (for encode-time splitting).
+    special_tokens: Vec<(String, u32)>,
     /// Whether this tokenizer uses byte-level encoding (detected from pre_tokenizer).
     byte_level: bool,
 }
@@ -605,6 +607,7 @@ impl BpeTokenizer {
         let mut pad_id = None;
         let mut unk_id = None;
 
+        let mut special_tokens = Vec::new();
         if let Some(JVal::Arr(added)) = jobj_get(&root, "added_tokens") {
             for item in added {
                 if let JVal::Obj(fields) = item {
@@ -619,8 +622,7 @@ impl BpeTokenizer {
                     let is_special = matches!(jobj_get(fields, "special"), Some(JVal::Bool(true)));
 
                     if is_special {
-                        // Recognize common special token names across models
-                        // (GPT-2, Llama, Qwen, etc.).
+                        special_tokens.push((content.to_string(), id));
                         match content {
                             "<s>" | "<|begin_of_text|>" | "<|startoftext|>" | "<bos>" => {
                                 bos_id = Some(id);
@@ -640,6 +642,8 @@ impl BpeTokenizer {
                 }
             }
         }
+        // Sort by descending length so longer tokens match first.
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         // ── Build GPT-2 byte mapping ──────────────────────────────────────
         let byte_to_char = gpt2_bytes_to_unicode();
@@ -656,6 +660,7 @@ impl BpeTokenizer {
             eos_id,
             pad_id,
             unk_id,
+            special_tokens,
             byte_to_char,
             char_to_byte,
             byte_level,
@@ -692,6 +697,13 @@ impl BpeTokenizer {
         self.byte_level
     }
 
+    /// Look up a special token's ID by its string content.
+    pub fn special_token_id(&self, content: &str) -> Option<u32> {
+        self.special_tokens.iter()
+            .find(|(s, _)| s == content)
+            .map(|(_, id)| *id)
+    }
+
     /// Encode text into a sequence of token IDs.
     ///
     /// Pre-tokenizes the text into word chunks, converts each chunk to initial
@@ -701,8 +713,70 @@ impl BpeTokenizer {
         if text.is_empty() {
             return Vec::new();
         }
-        let chunks = Self::pre_tokenize(text);
+
+        // Split text at special token boundaries, encoding special tokens
+        // as single IDs and regular text segments via BPE.
+        let segments = self.split_special_tokens(text);
         let mut ids = Vec::new();
+
+        for (segment, special_id) in &segments {
+            if let Some(id) = special_id {
+                ids.push(*id);
+            } else {
+                self.encode_segment(segment, &mut ids);
+            }
+        }
+
+        ids
+    }
+
+    /// Split text into segments at special token boundaries.
+    /// Returns `(text_segment, Option<special_token_id>)` pairs.
+    fn split_special_tokens<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<u32>)> {
+        if self.special_tokens.is_empty() {
+            return vec![(text, None)];
+        }
+
+        let mut result = Vec::new();
+        let mut remaining = text;
+
+        while !remaining.is_empty() {
+            let mut earliest_match: Option<(usize, usize, u32)> = None; // (pos, len, id)
+
+            for (tok_str, tok_id) in &self.special_tokens {
+                if let Some(pos) = remaining.find(tok_str.as_str()) {
+                    if earliest_match.is_none() || pos < earliest_match.unwrap().0
+                        || (pos == earliest_match.unwrap().0 && tok_str.len() > earliest_match.unwrap().1)
+                    {
+                        earliest_match = Some((pos, tok_str.len(), *tok_id));
+                    }
+                }
+            }
+
+            match earliest_match {
+                Some((pos, len, id)) => {
+                    if pos > 0 {
+                        result.push((&remaining[..pos], None));
+                    }
+                    result.push((&remaining[pos..pos + len], Some(id)));
+                    remaining = &remaining[pos + len..];
+                }
+                None => {
+                    result.push((remaining, None));
+                    break;
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Encode a text segment (no special tokens) into token IDs.
+    fn encode_segment(&self, text: &str, ids: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        let chunks = Self::pre_tokenize(text);
 
         for chunk in &chunks {
             let initial = self.initial_tokens(chunk);
@@ -714,7 +788,6 @@ impl BpeTokenizer {
                 } else if let Some(unk) = self.unk_id {
                     ids.push(unk);
                 } else if !self.byte_level {
-                    // Character-level fallback: try byte tokens like <0xHH>.
                     for b in token.as_bytes() {
                         let byte_tok = format!("<0x{:02X}>", b);
                         if let Some(&id) = self.token_to_id.get(&byte_tok) {
@@ -724,8 +797,6 @@ impl BpeTokenizer {
                 }
             }
         }
-
-        ids
     }
 
     /// Decode a sequence of token IDs back to a string.

@@ -151,42 +151,9 @@ impl ModelServer {
             DType::F32,
         );
 
-        // Debug: dump a few reference values BEFORE uploading to GPU
-        if let Some(emb_data) = weights.get("embed.weight") {
-            let d = layout.d_model;
-            let tok = 785; // "The" in Qwen2.5
-            let start = tok * d;
-            eprintln!("[diag] embed.weight[{tok}][0..8] = {:?}", &emb_data[start..start+8]);
-        }
-        if let Some(norm_data) = weights.get("final_norm.weight") {
-            eprintln!("[diag] final_norm.weight[0..8] = {:?}", &norm_data[..8]);
-        }
-        if let Some(q0) = weights.get("layers.0.attn.q.weight") {
-            eprintln!("[diag] layers.0.attn.q.weight[0..8] = {:?}", &q0[..8]);
-        }
-
         let loaded = model.load_hf_weights(weights);
         let expected = weights.len();
         eprintln!("[iara-serve] loaded {loaded}/{expected} weight tensors to GPU");
-
-        // Debug: download first 8 values of tok_embed from GPU and compare
-        {
-            let emb_w = model.tok_embed.weight();
-            let d = layout.d_model;
-            let tok = 785usize;
-            let mut buf = vec![0.0f32; 8];
-            let src_offset = (tok * d) * std::mem::size_of::<f32>();
-            unsafe {
-                let src = (emb_w.ptr() as *const u8).add(src_offset) as *const f32;
-                iara_hip::ffi::hipMemcpy(
-                    buf.as_mut_ptr() as *mut std::ffi::c_void,
-                    src as *const std::ffi::c_void,
-                    8 * std::mem::size_of::<f32>(),
-                    iara_hip::ffi::HIP_MEMCPY_D2H,
-                );
-            }
-            eprintln!("[diag] GPU tok_embed[{tok}][0..8] = {:?}", buf);
-        }
 
         let rope_base = hf_config.rope_theta as f32;
         model.init_rope_cache(rope_base, &mut gpu);
@@ -268,6 +235,11 @@ impl ModelServer {
     /// Model type string.
     pub fn model_type(&self) -> &str {
         &self.hf_config.model_type
+    }
+
+    /// Look up a special token's ID (e.g., `<|im_end|>` for chat stop).
+    pub fn special_token_id(&self, content: &str) -> Option<u32> {
+        self.tokenizer.special_token_id(content)
     }
 }
 
