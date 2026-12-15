@@ -1,0 +1,215 @@
+//! Transformer block and model layout description.
+//!
+//! A transformer block is: LayerNorm/RMSNorm -> Attention -> residual ->
+//! LayerNorm/RMSNorm -> MLP -> residual. The Layout struct describes
+//! the shape of the full model (similar to d1-train40's Layout).
+
+use iara_tensor::DType;
+
+use crate::attention::Attention;
+use crate::mlp::{Mlp, SwigluMlp};
+use crate::norm::{LayerNorm, RmsNorm};
+use crate::param::Param;
+
+/// Vocabulary size constant for byte-level models.
+pub const BYTE_VOCAB: usize = 256;
+
+/// Describes the shape of a transformer model.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// Number of transformer layers.
+    pub n_layers: usize,
+    /// Model dimension (embedding / hidden size).
+    pub d_model: usize,
+    /// Number of attention heads.
+    pub n_heads: usize,
+    /// Feed-forward intermediate dimension.
+    pub d_ff: usize,
+    /// Vocabulary size.
+    pub vocab_size: usize,
+    /// Maximum context length.
+    pub max_seq_len: usize,
+}
+
+impl Layout {
+    /// Total number of trainable parameters (approximate).
+    pub fn n_params(&self) -> usize {
+        let d = self.d_model;
+        let v = self.vocab_size;
+        let embed = v * d + self.max_seq_len * d; // tok + pos
+        let per_layer = {
+            let attn = 3 * d * d + 3 * d + d * d + d; // QKV + out proj (with bias)
+            let mlp = d * self.d_ff + self.d_ff + self.d_ff * d + d; // fc1 + fc2 (with bias)
+            let norm = 2 * (d + d); // LN1 + LN2 (weight + bias each)
+            attn + mlp + norm
+        };
+        let head = d + d + v * d + v; // final LN + head (with bias)
+        embed + self.n_layers * per_layer + head
+    }
+
+    /// Head dimension (d_model / n_heads).
+    pub fn d_head(&self) -> usize {
+        assert_eq!(
+            self.d_model % self.n_heads, 0,
+            "d_model must be divisible by n_heads"
+        );
+        self.d_model / self.n_heads
+    }
+}
+
+/// Normalization type used in a transformer block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormType {
+    /// Standard LayerNorm (pre-LN architecture).
+    LayerNorm,
+    /// RMSNorm (LLaMA/Qwen style).
+    RmsNorm,
+}
+
+/// MLP variant used in a transformer block.
+pub enum MlpBlock {
+    /// Standard MLP: fc1 -> GELU -> fc2.
+    Standard(Mlp),
+    /// SwiGLU MLP: gate + up -> SwiGLU -> down.
+    Swiglu(SwigluMlp),
+}
+
+impl MlpBlock {
+    /// Collect references to all trainable parameters.
+    pub fn params(&self) -> Vec<&Param> {
+        match self {
+            MlpBlock::Standard(m) => m.params(),
+            MlpBlock::Swiglu(m) => m.params(),
+        }
+    }
+}
+
+/// Pre-norm normalization layer (either LayerNorm or RMSNorm).
+pub enum NormLayer {
+    /// Standard LayerNorm.
+    LN(LayerNorm),
+    /// RMSNorm.
+    RMS(RmsNorm),
+}
+
+impl NormLayer {
+    /// Collect references to all trainable parameters.
+    pub fn params(&self) -> Vec<&Param> {
+        match self {
+            NormLayer::LN(ln) => ln.params(),
+            NormLayer::RMS(rms) => rms.params(),
+        }
+    }
+}
+
+/// One transformer block: norm1 -> attention -> residual -> norm2 -> MLP -> residual.
+pub struct TransformerBlock {
+    /// Pre-attention normalization.
+    pub norm1: NormLayer,
+    /// Multi-head self-attention.
+    pub attention: Attention,
+    /// Pre-MLP normalization.
+    pub norm2: NormLayer,
+    /// Feed-forward block.
+    pub mlp: MlpBlock,
+    /// Layer index (0-based).
+    pub layer_idx: usize,
+}
+
+impl TransformerBlock {
+    /// Create a new pre-LN transformer block with standard MLP (GELU).
+    pub fn new_preln(
+        name: &str,
+        layer_idx: usize,
+        d_model: usize,
+        n_heads: usize,
+        d_ff: usize,
+        norm_type: NormType,
+        eps: f32,
+        bias: bool,
+        dtype: DType,
+    ) -> Self {
+        let make_norm = |suffix: &str| -> NormLayer {
+            let norm_name = format!("{name}.{suffix}");
+            match norm_type {
+                NormType::LayerNorm => NormLayer::LN(LayerNorm::new(&norm_name, d_model, eps, dtype)),
+                NormType::RmsNorm => NormLayer::RMS(RmsNorm::new(&norm_name, d_model, eps, dtype)),
+            }
+        };
+        Self {
+            norm1: make_norm("ln1"),
+            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, bias, dtype),
+            norm2: make_norm("ln2"),
+            mlp: MlpBlock::Standard(Mlp::new(
+                &format!("{name}.mlp"),
+                d_model,
+                d_ff,
+                crate::activation::Activation::Gelu,
+                bias,
+                dtype,
+            )),
+            layer_idx,
+        }
+    }
+
+    /// Create a new pre-RMSNorm transformer block with SwiGLU MLP (LLaMA/Qwen style).
+    pub fn new_swiglu(
+        name: &str,
+        layer_idx: usize,
+        d_model: usize,
+        n_heads: usize,
+        d_ff: usize,
+        eps: f32,
+        bias: bool,
+        dtype: DType,
+    ) -> Self {
+        let make_norm = |suffix: &str| -> NormLayer {
+            NormLayer::RMS(RmsNorm::new(&format!("{name}.{suffix}"), d_model, eps, dtype))
+        };
+        Self {
+            norm1: make_norm("ln1"),
+            attention: Attention::new(&format!("{name}.attn"), d_model, n_heads, bias, dtype),
+            norm2: make_norm("ln2"),
+            mlp: MlpBlock::Swiglu(SwigluMlp::new(
+                &format!("{name}.mlp"),
+                d_model,
+                d_ff,
+                bias,
+                dtype,
+            )),
+            layer_idx,
+        }
+    }
+
+    /// Collect references to all trainable parameters.
+    pub fn params(&self) -> Vec<&Param> {
+        let mut ps = self.norm1.params();
+        ps.extend(self.attention.params());
+        ps.extend(self.norm2.params());
+        ps.extend(self.mlp.params());
+        ps
+    }
+
+    /// Forward pass: norm1 -> attention -> residual -> norm2 -> MLP -> residual.
+    ///
+    /// `x_in` is the input [N, d_model], `x_out` is the output [N, d_model].
+    /// All scratch buffers are passed through; see Attention and Mlp for details.
+    pub fn forward(&self) {
+        // 1. h1 = norm1(x)
+        // 2. attn = attention(h1)
+        // 3. xm = x + attn @ W_o^T + b_o
+        // 4. h2 = norm2(xm)
+        // 5. mlp_out = mlp(h2)
+        // 6. x_out = xm + mlp_out
+        todo!("TransformerBlock::forward: full pre-norm block")
+    }
+
+    /// Backward pass: reverse of forward with gradient accumulation.
+    pub fn backward(&self) {
+        // Reverse of forward:
+        // 1. MLP backward -> dx from mlp + norm2 backward (accumulate into xm grad)
+        // 2. Attention backward -> dx from attention + norm1 backward
+        // 3. Add residual gradients
+        todo!("TransformerBlock::backward: reverse of full pre-norm block")
+    }
+}
