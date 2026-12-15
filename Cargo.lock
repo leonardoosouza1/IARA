@@ -6,10 +6,12 @@ version = 4
 name = "iara-brasa"
 version = "0.1.0"
 dependencies = [
+ "iara-ckpt",
  "iara-hip",
  "iara-kernels",
  "iara-nn",
  "iara-tensor",
+ "libc",
 ]
 
 [[package]]
@@ -24,6 +26,7 @@ dependencies = [
 name = "iara-cli"
 version = "0.1.0"
 dependencies = [
+ "iara-brasa",
  "iara-ckpt",
  "iara-data",
  "iara-hip",

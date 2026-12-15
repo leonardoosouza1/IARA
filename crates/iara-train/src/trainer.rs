@@ -311,21 +311,26 @@ impl Trainer {
 
         // 3. Gradient accumulation.
         if self.config.training.grad_accum_steps > 1 {
-            // The backward pass wrote raw gradients into the parameter grad
-            // buffers. When accumulating, the accumulator adds them (scaled by
-            // 1/accum_steps) into a running gradient buffer via axpy_f32.
-            //
-            // In the real implementation each nn_param's grad buffer would be
-            // accumulated here:
-            //   let scale = self.grad_accum.scale();
-            //   for (op, np) in self.optim_params.iter_mut().zip(self.nn_params.iter()) {
-            //       self.grad_accum.accumulate(&mut op.g, np.grad(), scale);
-            //   }
-            //
-            // The accumulate() call increments the internal counter and
-            // dispatches the axpy_f32 kernel.
+            if let Some(gpu) = self.gpu.as_mut() {
+                let scale = self.grad_accum.scale();
+                for (op, np) in self.optim_params.iter_mut().zip(self.nn_params.iter()) {
+                    // axpy: op.g += scale * np.grad()
+                    assert_eq!(op.g.len(), np.grad().len());
+                    let n = op.g.len();
+                    let dst = iara_hip::dispatch::GpuPtr(
+                        op.g.as_f32_ptr_mut() as *mut std::ffi::c_void,
+                    );
+                    let src = iara_hip::dispatch::GpuPtr(
+                        np.grad().as_f32_ptr() as *mut std::ffi::c_void,
+                    );
+                    unsafe {
+                        gpu.axpy_f32(src, dst, scale, n)
+                            .expect("grad accumulation axpy failed");
+                    }
+                }
+                self.grad_accum.tick();
+            }
             if !self.grad_accum.is_ready() {
-                // Not enough micro-batches yet -- skip the optimizer step.
                 return Ok(());
             }
         }
@@ -454,11 +459,11 @@ impl Trainer {
                         name, expected_len, host_f32.len()
                     )));
                 }
-                // Upload to GPU, overwriting the random init.
-                // TODO(gpu): p.weight_mut().upload_f32(&host_f32)?;
-                // For now the Tensor doesn't have upload_f32; this will work
-                // once iara-hip device_alloc + H2D are wired.
-                let _ = (p, host_f32);
+                p.weight_mut()
+                    .upload_f32(&host_f32)
+                    .map_err(|e| TrainError::Config(format!(
+                        "failed to upload '{}' to GPU: {e}", name
+                    )))?;
             } else {
                 println!("  warning: checkpoint tensor '{}' not found in model", name);
             }
@@ -477,11 +482,14 @@ impl Trainer {
                     opt_states.len(),
                     step
                 );
-                // TODO(gpu): upload m/v to the optimizer's moment buffers on GPU.
-                // for (os, nn_p) in opt_states.iter().zip(trainer.nn_params.iter_mut()) {
-                //     nn_p.m_mut().upload_f32(&os.m)?;
-                //     nn_p.v_mut().upload_f32(&os.v)?;
-                // }
+                for (os, nn_p) in opt_states.iter().zip(trainer.nn_params.iter_mut()) {
+                    nn_p.m_mut().upload_f32(&os.m).map_err(|e| {
+                        TrainError::Config(format!("upload m '{}': {e}", os.name))
+                    })?;
+                    nn_p.v_mut().upload_f32(&os.v).map_err(|e| {
+                        TrainError::Config(format!("upload v '{}': {e}", os.name))
+                    })?;
+                }
             }
         }
 
@@ -515,17 +523,11 @@ impl Trainer {
         let mut writer = CheckpointWriter::new(&model_path);
         for param in &self.nn_params {
             let sf_dtype = dtype_to_sf(param.dtype());
-            // Download weight tensor from GPU to host.
-            // TODO(gpu): this calls Tensor::to_host_raw which needs iara-hip D2H.
-            // Once iara-hip is wired, this becomes:
-            //   let host_data = param.weight().to_host_raw()?;
-            //   writer.write_tensor(param.name(), &host_data, param.shape(), sf_dtype);
-            //
-            // For now, write zeros as placeholder data so the file structure
-            // is valid (the checkpoint can be overwritten on resume).
-            let byte_len = param.len() * param.dtype().size_of();
-            let placeholder = vec![0u8; byte_len];
-            writer.write_tensor(param.name(), &placeholder, param.shape(), sf_dtype);
+            let host_data = param.weight().to_host_raw()
+                .map_err(|e| TrainError::Config(format!(
+                    "download weight '{}': {e}", param.name()
+                )))?;
+            writer.write_tensor(param.name(), &host_data, param.shape(), sf_dtype);
         }
         writer.finish()?;
 
@@ -535,15 +537,13 @@ impl Trainer {
             .nn_params
             .iter()
             .map(|p| {
-                // TODO(gpu): download m/v from GPU:
-                //   let m = p.m().to_host_f32().unwrap();
-                //   let v = p.v().to_host_f32().unwrap();
-                // For now, write zeros as placeholder.
+                let m = p.m().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
+                let v = p.v().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
                 iara_ckpt::OptimizerParam {
                     name: p.name().to_string(),
                     step: self.global_step,
-                    m: vec![0.0; p.len()],
-                    v: vec![0.0; p.len()],
+                    m,
+                    v,
                 }
             })
             .collect();

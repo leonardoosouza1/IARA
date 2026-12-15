@@ -1,11 +1,14 @@
-//! Activation function wrappers dispatching to iara-kernels.
+//! Activation function wrappers dispatching to iara-kernels via GpuContext.
 
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::TensorView;
 
 /// Supported activation functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
-    /// GELU (Gaussian Error Linear Unit), erf variant.
+    /// GELU (Gaussian Error Linear Unit), tanh approximation.
     Gelu,
     /// SiLU / Swish: x * sigmoid(x).
     Silu,
@@ -13,67 +16,98 @@ pub enum Activation {
     Swiglu,
 }
 
-/// Apply GELU activation in-place.
+fn vptr(v: TensorView<'_>) -> GpuPtr {
+    GpuPtr(v.ptr() as *mut c_void)
+}
+
+/// Apply GELU activation: out = gelu(x). Saves pre-activation for backward.
 ///
-/// Dispatches to the iara-kernels GELU kernel. `pre_act` is saved for the backward.
-/// - `x`: input/output tensor (overwritten with GELU(x))
-/// - `pre_act`: scratch to save pre-activation values for backward
-pub fn gelu_forward(_x: TensorView<'_>, _pre_act: TensorView<'_>) {
-    todo!("gelu_forward: dispatch to iara-kernels activation::gelu_fwd")
+/// - `x`: input [N] (read-only by kernel)
+/// - `out`: output [N] (overwritten with gelu(x))
+/// - `pre_act`: scratch [N] to save x for backward
+pub fn gelu_forward(gpu: &mut GpuContext, x: TensorView<'_>, out: TensorView<'_>, pre_act: TensorView<'_>) {
+    let n = x.len();
+    let x_ptr = vptr(x);
+    let out_ptr = vptr(out);
+    let pre_ptr = vptr(pre_act);
+    unsafe {
+        gpu.copy_d2d(x_ptr, pre_ptr, n * 4).expect("gelu_fwd: save pre_act");
+        gpu.gelu_fwd(x_ptr, out_ptr, n).expect("gelu_fwd: kernel");
+    }
 }
 
 /// GELU backward: dx = dy * gelu'(pre_act).
-///
-/// - `pre_act`: saved pre-activation values from forward
-/// - `dy`: upstream gradient (overwritten with dx)
-pub fn gelu_backward(_pre_act: TensorView<'_>, _dy: TensorView<'_>) {
-    todo!("gelu_backward: dispatch to iara-kernels activation::gelu_bwd")
+pub fn gelu_backward(gpu: &mut GpuContext, pre_act: TensorView<'_>, dy: TensorView<'_>, dx: TensorView<'_>) {
+    let n = dy.len();
+    unsafe {
+        gpu.gelu_bwd(vptr(pre_act), vptr(dy), vptr(dx), n).expect("gelu_bwd: kernel");
+    }
 }
 
-/// Apply SiLU activation in-place.
+/// Apply SiLU activation: out = x * sigmoid(x). Saves pre-activation for backward.
 ///
-/// - `x`: input/output tensor (overwritten with SiLU(x))
-/// - `pre_act`: scratch to save pre-activation values for backward
-pub fn silu_forward(_x: TensorView<'_>, _pre_act: TensorView<'_>) {
-    todo!("silu_forward: dispatch to iara-kernels activation::silu_fwd")
+/// - `x`: input [N]
+/// - `out`: output [N]
+/// - `pre_act`: scratch [N] to save x for backward
+pub fn silu_forward(gpu: &mut GpuContext, x: TensorView<'_>, out: TensorView<'_>, pre_act: TensorView<'_>) {
+    let n = x.len();
+    let x_ptr = vptr(x);
+    let out_ptr = vptr(out);
+    let pre_ptr = vptr(pre_act);
+    unsafe {
+        gpu.copy_d2d(x_ptr, pre_ptr, n * 4).expect("silu_fwd: save pre_act");
+        gpu.silu_fwd(x_ptr, out_ptr, n).expect("silu_fwd: kernel");
+    }
 }
 
 /// SiLU backward: dx = dy * silu'(pre_act).
-///
-/// - `pre_act`: saved pre-activation values from forward
-/// - `dy`: upstream gradient (overwritten with dx)
-pub fn silu_backward(_pre_act: TensorView<'_>, _dy: TensorView<'_>) {
-    todo!("silu_backward: dispatch to iara-kernels activation::silu_bwd")
+pub fn silu_backward(gpu: &mut GpuContext, pre_act: TensorView<'_>, dy: TensorView<'_>, dx: TensorView<'_>) {
+    let n = dy.len();
+    unsafe {
+        gpu.silu_bwd(vptr(pre_act), vptr(dy), vptr(dx), n).expect("silu_bwd: kernel");
+    }
 }
 
 /// SwiGLU forward: out = SiLU(gate) * up.
 ///
-/// - `gate`: gate input [N, d_ff] (overwritten with SiLU(gate))
+/// - `gate`: gate input [N, d_ff]
 /// - `up`: up-projection input [N, d_ff]
 /// - `out`: output [N, d_ff]
-/// - `pre_act`: scratch to save gate pre-activation
+/// - `pre_act`: scratch [N, d_ff] to save gate for backward
 pub fn swiglu_forward(
-    _gate: TensorView<'_>,
-    _up: TensorView<'_>,
-    _out: TensorView<'_>,
-    _pre_act: TensorView<'_>,
+    gpu: &mut GpuContext,
+    gate: TensorView<'_>,
+    up: TensorView<'_>,
+    out: TensorView<'_>,
+    pre_act: TensorView<'_>,
 ) {
-    todo!("swiglu_forward: dispatch to iara-kernels activation::swiglu_fwd")
+    let n = gate.len();
+    unsafe {
+        gpu.copy_d2d(vptr(gate), vptr(pre_act), n * 4).expect("swiglu_fwd: save pre_act");
+        gpu.swiglu_fwd(vptr(gate), vptr(up), vptr(out), n).expect("swiglu_fwd: kernel");
+    }
 }
 
-/// SwiGLU backward.
+/// SwiGLU backward: compute dgate and dup from dout.
 ///
 /// - `dout`: upstream gradient [N, d_ff]
-/// - `gate_pre_act`: saved gate pre-activation
-/// - `up`: saved up-projection input
+/// - `gate_pre_act`: saved gate pre-activation from forward
+/// - `up`: saved up-projection from forward
 /// - `dgate`: output gradient for gate path [N, d_ff]
 /// - `dup`: output gradient for up path [N, d_ff]
 pub fn swiglu_backward(
-    _dout: TensorView<'_>,
-    _gate_pre_act: TensorView<'_>,
-    _up: TensorView<'_>,
-    _dgate: TensorView<'_>,
-    _dup: TensorView<'_>,
+    gpu: &mut GpuContext,
+    dout: TensorView<'_>,
+    gate_pre_act: TensorView<'_>,
+    up: TensorView<'_>,
+    dgate: TensorView<'_>,
+    dup: TensorView<'_>,
 ) {
-    todo!("swiglu_backward: dispatch to iara-kernels activation::swiglu_bwd")
+    let n = dout.len();
+    unsafe {
+        gpu.swiglu_bwd(
+            vptr(gate_pre_act), vptr(up), vptr(dout),
+            vptr(dgate), vptr(dup), n,
+        ).expect("swiglu_bwd: kernel");
+    }
 }

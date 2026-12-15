@@ -27,12 +27,9 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// Upload this batch to a GPU `DeviceBuffer`.
-    ///
-    /// This will allocate device memory and perform a synchronous H2D copy
-    /// for both input and target tensors.
-    pub fn to_device(&self) -> (/* DeviceBuffer<u32>, DeviceBuffer<u32> */) {
-        todo!("H2D batch upload — depends on iara_hip::DeviceBuffer being linked to a live GPU")
+    /// Total number of tokens in the batch (`batch_size * seq_len`).
+    pub fn n_tokens(&self) -> usize {
+        self.batch_size * self.seq_len
     }
 }
 

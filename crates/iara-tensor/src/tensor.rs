@@ -288,6 +288,40 @@ impl Tensor {
         }
     }
 
+    /// Upload f32 data from the host into this tensor's existing device allocation.
+    ///
+    /// The tensor must be F32 dtype and the slice length must match `self.len()`.
+    pub fn upload_f32(&mut self, data: &[f32]) -> Result<(), TensorError> {
+        if self.dtype != DType::F32 {
+            return Err(TensorError::DTypeMismatch {
+                expected: DType::F32,
+                got: self.dtype,
+            });
+        }
+        if data.len() != self.len {
+            return Err(TensorError::ReshapeInvalid {
+                old_len: self.len,
+                new_len: data.len(),
+            });
+        }
+        if self.ptr.is_null() || self.len == 0 {
+            return Ok(());
+        }
+        let byte_len = data.len() * std::mem::size_of::<f32>();
+        unsafe {
+            iara_hip::error::hip_check(
+                iara_hip::ffi::hipMemcpy(
+                    self.ptr as *mut std::ffi::c_void,
+                    data.as_ptr() as *const std::ffi::c_void,
+                    byte_len,
+                    iara_hip::ffi::HIP_MEMCPY_H2D,
+                ),
+            )
+            .map_err(hip_err)?;
+        }
+        Ok(())
+    }
+
     // ---- shape manipulation -----------------------------------------------
 
     /// Reshape in place. The total number of elements must remain the same.

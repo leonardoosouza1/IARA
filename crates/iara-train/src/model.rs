@@ -48,6 +48,10 @@ pub struct ModelBuffers {
     pub k_buf: Tensor,
     /// V projection output: `[N, n_kv_heads * d_head]`.
     pub v_buf: Tensor,
+    /// K expanded for GQA (repeat_kv): `[N, n_heads * d_head]`.
+    pub k_exp: Tensor,
+    /// V expanded for GQA (repeat_kv): `[N, n_heads * d_head]`.
+    pub v_exp: Tensor,
     /// Attention output (before output projection): `[N, n_heads * d_head]`.
     pub attn_buf: Tensor,
     /// Attention score matrix: `[B * n_heads * T, T]`.
@@ -83,9 +87,9 @@ pub struct ModelBuffers {
     pub d_norm: Tensor,
     /// dQ scratch: `[N, n_heads * d_head]`.
     pub d_q: Tensor,
-    /// dK scratch: `[N, n_kv_heads * d_head]`.
+    /// dK expanded scratch: `[N, n_heads * d_head]` (reduced to KV inside attention bwd).
     pub d_k: Tensor,
-    /// dV scratch: `[N, n_kv_heads * d_head]`.
+    /// dV expanded scratch: `[N, n_heads * d_head]` (reduced to KV inside attention bwd).
     pub d_v: Tensor,
     /// d_attn scratch: `[N, n_heads * d_head]`.
     pub d_attn: Tensor,
@@ -140,6 +144,8 @@ impl ModelBuffers {
             q_buf:          z(n, q_dim),
             k_buf:          z(n, kv_dim),
             v_buf:          z(n, kv_dim),
+            k_exp:          z(n, q_dim),
+            v_exp:          z(n, q_dim),
             attn_buf:       z(n, q_dim),
             attn_scores:    z(scores_rows, t),
             mlp_hidden:     z(n, ff),
@@ -154,8 +160,8 @@ impl ModelBuffers {
             d_residual:     z(n, d),
             d_norm:         z(n, d),
             d_q:            z(n, q_dim),
-            d_k:            z(n, kv_dim),
-            d_v:            z(n, kv_dim),
+            d_k:            z(n, q_dim),
+            d_v:            z(n, q_dim),
             d_attn:         z(n, q_dim),
             d_scores:       z(scores_rows, t),
             d_mlp_hidden:   z(n, ff),
@@ -346,11 +352,11 @@ impl TransformerModel {
         }
 
         // ── 5. Final layer norm ──────────────────────────────────────
-        self.forward_final_norm();
+        self.forward_final_norm(gpu);
 
         // ── 6. Output projection (logits) ────────────────────────────
         // logits = norm_out @ head.weight^T + head.bias   [N, vocab_size]
-        self.head.forward(self.bufs.norm_out.view(), self.bufs.logits.view());
+        self.head.forward(gpu, self.bufs.norm_out.view(), self.bufs.logits.view());
 
         // ── 7. Cross-entropy loss ────────────────────────────────────
         let logits_ptr = gpu_ptr_of(&self.bufs.logits);
@@ -390,8 +396,8 @@ impl TransformerModel {
 
         // ── norm1 ────────────────────────────────────────────────────
         match &self.blocks[block_idx].norm1 {
-            NormLayer::LN(ln) => ln.forward(x_view, norm_out, mean_view, rstd_view),
-            NormLayer::RMS(rms) => rms.forward(x_view, norm_out, rstd_view),
+            NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
+            NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
         }
 
         // ── Save residual: residual = x (D2D copy) ──────────────────
@@ -408,11 +414,14 @@ impl TransformerModel {
             self.bufs.q_buf.view(),
             self.bufs.k_buf.view(),
             self.bufs.v_buf.view(),
+            self.bufs.k_exp.view(),
+            self.bufs.v_exp.view(),
             self.bufs.attn_buf.view(),
             self.bufs.attn_scores.view(),
             self.bufs.x.view(),   // attention output overwrites x
             batch,
             seq_len,
+            gpu,
         );
 
         // ── residual add: x = attn_out + residual ───────────────────
@@ -427,8 +436,8 @@ impl TransformerModel {
         let mean_view = self.bufs.norm_mean.view();
         let rstd_view = self.bufs.norm_rstd.view();
         match &self.blocks[block_idx].norm2 {
-            NormLayer::LN(ln) => ln.forward(x_view, norm_out, mean_view, rstd_view),
-            NormLayer::RMS(rms) => rms.forward(x_view, norm_out, rstd_view),
+            NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
+            NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
         }
 
         // ── Save residual for MLP path ──────────────────────────────
@@ -441,6 +450,7 @@ impl TransformerModel {
         match &self.blocks[block_idx].mlp {
             MlpBlock::Standard(mlp) => {
                 mlp.forward(
+                    gpu,
                     self.bufs.norm_out.view(),
                     self.bufs.mlp_hidden.view(),
                     self.bufs.mlp_pre_act.view(),
@@ -449,6 +459,7 @@ impl TransformerModel {
             }
             MlpBlock::Swiglu(mlp) => {
                 mlp.forward(
+                    gpu,
                     self.bufs.norm_out.view(),
                     self.bufs.mlp_gate.view(),
                     self.bufs.mlp_up.view(),
@@ -467,14 +478,14 @@ impl TransformerModel {
     }
 
     /// Forward the final layer norm (after all transformer blocks).
-    fn forward_final_norm(&self) {
+    fn forward_final_norm(&self, gpu: &mut GpuContext) {
         let x_view = self.bufs.x.view();
         let norm_out = self.bufs.norm_out.view();
         let mean_view = self.bufs.norm_mean.view();
         let rstd_view = self.bufs.norm_rstd.view();
         match &self.ln_f {
-            NormLayer::LN(ln) => ln.forward(x_view, norm_out, mean_view, rstd_view),
-            NormLayer::RMS(rms) => rms.forward(x_view, norm_out, rstd_view),
+            NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
+            NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
         }
     }
 
@@ -505,18 +516,24 @@ impl TransformerModel {
 
         // ── 2. Output head backward ──────────────────────────────────
         self.head.backward(
+            gpu,
             self.bufs.norm_out.view(),
             self.bufs.d_logits.view(),
             Some(self.bufs.d_norm.view()),
         );
 
         // ── 3. Final layer norm backward ─────────────────────────────
-        self.backward_norm(
-            &self.ln_f,
-            self.bufs.d_norm.view(),
-            self.bufs.x.view(),
-            self.bufs.dx.view(),
-        );
+        {
+            let dy = self.bufs.d_norm.view();
+            let x_view = self.bufs.x.view();
+            let dx = self.bufs.dx.view();
+            let mean_view = self.bufs.norm_mean.view();
+            let rstd_view = self.bufs.norm_rstd.view();
+            match &mut self.ln_f {
+                NormLayer::LN(ln) => ln.backward(gpu, dy, x_view, mean_view, rstd_view, dx),
+                NormLayer::RMS(rms) => rms.backward(gpu, dy, x_view, rstd_view, dx),
+            }
+        }
 
         // ── 4. Transformer block stack (reversed) ────────────────────
         let seq_len = self.last_seq_len;
@@ -559,6 +576,7 @@ impl TransformerModel {
         match &self.blocks[block_idx].mlp {
             MlpBlock::Standard(mlp) => {
                 mlp.backward(
+                    gpu,
                     self.bufs.norm_out.view(),
                     self.bufs.mlp_hidden.view(),
                     self.bufs.mlp_pre_act.view(),
@@ -569,6 +587,7 @@ impl TransformerModel {
             }
             MlpBlock::Swiglu(mlp) => {
                 mlp.backward(
+                    gpu,
                     self.bufs.norm_out.view(),
                     self.bufs.mlp_gate_pre_act.view(),
                     self.bufs.mlp_up.view(),
@@ -583,12 +602,17 @@ impl TransformerModel {
         }
 
         // ── norm2 backward ───────────────────────────────────────────
-        self.backward_norm(
-            &self.blocks[block_idx].norm2,
-            self.bufs.d_norm.view(),
-            self.bufs.x.view(),
-            self.bufs.d_residual.view(),
-        );
+        {
+            let dy = self.bufs.d_norm.view();
+            let x_bwd = self.bufs.x.view();
+            let dx_norm = self.bufs.d_residual.view();
+            let mean_view = self.bufs.norm_mean.view();
+            let rstd_view = self.bufs.norm_rstd.view();
+            match &mut self.blocks[block_idx].norm2 {
+                NormLayer::LN(ln) => ln.backward(gpu, dy, x_bwd, mean_view, rstd_view, dx_norm),
+                NormLayer::RMS(rms) => rms.backward(gpu, dy, x_bwd, rstd_view, dx_norm),
+            }
+        }
 
         // ── Add residual gradient from norm2 path: dx += d_residual ──
         unsafe {
@@ -600,29 +624,36 @@ impl TransformerModel {
         unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd attn res"); }
 
         self.blocks[block_idx].attention.backward(
-            self.bufs.norm_out.view(),
-            self.bufs.q_buf.view(),
-            self.bufs.k_buf.view(),
-            self.bufs.v_buf.view(),
+            self.bufs.norm_out.view(),  // x (input to attention)
+            self.bufs.q_buf.view(),     // saved Q
+            self.bufs.k_exp.view(),     // saved K expanded
+            self.bufs.v_exp.view(),     // saved V expanded
             self.bufs.attn_scores.view(),
-            self.bufs.d_residual.view(),
-            self.bufs.d_norm.view(),
+            self.bufs.attn_buf.view(),  // saved attn output (before out_proj)
+            self.bufs.d_residual.view(), // dy
+            self.bufs.d_norm.view(),    // dx
             self.bufs.d_q.view(),
-            self.bufs.d_k.view(),
-            self.bufs.d_v.view(),
+            self.bufs.d_k.view(),       // d_k_exp
+            self.bufs.d_v.view(),       // d_v_exp
             self.bufs.d_attn.view(),
             self.bufs.d_scores.view(),
             batch,
             seq_len,
+            gpu,
         );
 
         // ── norm1 backward ───────────────────────────────────────────
-        self.backward_norm(
-            &self.blocks[block_idx].norm1,
-            self.bufs.d_norm.view(),
-            self.bufs.x.view(),
-            self.bufs.d_residual.view(),
-        );
+        {
+            let dy = self.bufs.d_norm.view();
+            let x_bwd = self.bufs.x.view();
+            let dx_norm = self.bufs.d_residual.view();
+            let mean_view = self.bufs.norm_mean.view();
+            let rstd_view = self.bufs.norm_rstd.view();
+            match &mut self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.backward(gpu, dy, x_bwd, mean_view, rstd_view, dx_norm),
+                NormLayer::RMS(rms) => rms.backward(gpu, dy, x_bwd, rstd_view, dx_norm),
+            }
+        }
 
         // ── Add residual gradient from norm1 path: dx += d_residual ──
         unsafe {
@@ -631,21 +662,6 @@ impl TransformerModel {
         }
     }
 
-    /// Dispatch norm backward for either LayerNorm or RmsNorm.
-    fn backward_norm(
-        &self,
-        norm: &NormLayer,
-        dy: iara_tensor::TensorView<'_>,
-        x: iara_tensor::TensorView<'_>,
-        dx: iara_tensor::TensorView<'_>,
-    ) {
-        let mean_view = self.bufs.norm_mean.view();
-        let rstd_view = self.bufs.norm_rstd.view();
-        match norm {
-            NormLayer::LN(ln) => ln.backward(dy, x, mean_view, rstd_view, dx),
-            NormLayer::RMS(rms) => rms.backward(dy, x, rstd_view, dx),
-        }
-    }
 
     // ── Parameter access ─────────────────────────────────────────────
 

@@ -212,26 +212,13 @@ impl TransformerBlock {
         ps
     }
 
-    /// Forward pass: norm1 -> attention -> residual -> norm2 -> MLP -> residual.
+    /// Block-level forward/backward is orchestrated by the training loop
+    /// (`model.rs::forward_block_gpu` / `backward_block_gpu`) which manages
+    /// scratch buffer allocation and residual connections directly.
     ///
-    /// `x_in` is the input [N, d_model], `x_out` is the output [N, d_model].
-    /// All scratch buffers are passed through; see Attention and Mlp for details.
-    pub fn forward(&self) {
-        // 1. h1 = norm1(x)
-        // 2. attn = attention(h1)
-        // 3. xm = x + attn @ W_o^T + b_o
-        // 4. h2 = norm2(xm)
-        // 5. mlp_out = mlp(h2)
-        // 6. x_out = xm + mlp_out
-        todo!("TransformerBlock::forward: full pre-norm block")
-    }
-
-    /// Backward pass: reverse of forward with gradient accumulation.
-    pub fn backward(&self) {
-        // Reverse of forward:
-        // 1. MLP backward -> dx from mlp + norm2 backward (accumulate into xm grad)
-        // 2. Attention backward -> dx from attention + norm1 backward
-        // 3. Add residual gradients
-        todo!("TransformerBlock::backward: reverse of full pre-norm block")
+    /// Individual layers (norm, attention, mlp) are called through their own
+    /// GPU-dispatched methods. This struct serves as a parameter container.
+    pub fn layer_count(&self) -> usize {
+        1
     }
 }

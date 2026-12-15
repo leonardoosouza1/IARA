@@ -40,7 +40,11 @@
 pub mod byte_embed;
 pub mod conv_ngram;
 pub mod config;
+pub mod data;
 pub mod model;
+pub mod trainer;
 
 pub use config::BrasaConfig;
+pub use data::{ByteBatch, ByteDataset, ByteLoader};
 pub use model::BrasaModel;
+pub use trainer::{BrasaTrainConfig, BrasaTrainer, BrasaMetrics};

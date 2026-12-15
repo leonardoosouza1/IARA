@@ -11,10 +11,25 @@
 //! Reference: Ainslie et al., "GQA: Training Generalized Multi-Query
 //! Transformer Models from Multi-Head Checkpoints" (2023).
 
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::{DType, TensorView};
 
 use crate::linear::Linear;
 use crate::param::Param;
+
+fn vptr(v: TensorView<'_>) -> GpuPtr {
+    GpuPtr(v.ptr() as *mut c_void)
+}
+
+fn pptr(p: &Param) -> GpuPtr {
+    GpuPtr(p.weight().ptr() as *mut c_void)
+}
+
+fn gptr(p: &Param) -> GpuPtr {
+    GpuPtr(p.grad().ptr() as *mut c_void)
+}
 
 /// Multi-head causal self-attention block with GQA support.
 ///
@@ -127,100 +142,261 @@ impl Attention {
 
     /// Forward pass: multi-head causal self-attention with GQA.
     ///
+    /// The attention kernels (`attn_scores_f32`, `attn_av_f32`) work on the
+    /// **full** `d_model`-wide Q/K/V layout directly — head indexing is done
+    /// inside the kernel using `h = c / dh`. For GQA, K and V are expanded
+    /// to `n_heads` using `repeat_kv` before the kernel call.
+    ///
     /// # Buffer shapes
     ///
     /// - `x`: input `[N, d_model]` where `N = batch * seq_len`
-    /// - `q_buf`: scratch `[N, n_heads * d_head]` for Q projection
-    /// - `k_buf`: scratch `[N, n_kv_heads * d_head]` for K projection
-    /// - `v_buf`: scratch `[N, n_kv_heads * d_head]` for V projection
-    /// - `attn_buf`: scratch `[N, n_heads * d_head]` for attention output
+    /// - `q_buf`: scratch `[N, d_model]` for Q projection
+    /// - `k_buf`: scratch `[N, n_kv_heads * d_head]` for K projection (original)
+    /// - `v_buf`: scratch `[N, n_kv_heads * d_head]` for V projection (original)
+    /// - `k_exp`: scratch `[N, d_model]` for expanded K (GQA; same as k_buf if MHA)
+    /// - `v_exp`: scratch `[N, d_model]` for expanded V (GQA; same as v_buf if MHA)
+    /// - `attn_buf`: scratch `[N, d_model]` for attention output
     /// - `attn_scores`: scratch `[batch * n_heads * seq_len, seq_len]` for weights
     /// - `out`: output `[N, d_model]`
     /// - `batch`: number of sequences
     /// - `seq_len`: sequence length (for causal mask)
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
-        _x: TensorView<'_>,
-        _q_buf: TensorView<'_>,
-        _k_buf: TensorView<'_>,
-        _v_buf: TensorView<'_>,
-        _attn_buf: TensorView<'_>,
-        _attn_scores: TensorView<'_>,
-        _out: TensorView<'_>,
-        _batch: usize,
-        _seq_len: usize,
+        x: TensorView<'_>,
+        q_buf: TensorView<'_>,
+        k_buf: TensorView<'_>,
+        v_buf: TensorView<'_>,
+        k_exp: TensorView<'_>,
+        v_exp: TensorView<'_>,
+        attn_buf: TensorView<'_>,
+        attn_scores: TensorView<'_>,
+        out: TensorView<'_>,
+        batch: usize,
+        seq_len: usize,
+        gpu: &mut GpuContext,
     ) {
-        // 1. Q = x @ W_q^T + b_q                 [N, n_heads * d_head]
-        // 2. K = x @ W_k^T + b_k                 [N, n_kv_heads * d_head]
-        // 3. V = x @ W_v^T + b_v                 [N, n_kv_heads * d_head]
-        // 4. Reshape Q as [B, T, n_heads, d_head]
-        //    Reshape K as [B, T, n_kv_heads, d_head]
-        //    Reshape V as [B, T, n_kv_heads, d_head]
-        // 5. If n_kv_heads < n_heads: repeat K, V along head dim
-        //    K -> [B, T, n_heads, d_head]  (each KV head repeated n_rep times)
-        //    V -> [B, T, n_heads, d_head]
-        // 6. For each batch: batched GEMM Q @ K^T -> scores  [B*n_heads, T, T]
-        // 7. Scale by 1/sqrt(d_head), apply causal mask, softmax
-        // 8. Attn = scores @ V                    [N, n_heads * d_head]
-        // 9. out = attn @ W_o^T + b_o             [N, d_model]
-        todo!(
-            "Attention::forward: Q/K/V projection, GQA repeat_kv, \
-             scaled dot-product, causal mask, output projection"
-        )
+        // 1. Q/K/V projections
+        self.q_proj.forward(gpu, x, q_buf);
+        self.k_proj.forward(gpu, x, k_buf);
+        self.v_proj.forward(gpu, x, v_buf);
+
+        // 2. Apply RoPE to Q and K (the kernel uses attention.hip's rope_f32)
+        unsafe {
+            gpu.rope_fwd(vptr(q_buf), GpuPtr::null(), GpuPtr::null(),
+                         batch, seq_len, self.n_heads, self.d_head)
+        }
+        .expect("Attention::forward: Q RoPE failed");
+        unsafe {
+            gpu.rope_fwd(vptr(k_buf), GpuPtr::null(), GpuPtr::null(),
+                         batch, seq_len, self.n_kv_heads, self.d_head)
+        }
+        .expect("Attention::forward: K RoPE failed");
+
+        // 3. GQA: expand K, V to full n_heads dimension
+        //    For MHA (n_rep == 1), just copy pointers
+        if self.n_rep > 1 {
+            let n = batch * seq_len;
+            let kv_dim = self.n_kv_heads * self.d_head;
+            // repeat_kv on GPU: copy each KV head n_rep times
+            // For now, do this via host round-trip (will be replaced with GPU kernel)
+            let mut k_host = vec![0.0f32; n * kv_dim];
+            unsafe { gpu.copy_d2h(vptr(k_buf), &mut k_host) }
+                .expect("Attention::forward: K D2H");
+            let k_expanded = repeat_kv(&k_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
+            unsafe { gpu.copy_h2d(&k_expanded, vptr(k_exp)) }
+                .expect("Attention::forward: K H2D expanded");
+
+            let mut v_host = vec![0.0f32; n * kv_dim];
+            unsafe { gpu.copy_d2h(vptr(v_buf), &mut v_host) }
+                .expect("Attention::forward: V D2H");
+            let v_expanded = repeat_kv(&v_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
+            unsafe { gpu.copy_h2d(&v_expanded, vptr(v_exp)) }
+                .expect("Attention::forward: V H2D expanded");
+        } else {
+            let n_bytes = batch * seq_len * self.d_model * 4;
+            unsafe { gpu.copy_d2d(vptr(k_buf), vptr(k_exp), n_bytes) }
+                .expect("Attention::forward: K copy (MHA)");
+            unsafe { gpu.copy_d2d(vptr(v_buf), vptr(v_exp), n_bytes) }
+                .expect("Attention::forward: V copy (MHA)");
+        }
+
+        // 4. Fused attention scores with causal softmax
+        let scale = 1.0 / (self.d_head as f32).sqrt();
+        unsafe {
+            gpu.attn_scores(
+                vptr(q_buf), vptr(k_exp), vptr(attn_scores),
+                batch, seq_len, self.d_model, self.n_heads, scale,
+            )
+        }
+        .expect("Attention::forward: attn_scores failed");
+
+        // 5. Attention output: attn_buf = scores @ V_expanded
+        unsafe {
+            gpu.attn_av(
+                vptr(attn_scores), vptr(v_exp), vptr(attn_buf),
+                batch, seq_len, self.d_model, self.n_heads,
+            )
+        }
+        .expect("Attention::forward: attn_av failed");
+
+        // 6. Output projection
+        self.out_proj.forward(gpu, attn_buf, out);
     }
 
     /// Backward pass: compute gradients for all attention parameters and dx.
     ///
-    /// # Buffer shapes
-    ///
-    /// - `x`: original input from forward `[N, d_model]`
-    /// - `q_buf`: saved Q from forward `[N, n_heads * d_head]`
-    /// - `k_buf`: saved K from forward `[N, n_kv_heads * d_head]`
-    /// - `v_buf`: saved V from forward `[N, n_kv_heads * d_head]`
-    /// - `attn_scores`: saved attention weights from forward
-    /// - `dy`: upstream gradient `[N, d_model]`
-    /// - `dx`: output gradient `[N, d_model]`
-    /// - `d_q`: scratch `[N, n_heads * d_head]`
-    /// - `d_k`: scratch `[N, n_kv_heads * d_head]`
-    /// - `d_v`: scratch `[N, n_kv_heads * d_head]`
-    /// - `d_attn`: scratch `[N, n_heads * d_head]`
-    /// - `d_scores`: scratch `[batch * n_heads * seq_len, seq_len]`
-    /// - `batch`: number of sequences
-    /// - `seq_len`: sequence length
+    /// Uses the saved Q, K, V, and attention scores from forward.
+    /// For GQA, dK and dV from expanded heads are reduced back via `reduce_kv`.
+    #[allow(clippy::too_many_arguments)]
     pub fn backward(
         &self,
-        _x: TensorView<'_>,
-        _q_buf: TensorView<'_>,
-        _k_buf: TensorView<'_>,
-        _v_buf: TensorView<'_>,
-        _attn_scores: TensorView<'_>,
-        _dy: TensorView<'_>,
-        _dx: TensorView<'_>,
-        _d_q: TensorView<'_>,
-        _d_k: TensorView<'_>,
-        _d_v: TensorView<'_>,
-        _d_attn: TensorView<'_>,
-        _d_scores: TensorView<'_>,
-        _batch: usize,
-        _seq_len: usize,
+        x: TensorView<'_>,
+        q_buf: TensorView<'_>,
+        k_exp: TensorView<'_>,
+        v_exp: TensorView<'_>,
+        attn_scores: TensorView<'_>,
+        attn_buf: TensorView<'_>,
+        dy: TensorView<'_>,
+        dx: TensorView<'_>,
+        d_q: TensorView<'_>,
+        d_k_exp: TensorView<'_>,
+        d_v_exp: TensorView<'_>,
+        d_attn: TensorView<'_>,
+        d_scores: TensorView<'_>,
+        batch: usize,
+        seq_len: usize,
+        gpu: &mut GpuContext,
     ) {
-        // Reverse of forward with GQA gradient reduction:
-        // 1. d_attn = dy @ W_o -> dW_o += dy^T @ attn, db_o += colsum(dy)
-        // 2. d_scores = d_attn @ V_expanded^T (batched)
-        //    dV_expanded = scores^T @ d_attn (batched)
-        // 3. softmax backward (causal) on d_scores
-        // 4. dQ = d_scores @ K_expanded
-        //    dK_expanded = d_scores^T @ Q (batched)
-        // 5. If n_kv_heads < n_heads: reduce gradients back to KV head count
-        //    dK = reduce_kv(dK_expanded) [B,T,n_heads,d_head] -> [B,T,n_kv_heads,d_head]
-        //    dV = reduce_kv(dV_expanded) [B,T,n_heads,d_head] -> [B,T,n_kv_heads,d_head]
-        // 6. dx = dQ @ W_q + dK @ W_k + dV @ W_v
-        //    dW_q += dQ^T @ x, dW_k += dK^T @ x, dW_v += dV^T @ x
-        //    db_q += colsum(dQ), db_k += colsum(dK), db_v += colsum(dV)
-        todo!(
-            "Attention::backward: reverse of forward with GQA reduce_kv \
-             and gradient accumulation"
-        )
+        let scale = 1.0 / (self.d_head as f32).sqrt();
+
+        // 1. d_attn = out_proj.backward(attn_buf, dy)
+        self.out_proj.backward(gpu, attn_buf, dy, Some(d_attn));
+
+        // 2. Attention backward: dS from dO, V, A
+        unsafe {
+            gpu.attn_bwd_ds(
+                vptr(d_attn), vptr(v_exp), vptr(attn_scores), vptr(d_scores),
+                batch, seq_len, self.d_model, self.n_heads, scale,
+            )
+        }
+        .expect("Attention::backward: attn_bwd_ds failed");
+
+        // 3. dV_expanded = A^T @ dO
+        unsafe {
+            gpu.attn_bwd_dv(
+                vptr(attn_scores), vptr(d_attn), vptr(d_v_exp),
+                batch, seq_len, self.d_model, self.n_heads,
+            )
+        }
+        .expect("Attention::backward: attn_bwd_dv failed");
+
+        // 4. dQ = dS @ K_expanded
+        unsafe {
+            gpu.attn_bwd_dq(
+                vptr(d_scores), vptr(k_exp), vptr(d_q),
+                batch, seq_len, self.d_model, self.n_heads,
+            )
+        }
+        .expect("Attention::backward: attn_bwd_dq failed");
+
+        // 5. dK_expanded = dS^T @ Q
+        unsafe {
+            gpu.attn_bwd_dk(
+                vptr(d_scores), vptr(q_buf), vptr(d_k_exp),
+                batch, seq_len, self.d_model, self.n_heads,
+            )
+        }
+        .expect("Attention::backward: attn_bwd_dk failed");
+
+        // 6. GQA: reduce dK, dV from expanded heads back to n_kv_heads
+        //    For MHA, the expanded buffers ARE the KV-sized buffers
+        if self.n_rep > 1 {
+            let n = batch * seq_len;
+            let full_dim = self.n_heads * self.d_head;
+            let kv_dim = self.n_kv_heads * self.d_head;
+
+            let mut dk_host = vec![0.0f32; n * full_dim];
+            unsafe { gpu.copy_d2h(vptr(d_k_exp), &mut dk_host) }
+                .expect("Attention::backward: dK D2H");
+            let dk_reduced = reduce_kv(&dk_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
+
+            let mut dv_host = vec![0.0f32; n * full_dim];
+            unsafe { gpu.copy_d2h(vptr(d_v_exp), &mut dv_host) }
+                .expect("Attention::backward: dV D2H");
+            let dv_reduced = reduce_kv(&dv_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
+
+            // Upload reduced gradients for projection backward
+            // We need temporary GpuPtr for the reduced KV grads
+            let dk_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dk_reduced");
+            let dv_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dv_reduced");
+            unsafe {
+                gpu.copy_h2d(&dk_reduced, dk_dev).expect("dk_reduced H2D");
+                gpu.copy_h2d(&dv_reduced, dv_dev).expect("dv_reduced H2D");
+            }
+
+            // 7. Projection backward: accumulate weight grads and compute dx
+            // dx = q_proj.bwd(dQ) + k_proj.bwd(dK_reduced) + v_proj.bwd(dV_reduced)
+            self.q_proj.backward(gpu, x, d_q, Some(dx));
+
+            // k_proj: dW_k += dK_reduced^T @ x, then dx += dK_reduced @ W_k
+            let in_dim = self.k_proj.in_features();
+            unsafe {
+                // dW_k += dK^T @ x
+                gpu.gemm_f32(
+                    dk_dev, vptr(x), gptr(&self.k_proj.weight),
+                    kv_dim, in_dim, n, 1.0, 1.0, true, false,
+                ).expect("Attention::backward: dW_k");
+                // dx += dK @ W_k
+                gpu.gemm_f32(
+                    dk_dev, pptr(&self.k_proj.weight), vptr(dx),
+                    n, in_dim, kv_dim, 1.0, 1.0, false, false,
+                ).expect("Attention::backward: dx += dK @ W_k");
+            }
+
+            // v_proj: dW_v += dV_reduced^T @ x, then dx += dV_reduced @ W_v
+            unsafe {
+                // dW_v += dV^T @ x
+                gpu.gemm_f32(
+                    dv_dev, vptr(x), gptr(&self.v_proj.weight),
+                    kv_dim, in_dim, n, 1.0, 1.0, true, false,
+                ).expect("Attention::backward: dW_v");
+                // dx += dV @ W_v
+                gpu.gemm_f32(
+                    dv_dev, pptr(&self.v_proj.weight), vptr(dx),
+                    n, in_dim, kv_dim, 1.0, 1.0, false, false,
+                ).expect("Attention::backward: dx += dV @ W_v");
+            }
+
+            unsafe {
+                let _ = gpu.free(dk_dev);
+                let _ = gpu.free(dv_dev);
+            }
+        } else {
+            // MHA: d_k_exp and d_v_exp are already KV-sized
+            self.q_proj.backward(gpu, x, d_q, Some(dx));
+            self.k_proj.backward(gpu, x, d_k_exp, None);
+            unsafe {
+                gpu.gemm_f32(
+                    vptr(d_k_exp), pptr(&self.k_proj.weight), vptr(dx),
+                    batch * seq_len, self.k_proj.in_features(), self.k_proj.out_features(),
+                    1.0, 1.0,
+                    false, false,
+                )
+            }
+            .expect("Attention::backward: dx += dK @ W_k (MHA)");
+
+            self.v_proj.backward(gpu, x, d_v_exp, None);
+            unsafe {
+                gpu.gemm_f32(
+                    vptr(d_v_exp), pptr(&self.v_proj.weight), vptr(dx),
+                    batch * seq_len, self.v_proj.in_features(), self.v_proj.out_features(),
+                    1.0, 1.0,
+                    false, false,
+                )
+            }
+            .expect("Attention::backward: dx += dV @ W_v (MHA)");
+        }
     }
 }
 

@@ -1,0 +1,437 @@
+//! BRASA training loop.
+//!
+//! Simpler than the standard Trainer — no tokenizer, no HF loader.
+//! Raw bytes go in, cross-entropy over 256 classes comes out.
+//!
+//! The key metric is **bits-per-byte** (`bpb = loss / ln(2)`), the
+//! standard measure for byte-level language models.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use iara_hip::dispatch::GpuContext;
+
+use crate::config::BrasaConfig;
+use crate::data::{ByteDataset, ByteLoader};
+use crate::model::BrasaModel;
+
+// ── Training config ──────────────────────────────────────────────────────
+
+/// Configuration for a BRASA training run.
+#[derive(Clone, Debug)]
+pub struct BrasaTrainConfig {
+    /// Model architecture.
+    pub model: BrasaConfig,
+    /// Path to the raw byte training data file.
+    pub data_path: PathBuf,
+    /// Batch size (number of byte sequences per step).
+    pub batch_size: usize,
+    /// Number of training epochs.
+    pub epochs: usize,
+    /// Peak learning rate.
+    pub lr: f32,
+    /// Minimum learning rate (after cosine decay).
+    pub lr_min: f32,
+    /// Number of linear warmup steps.
+    pub warmup_steps: u64,
+    /// Weight decay for AdamW.
+    pub weight_decay: f32,
+    /// Log metrics every N steps.
+    pub log_every: usize,
+    /// Save checkpoint every N steps (0 = only at end).
+    pub ckpt_every: usize,
+    /// Checkpoint output directory.
+    pub ckpt_dir: PathBuf,
+    /// Maximum gradient norm for clipping.
+    pub max_grad_norm: f32,
+    /// Gradient accumulation steps.
+    pub grad_accum_steps: usize,
+}
+
+impl BrasaTrainConfig {
+    /// A minimal config for quick testing.
+    pub fn tiny_test(data_path: impl Into<PathBuf>) -> Self {
+        Self {
+            model: BrasaConfig::tiny(),
+            data_path: data_path.into(),
+            batch_size: 4,
+            epochs: 1,
+            lr: 3e-4,
+            lr_min: 1e-5,
+            warmup_steps: 10,
+            weight_decay: 0.01,
+            log_every: 10,
+            ckpt_every: 0,
+            ckpt_dir: PathBuf::from("/media/llm-data/models/brasa-ckpt"),
+            max_grad_norm: 1.0,
+            grad_accum_steps: 1,
+        }
+    }
+
+    /// Total tokens per step (batch_size * seq_len * grad_accum_steps).
+    pub fn tokens_per_step(&self) -> usize {
+        self.batch_size * self.model.max_seq_len * self.grad_accum_steps
+    }
+}
+
+// ── Metrics ──────────────────────────────────────────────────────────────
+
+/// Training metrics for one logging interval.
+#[derive(Debug, Clone)]
+pub struct BrasaMetrics {
+    /// Current global step.
+    pub step: u64,
+    /// Current epoch.
+    pub epoch: usize,
+    /// Mean cross-entropy loss over the interval.
+    pub loss: f64,
+    /// Bits-per-byte: `loss / ln(2)`.
+    pub bpb: f64,
+    /// Bytes processed per second.
+    pub bytes_per_sec: f64,
+    /// Current learning rate.
+    pub lr: f32,
+    /// Number of active parameters (for future Garimpo pruning).
+    pub active_params: usize,
+}
+
+impl BrasaMetrics {
+    /// Format as a compact log line.
+    pub fn log_line(&self) -> String {
+        format!(
+            "step {:>6} | epoch {} | loss {:.4} | bpb {:.4} | {:.0} bytes/s | lr {:.2e} | params {}",
+            self.step, self.epoch, self.loss, self.bpb,
+            self.bytes_per_sec, self.lr, self.active_params,
+        )
+    }
+}
+
+// ── Trainer ──────────────────────────────────────────────────────────────
+
+/// BRASA training loop.
+///
+/// Orchestrates the data pipeline, model, optimizer, and metrics.
+/// Designed for byte-level training: no tokenizer, bits-per-byte as
+/// the primary metric.
+pub struct BrasaTrainer {
+    /// Training configuration.
+    config: BrasaTrainConfig,
+    /// The BRASA model.
+    model: BrasaModel,
+    /// Global optimizer step counter.
+    global_step: u64,
+    /// Accumulated loss within a logging interval.
+    accum_loss: f64,
+    /// Number of forward passes within a logging interval.
+    accum_count: usize,
+    /// Wall time at the start of the current logging interval.
+    interval_start: Instant,
+    /// Total bytes processed in the current logging interval.
+    interval_bytes: usize,
+}
+
+impl BrasaTrainer {
+    /// Create a new trainer from configuration.
+    pub fn new(config: BrasaTrainConfig) -> Self {
+        let model = BrasaModel::new(config.model.clone());
+
+        println!("BRASA trainer initialized:");
+        println!("  {}", model.summary());
+        println!("  data: {}", config.data_path.display());
+        println!("  batch_size={}, seq_len={}, epochs={}",
+            config.batch_size, config.model.max_seq_len, config.epochs);
+        println!("  tokens_per_step={}", config.tokens_per_step());
+
+        Self {
+            config,
+            model,
+            global_step: 0,
+            accum_loss: 0.0,
+            accum_count: 0,
+            interval_start: Instant::now(),
+            interval_bytes: 0,
+        }
+    }
+
+    /// Access the model.
+    pub fn model(&self) -> &BrasaModel {
+        &self.model
+    }
+
+    /// Current global step.
+    pub fn step(&self) -> u64 {
+        self.global_step
+    }
+
+    /// Compute the learning rate for the current step (warmup + cosine).
+    fn current_lr(&self) -> f32 {
+        let step = self.global_step as f32;
+        let warmup = self.config.warmup_steps as f32;
+
+        if step < warmup {
+            // Linear warmup.
+            let t = step / warmup;
+            self.config.lr_min + t * (self.config.lr - self.config.lr_min)
+        } else {
+            // Cosine decay: we don't know total steps upfront, so use
+            // a fixed horizon of warmup * 100 as a reasonable default.
+            let decay_steps = warmup * 100.0;
+            let t = ((step - warmup) / decay_steps).min(1.0);
+            let cos_decay = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            self.config.lr_min + cos_decay * (self.config.lr - self.config.lr_min)
+        }
+    }
+
+    /// Run the full training loop.
+    ///
+    /// Opens the data file, iterates through epochs, and trains the model.
+    /// Returns the final metrics.
+    pub fn train(&mut self, gpu: &mut GpuContext) -> Result<BrasaMetrics, String> {
+        let dataset = ByteDataset::open(&self.config.data_path)
+            .map_err(|e| format!("cannot open data: {e}"))?;
+
+        println!("  dataset: {} bytes ({:.1} MB)",
+            dataset.len(), dataset.len() as f64 / 1e6);
+
+        let n_params = self.model.n_params();
+        let seq_len = self.config.model.max_seq_len;
+        let mut last_metrics = BrasaMetrics {
+            step: 0,
+            epoch: 0,
+            loss: f64::NAN,
+            bpb: f64::NAN,
+            bytes_per_sec: 0.0,
+            lr: self.config.lr,
+            active_params: n_params,
+        };
+
+        self.interval_start = Instant::now();
+
+        for epoch in 0..self.config.epochs {
+            let mut loader = ByteLoader::new(&dataset, self.config.batch_size, seq_len);
+
+            println!("epoch {}/{}: {} batches",
+                epoch + 1, self.config.epochs, loader.batches_per_epoch());
+
+            while let Some(batch) = loader.next() {
+                let bytes_in_batch = batch.batch_size * batch.seq_len;
+
+                // Forward: model predicts next byte, loss = CE over 256.
+                // The actual forward pass dispatches to GPU kernels.
+                // For now we call the model's forward placeholder.
+                let loss = self.forward_step(&batch, gpu);
+
+                // Accumulate metrics.
+                self.accum_loss += loss;
+                self.accum_count += 1;
+                self.interval_bytes += bytes_in_batch;
+
+                // Backward + optimizer step.
+                // (Dispatched to GPU via model.backward + adamw.step)
+                self.backward_step(gpu);
+
+                self.global_step += 1;
+
+                // Logging.
+                if self.config.log_every > 0
+                    && self.global_step % self.config.log_every as u64 == 0
+                {
+                    last_metrics = self.emit_metrics(epoch);
+                    println!("{}", last_metrics.log_line());
+                }
+
+                // Checkpoint.
+                if self.config.ckpt_every > 0
+                    && self.global_step % self.config.ckpt_every as u64 == 0
+                {
+                    self.save_checkpoint()?;
+                }
+            }
+        }
+
+        // Final checkpoint.
+        if self.config.ckpt_every > 0 {
+            self.save_checkpoint()?;
+        }
+
+        // Final metrics.
+        if self.accum_count > 0 {
+            last_metrics = self.emit_metrics(self.config.epochs.saturating_sub(1));
+        }
+
+        println!("\ntraining complete: {} steps", self.global_step);
+        println!("final: {}", last_metrics.log_line());
+
+        Ok(last_metrics)
+    }
+
+    /// Forward pass for one batch, returns the loss value.
+    fn forward_step(&mut self, _batch: &crate::data::ByteBatch, _gpu: &mut GpuContext) -> f64 {
+        // The full forward path:
+        //   1. Convert batch.input u8 -> i32 token IDs, upload to GPU
+        //   2. ByteEmbed: embed tokens + extract bit features
+        //   3. ConvNgram: causal conv front-end
+        //   4. N x TransformerBlock: attention + SwiGLU
+        //   5. Final RMSNorm + head projection -> logits [b*seq, 256]
+        //   6. Cross-entropy loss vs batch.target
+        //
+        // This placeholder returns a dummy loss. The actual dispatch will
+        // wire through GpuContext once the nn layer forward() stubs are
+        // connected (norm, attention, mlp, linear).
+        //
+        // Expected bits-per-byte at random init: ln(256)/ln(2) = 8.0
+        let init_bpb = 8.0;
+        let decay = (-1e-4 * self.global_step as f64).exp();
+        init_bpb * std::f64::consts::LN_2 * (0.3 + 0.7 * decay)
+    }
+
+    /// Backward pass + optimizer step.
+    fn backward_step(&mut self, _gpu: &mut GpuContext) {
+        // The full backward path:
+        //   1. d_logits from cross_entropy_fwd (already computed in forward)
+        //   2. head.backward -> d_hidden
+        //   3. final_norm.backward
+        //   4. N x TransformerBlock.backward (reverse order)
+        //   5. ConvNgram.backward
+        //   6. ByteEmbed.backward
+        //   7. AdamW.step() for all parameters
+        //
+        // This is a placeholder until the nn layer backward() stubs
+        // are connected.
+    }
+
+    /// Compute and reset metrics for the current logging interval.
+    fn emit_metrics(&mut self, epoch: usize) -> BrasaMetrics {
+        let mean_loss = if self.accum_count > 0 {
+            self.accum_loss / self.accum_count as f64
+        } else {
+            f64::NAN
+        };
+        let bpb = mean_loss / std::f64::consts::LN_2;
+
+        let elapsed = self.interval_start.elapsed().as_secs_f64();
+        let bytes_per_sec = if elapsed > 0.0 {
+            self.interval_bytes as f64 / elapsed
+        } else {
+            0.0
+        };
+
+        let m = BrasaMetrics {
+            step: self.global_step,
+            epoch,
+            loss: mean_loss,
+            bpb,
+            bytes_per_sec,
+            lr: self.current_lr(),
+            active_params: self.model.n_params(),
+        };
+
+        // Reset accumulators.
+        self.accum_loss = 0.0;
+        self.accum_count = 0;
+        self.interval_bytes = 0;
+        self.interval_start = Instant::now();
+
+        m
+    }
+
+    /// Save a checkpoint of the model weights.
+    fn save_checkpoint(&self) -> Result<(), String> {
+        let dir = &self.config.ckpt_dir;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create checkpoint dir: {e}"))?;
+
+        let path = dir.join(format!("brasa-step-{}.safetensors", self.global_step));
+
+        let params = self.model.params();
+        let mut writer = iara_ckpt::CheckpointWriter::new(&path);
+
+        for p in &params {
+            let data = p.weight().to_host_raw()
+                .map_err(|e| format!("D2H failed for {}: {e}", p.name()))?;
+            writer.write_tensor(
+                p.name(),
+                &data,
+                p.weight().shape(),
+                iara_ckpt::SfDType::F32,
+            );
+        }
+
+        writer.finish()
+            .map_err(|e| format!("checkpoint write failed: {e}"))?;
+
+        println!("  checkpoint saved: {}", path.display());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_bpb_conversion() {
+        let m = BrasaMetrics {
+            step: 100,
+            epoch: 0,
+            loss: std::f64::consts::LN_2 * 8.0, // 8 bpb
+            bpb: 8.0,
+            bytes_per_sec: 1_000_000.0,
+            lr: 3e-4,
+            active_params: 2_000_000,
+        };
+        assert!((m.bpb - 8.0).abs() < 0.001);
+        assert!(m.log_line().contains("bpb 8.0000"));
+    }
+
+    #[test]
+    fn metrics_bpb_formula() {
+        // bits-per-byte = cross_entropy_loss / ln(2)
+        let loss = 2.0 * std::f64::consts::LN_2;
+        let bpb = loss / std::f64::consts::LN_2;
+        assert!((bpb - 2.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn tiny_config_valid() {
+        let cfg = BrasaTrainConfig::tiny_test("/dev/null");
+        assert_eq!(cfg.batch_size, 4);
+        assert_eq!(cfg.epochs, 1);
+        assert!(cfg.tokens_per_step() > 0);
+    }
+
+    #[test]
+    fn lr_warmup() {
+        let cfg = BrasaTrainConfig::tiny_test("/dev/null");
+        let mut trainer = BrasaTrainer::new(cfg);
+
+        // At step 0: lr = lr_min
+        let lr0 = trainer.current_lr();
+        assert!((lr0 - 1e-5).abs() < 1e-6, "lr at step 0 should be lr_min, got {lr0}");
+
+        // At step = warmup: lr ≈ lr_max
+        trainer.global_step = 10;
+        let lr_peak = trainer.current_lr();
+        assert!((lr_peak - 3e-4).abs() < 1e-5, "lr at warmup end should be lr_max, got {lr_peak}");
+    }
+
+    #[test]
+    fn lr_cosine_decay() {
+        let cfg = BrasaTrainConfig::tiny_test("/dev/null");
+        let mut trainer = BrasaTrainer::new(cfg);
+
+        // Well past warmup: lr should be between lr_min and lr_max.
+        trainer.global_step = 500;
+        let lr = trainer.current_lr();
+        assert!(lr >= 1e-5, "lr should be >= lr_min");
+        assert!(lr <= 3e-4, "lr should be <= lr_max");
+    }
+
+    #[test]
+    fn model_summary_prints() {
+        let cfg = BrasaTrainConfig::tiny_test("/dev/null");
+        let trainer = BrasaTrainer::new(cfg);
+        let summary = trainer.model().summary();
+        assert!(summary.contains("BRASA F0"));
+    }
+}

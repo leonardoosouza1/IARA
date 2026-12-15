@@ -518,6 +518,330 @@ pub fn mha_causal_fwd(
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// SwiGLU
+// ════════════════════════════════════════════════════════════════════════════
+
+/// SwiGLU forward: `out_i = silu(gate_i) * up_i`.
+///
+/// gate [N], up [N]. Returns out [N].
+pub fn swiglu_fwd_vec(gate: &[f64], up: &[f64]) -> Vec<f64> {
+    gate.iter().zip(up).map(|(&g, &u)| silu(g) * u).collect()
+}
+
+/// SwiGLU backward: given d_out, returns (d_gate, d_up).
+///
+/// d_gate_i = d_out_i * up_i * silu'(gate_i)
+/// d_up_i   = d_out_i * silu(gate_i)
+pub fn swiglu_bwd_vec(gate: &[f64], up: &[f64], d_out: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let d_gate: Vec<f64> = gate
+        .iter()
+        .zip(up)
+        .zip(d_out)
+        .map(|((&g, &u), &dy)| dy * u * silu_deriv(g))
+        .collect();
+    let d_up: Vec<f64> = gate
+        .iter()
+        .zip(d_out)
+        .map(|(&g, &dy)| dy * silu(g))
+        .collect();
+    (d_gate, d_up)
+}
+
+/// SwiGLU MLP forward: gate = x @ W_gate^T, up = x @ W_up^T,
+/// hidden = silu(gate) * up, out = hidden @ W_down^T.
+///
+/// x [N, d], W_gate [d_ff, d], W_up [d_ff, d], W_down [d, d_ff].
+/// Returns (out [N, d], gate [N, d_ff], up [N, d_ff], hidden [N, d_ff]).
+pub fn swiglu_mlp_fwd(
+    x: &Mat,
+    w_gate: &Mat,
+    w_up: &Mat,
+    w_down: &Mat,
+) -> (Mat, Mat, Mat, Mat) {
+    let gate = gemm(false, true, x, w_gate);
+    let up = gemm(false, true, x, w_up);
+    let n = gate.rows;
+    let d_ff = gate.cols;
+    let mut hidden = Mat::zeros(n, d_ff);
+    for i in 0..n * d_ff {
+        hidden.data[i] = silu(gate.data[i]) * up.data[i];
+    }
+    let out = gemm(false, true, &hidden, w_down);
+    (out, gate, up, hidden)
+}
+
+/// SwiGLU MLP backward.
+///
+/// Returns (dx [N, d], dW_gate [d_ff, d], dW_up [d_ff, d], dW_down [d, d_ff]).
+pub fn swiglu_mlp_bwd(
+    dy: &Mat,
+    x: &Mat,
+    w_gate: &Mat,
+    w_up: &Mat,
+    w_down: &Mat,
+    gate: &Mat,
+    up: &Mat,
+) -> (Mat, Mat, Mat, Mat) {
+    let n = dy.rows;
+    let d_ff = gate.cols;
+
+    // d_hidden = dy @ W_down  (note: W_down is [d, d_ff], we need dy [N, d] @ W_down [d, d_ff])
+    let d_hidden = gemm(false, false, dy, w_down);
+
+    // dW_down = dy^T @ hidden  =>  [d, N] @ [N, d_ff] = [d, d_ff]
+    let mut hidden = Mat::zeros(n, d_ff);
+    for i in 0..n * d_ff {
+        hidden.data[i] = silu(gate.data[i]) * up.data[i];
+    }
+    let dw_down = gemm(true, false, dy, &hidden);
+
+    // Through SwiGLU: d_gate, d_up
+    let mut d_gate = Mat::zeros(n, d_ff);
+    let mut d_up = Mat::zeros(n, d_ff);
+    for i in 0..n * d_ff {
+        d_gate.data[i] = d_hidden.data[i] * up.data[i] * silu_deriv(gate.data[i]);
+        d_up.data[i] = d_hidden.data[i] * silu(gate.data[i]);
+    }
+
+    // dx = d_gate @ W_gate + d_up @ W_up
+    let dx_gate = gemm(false, false, &d_gate, w_gate);
+    let dx_up = gemm(false, false, &d_up, w_up);
+    let mut dx = dx_gate;
+    dx.add_assign(&dx_up);
+
+    // dW_gate = d_gate^T @ x
+    let dw_gate = gemm(true, false, &d_gate, x);
+    // dW_up = d_up^T @ x
+    let dw_up = gemm(true, false, &d_up, x);
+
+    (dx, dw_gate, dw_up, dw_down)
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// GQA Attention backward
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Single-head scaled dot-product attention backward.
+///
+/// Given d_out [T, hd], returns (dQ [T, hd], dK [T, hd], dV [T, hd]).
+pub fn sdpa_causal_bwd(
+    d_out: &Mat,
+    q: &Mat,
+    k: &Mat,
+    v: &Mat,
+    attn: &Mat,
+) -> (Mat, Mat, Mat) {
+    let (t, hd) = (q.rows, q.cols);
+    let scale = 1.0 / (hd as f64).sqrt();
+
+    // d_attn = d_out @ V^T  [T, T]
+    let d_attn = gemm(false, true, d_out, v);
+
+    // dV = attn^T @ d_out  [T, hd]
+    let dv = gemm(true, false, attn, d_out);
+
+    // d_scores: softmax backward (each row independently)
+    // d_scores_ij = attn_ij * (d_attn_ij - sum_k(attn_ik * d_attn_ik))
+    let mut d_scores = Mat::zeros(t, t);
+    for i in 0..t {
+        let dot: f64 = (0..t).map(|j| attn.at(i, j) * d_attn.at(i, j)).sum();
+        for j in 0..t {
+            if j <= i {
+                d_scores.data[i * t + j] = attn.at(i, j) * (d_attn.at(i, j) - dot);
+            }
+            // j > i: causal mask → attn = 0, so d_scores = 0
+        }
+    }
+
+    // Scale d_scores
+    d_scores.scale(scale);
+
+    // dQ = d_scores @ K  [T, hd]
+    let dq = gemm(false, false, &d_scores, k);
+    // dK = d_scores^T @ Q  [T, hd]
+    let dk = gemm(true, false, &d_scores, q);
+
+    (dq, dk, dv)
+}
+
+/// GQA multi-head attention forward with separate Q/K/V projections.
+///
+/// x [N, d], W_q [n_heads*hd, d], W_k [n_kv*hd, d], W_v [n_kv*hd, d],
+/// W_o [d, n_heads*hd]. No bias (Llama/Qwen style).
+///
+/// Returns (out [N, d], Q [N, n_heads*hd], K [N, n_kv*hd], V [N, n_kv*hd],
+///          attn_weights: Vec of [n_heads, T, T] per batch item).
+pub fn gqa_fwd(
+    x: &Mat,
+    w_q: &Mat,
+    w_k: &Mat,
+    w_v: &Mat,
+    w_o: &Mat,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+) -> (Mat, Mat, Mat, Mat, Vec<Vec<Mat>>) {
+    let d = x.cols;
+    let hd = d / n_heads;
+    let n_rep = n_heads / n_kv_heads;
+    let n = batch * seq_len;
+
+    // Projections (no bias)
+    let q_proj = gemm(false, true, x, w_q); // [N, n_heads*hd]
+    let k_proj = gemm(false, true, x, w_k); // [N, n_kv*hd]
+    let v_proj = gemm(false, true, x, w_v); // [N, n_kv*hd]
+
+    let mut attn_out = Mat::zeros(n, n_heads * hd);
+    let mut all_attns: Vec<Vec<Mat>> = Vec::new();
+
+    for bi in 0..batch {
+        let mut batch_attns = Vec::new();
+        for h in 0..n_heads {
+            let kv_h = h / n_rep;
+
+            let mut q = Mat::zeros(seq_len, hd);
+            let mut k = Mat::zeros(seq_len, hd);
+            let mut v = Mat::zeros(seq_len, hd);
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    q.data[t * hd + di] = q_proj.at(row, h * hd + di);
+                    k.data[t * hd + di] = k_proj.at(row, kv_h * hd + di);
+                    v.data[t * hd + di] = v_proj.at(row, kv_h * hd + di);
+                }
+            }
+
+            let (head_out, attn_w) = sdpa_causal(&q, &k, &v);
+            batch_attns.push(attn_w);
+
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    attn_out.data[row * (n_heads * hd) + h * hd + di] = head_out.at(t, di);
+                }
+            }
+        }
+        all_attns.push(batch_attns);
+    }
+
+    let out = gemm(false, true, &attn_out, w_o); // [N, d]
+    (out, q_proj, k_proj, v_proj, all_attns)
+}
+
+/// GQA multi-head attention backward.
+///
+/// Returns (dx [N, d], dW_q, dW_k, dW_v, dW_o).
+pub fn gqa_bwd(
+    dy: &Mat,
+    x: &Mat,
+    w_q: &Mat,
+    w_k: &Mat,
+    w_v: &Mat,
+    w_o: &Mat,
+    q_proj: &Mat,
+    k_proj: &Mat,
+    v_proj: &Mat,
+    all_attns: &[Vec<Mat>],
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+) -> (Mat, Mat, Mat, Mat, Mat) {
+    let d = x.cols;
+    let hd = d / n_heads;
+    let n_rep = n_heads / n_kv_heads;
+    let n = batch * seq_len;
+
+    // d_attn_out = dy @ W_o  [N, n_heads*hd]
+    let d_attn_out = gemm(false, false, dy, w_o);
+
+    // Reconstruct attn_out for dW_o
+    let mut attn_out = Mat::zeros(n, n_heads * hd);
+    // We need to recompute attn_out from Q,K,V + attns
+    for bi in 0..batch {
+        for h in 0..n_heads {
+            let kv_h = h / n_rep;
+            let mut q = Mat::zeros(seq_len, hd);
+            let mut k = Mat::zeros(seq_len, hd);
+            let mut v = Mat::zeros(seq_len, hd);
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    q.data[t * hd + di] = q_proj.at(row, h * hd + di);
+                    k.data[t * hd + di] = k_proj.at(row, kv_h * hd + di);
+                    v.data[t * hd + di] = v_proj.at(row, kv_h * hd + di);
+                }
+            }
+            let (head_out, _) = sdpa_causal(&q, &k, &v);
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    attn_out.data[row * (n_heads * hd) + h * hd + di] = head_out.at(t, di);
+                }
+            }
+        }
+    }
+
+    // dW_o = dy^T @ attn_out  [d, n_heads*hd]
+    let dw_o = gemm(true, false, dy, &attn_out);
+
+    // Per-head backward
+    let mut dq_proj = Mat::zeros(n, n_heads * hd);
+    let mut dk_proj = Mat::zeros(n, n_kv_heads * hd);
+    let mut dv_proj = Mat::zeros(n, n_kv_heads * hd);
+
+    for bi in 0..batch {
+        for h in 0..n_heads {
+            let kv_h = h / n_rep;
+
+            let mut q = Mat::zeros(seq_len, hd);
+            let mut k = Mat::zeros(seq_len, hd);
+            let mut v = Mat::zeros(seq_len, hd);
+            let mut d_head_out = Mat::zeros(seq_len, hd);
+
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    q.data[t * hd + di] = q_proj.at(row, h * hd + di);
+                    k.data[t * hd + di] = k_proj.at(row, kv_h * hd + di);
+                    v.data[t * hd + di] = v_proj.at(row, kv_h * hd + di);
+                    d_head_out.data[t * hd + di] =
+                        d_attn_out.at(row, h * hd + di);
+                }
+            }
+
+            let attn_w = &all_attns[bi][h];
+            let (dq, dk, dv) = sdpa_causal_bwd(&d_head_out, &q, &k, &v, attn_w);
+
+            for t in 0..seq_len {
+                let row = bi * seq_len + t;
+                for di in 0..hd {
+                    dq_proj.data[row * (n_heads * hd) + h * hd + di] += dq.at(t, di);
+                    dk_proj.data[row * (n_kv_heads * hd) + kv_h * hd + di] += dk.at(t, di);
+                    dv_proj.data[row * (n_kv_heads * hd) + kv_h * hd + di] += dv.at(t, di);
+                }
+            }
+        }
+    }
+
+    // dW_q = dq_proj^T @ x, dW_k = dk_proj^T @ x, dW_v = dv_proj^T @ x
+    let dw_q = gemm(true, false, &dq_proj, x);
+    let dw_k = gemm(true, false, &dk_proj, x);
+    let dw_v = gemm(true, false, &dv_proj, x);
+
+    // dx = dq_proj @ W_q + dk_proj @ W_k + dv_proj @ W_v
+    let dx_q = gemm(false, false, &dq_proj, w_q);
+    let dx_k = gemm(false, false, &dk_proj, w_k);
+    let dx_v = gemm(false, false, &dv_proj, w_v);
+    let mut dx = dx_q;
+    dx.add_assign(&dx_k);
+    dx.add_assign(&dx_v);
+
+    (dx, dw_q, dw_k, dw_v, dw_o)
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // Adam optimizer
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -837,6 +1161,256 @@ mod tests {
             d.data[v..2 * v].iter().all(|&x| x == 0.0),
             "ignored row must have zero grad"
         );
+    }
+
+    #[test]
+    fn swiglu_backward_matches_finite_differences() {
+        let mut rng = Rng::new(31);
+        let n = 20;
+        let gate: Vec<f64> = (0..n).map(|_| rng.uniform(-2.0, 2.0)).collect();
+        let up: Vec<f64> = (0..n).map(|_| rng.uniform(-2.0, 2.0)).collect();
+        let dy: Vec<f64> = (0..n).map(|_| rng.uniform(-1.0, 1.0)).collect();
+
+        let (d_gate, d_up) = swiglu_bwd_vec(&gate, &up, &dy);
+
+        // Finite diff for gate
+        let mut gd = gate.clone();
+        let n_dg = num_grad(&mut gd, &mut |g| {
+            swiglu_fwd_vec(g, &up)
+                .iter()
+                .zip(&dy)
+                .map(|(o, d)| o * d)
+                .sum()
+        });
+        let e = rel_err(&d_gate, &n_dg);
+        assert!(e < 1e-5, "swiglu d_gate: rel err {e:e}");
+
+        // Finite diff for up
+        let mut ud = up.clone();
+        let n_du = num_grad(&mut ud, &mut |u| {
+            swiglu_fwd_vec(&gate, u)
+                .iter()
+                .zip(&dy)
+                .map(|(o, d)| o * d)
+                .sum()
+        });
+        let e = rel_err(&d_up, &n_du);
+        assert!(e < 1e-5, "swiglu d_up: rel err {e:e}");
+    }
+
+    #[test]
+    fn swiglu_mlp_backward_matches_finite_differences() {
+        let mut rng = Rng::new(53);
+        let (n, d, d_ff) = (3, 8, 12);
+        let x = rng.rand_mat(n, d, 1.0);
+        let w_gate = rng.rand_mat(d_ff, d, 0.5);
+        let w_up = rng.rand_mat(d_ff, d, 0.5);
+        let w_down = rng.rand_mat(d, d_ff, 0.5);
+        let wh = rng.rand_mat(n, d, 1.0);
+
+        let probe = |x: &Mat, wg: &Mat, wu: &Mat, wd: &Mat| -> f64 {
+            let (out, _, _, _) = swiglu_mlp_fwd(x, wg, wu, wd);
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        };
+
+        let (_, gate, up, _) = swiglu_mlp_fwd(&x, &w_gate, &w_up, &w_down);
+        let (dx, dw_gate, dw_up, dw_down) =
+            swiglu_mlp_bwd(&wh, &x, &w_gate, &w_up, &w_down, &gate, &up);
+
+        // Check dx
+        let mut xd = x.data.clone();
+        let n_dx = num_grad(&mut xd, &mut |v| {
+            probe(&Mat::from_vec(n, d, v.to_vec()), &w_gate, &w_up, &w_down)
+        });
+        let e = rel_err(&dx.data, &n_dx);
+        assert!(e < 1e-4, "swiglu_mlp dx: rel err {e:e}");
+
+        // Check dW_gate
+        let mut wgd = w_gate.data.clone();
+        let n_dwg = num_grad(&mut wgd, &mut |v| {
+            probe(&x, &Mat::from_vec(d_ff, d, v.to_vec()), &w_up, &w_down)
+        });
+        let e = rel_err(&dw_gate.data, &n_dwg);
+        assert!(e < 1e-4, "swiglu_mlp dW_gate: rel err {e:e}");
+
+        // Check dW_up
+        let mut wud = w_up.data.clone();
+        let n_dwu = num_grad(&mut wud, &mut |v| {
+            probe(&x, &w_gate, &Mat::from_vec(d_ff, d, v.to_vec()), &w_down)
+        });
+        let e = rel_err(&dw_up.data, &n_dwu);
+        assert!(e < 1e-4, "swiglu_mlp dW_up: rel err {e:e}");
+
+        // Check dW_down
+        let mut wdd = w_down.data.clone();
+        let n_dwd = num_grad(&mut wdd, &mut |v| {
+            probe(&x, &w_gate, &w_up, &Mat::from_vec(d, d_ff, v.to_vec()))
+        });
+        let e = rel_err(&dw_down.data, &n_dwd);
+        assert!(e < 1e-4, "swiglu_mlp dW_down: rel err {e:e}");
+    }
+
+    #[test]
+    fn sdpa_causal_backward_matches_finite_differences() {
+        let mut rng = Rng::new(67);
+        let (t, hd) = (4, 6);
+        let q = rng.rand_mat(t, hd, 1.0);
+        let k = rng.rand_mat(t, hd, 1.0);
+        let v = rng.rand_mat(t, hd, 1.0);
+        let wh = rng.rand_mat(t, hd, 1.0);
+
+        let (_, attn) = sdpa_causal(&q, &k, &v);
+        let (dq, dk, dv) = sdpa_causal_bwd(&wh, &q, &k, &v, &attn);
+
+        // Finite diff for Q
+        let mut qd = q.data.clone();
+        let n_dq = num_grad(&mut qd, &mut |vv| {
+            let (out, _) = sdpa_causal(&Mat::from_vec(t, hd, vv.to_vec()), &k, &v);
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        });
+        let e = rel_err(&dq.data, &n_dq);
+        assert!(e < 1e-4, "sdpa dQ: rel err {e:e}");
+
+        // Finite diff for K
+        let mut kd = k.data.clone();
+        let n_dk = num_grad(&mut kd, &mut |vv| {
+            let (out, _) = sdpa_causal(&q, &Mat::from_vec(t, hd, vv.to_vec()), &v);
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        });
+        let e = rel_err(&dk.data, &n_dk);
+        assert!(e < 1e-4, "sdpa dK: rel err {e:e}");
+
+        // Finite diff for V
+        let mut vd = v.data.clone();
+        let n_dv = num_grad(&mut vd, &mut |vv| {
+            let (out, _) = sdpa_causal(&q, &k, &Mat::from_vec(t, hd, vv.to_vec()));
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        });
+        let e = rel_err(&dv.data, &n_dv);
+        assert!(e < 1e-4, "sdpa dV: rel err {e:e}");
+    }
+
+    #[test]
+    fn gqa_backward_matches_finite_differences() {
+        let mut rng = Rng::new(89);
+        let (batch, seq_len, n_heads, n_kv_heads) = (1, 3, 4, 2);
+        let d = 8;
+        let hd = d / n_heads; // 2
+        let n = batch * seq_len;
+
+        let x = rng.rand_mat(n, d, 0.5);
+        let w_q = rng.rand_mat(n_heads * hd, d, 0.3);
+        let w_k = rng.rand_mat(n_kv_heads * hd, d, 0.3);
+        let w_v = rng.rand_mat(n_kv_heads * hd, d, 0.3);
+        let w_o = rng.rand_mat(d, n_heads * hd, 0.3);
+        let wh = rng.rand_mat(n, d, 1.0);
+
+        let probe = |x: &Mat, wq: &Mat, wk: &Mat, wv: &Mat, wo: &Mat| -> f64 {
+            let (out, _, _, _, _) =
+                gqa_fwd(x, wq, wk, wv, wo, batch, seq_len, n_heads, n_kv_heads);
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        };
+
+        let (_, q_proj, k_proj, v_proj, all_attns) =
+            gqa_fwd(&x, &w_q, &w_k, &w_v, &w_o, batch, seq_len, n_heads, n_kv_heads);
+        let (dx, dw_q, dw_k, dw_v, dw_o) = gqa_bwd(
+            &wh, &x, &w_q, &w_k, &w_v, &w_o, &q_proj, &k_proj, &v_proj,
+            &all_attns, batch, seq_len, n_heads, n_kv_heads,
+        );
+
+        // Check dx
+        let mut xd = x.data.clone();
+        let n_dx = num_grad(&mut xd, &mut |v| {
+            probe(&Mat::from_vec(n, d, v.to_vec()), &w_q, &w_k, &w_v, &w_o)
+        });
+        let e = rel_err(&dx.data, &n_dx);
+        assert!(e < 1e-3, "gqa dx: rel err {e:e}");
+
+        // Check dW_q
+        let mut wqd = w_q.data.clone();
+        let n_dwq = num_grad(&mut wqd, &mut |v| {
+            probe(
+                &x,
+                &Mat::from_vec(n_heads * hd, d, v.to_vec()),
+                &w_k,
+                &w_v,
+                &w_o,
+            )
+        });
+        let e = rel_err(&dw_q.data, &n_dwq);
+        assert!(e < 1e-3, "gqa dW_q: rel err {e:e}");
+
+        // Check dW_k
+        let mut wkd = w_k.data.clone();
+        let n_dwk = num_grad(&mut wkd, &mut |v| {
+            probe(
+                &x,
+                &w_q,
+                &Mat::from_vec(n_kv_heads * hd, d, v.to_vec()),
+                &w_v,
+                &w_o,
+            )
+        });
+        let e = rel_err(&dw_k.data, &n_dwk);
+        assert!(e < 1e-3, "gqa dW_k: rel err {e:e}");
+
+        // Check dW_v
+        let mut wvd = w_v.data.clone();
+        let n_dwv = num_grad(&mut wvd, &mut |v| {
+            probe(
+                &x,
+                &w_q,
+                &w_k,
+                &Mat::from_vec(n_kv_heads * hd, d, v.to_vec()),
+                &w_o,
+            )
+        });
+        let e = rel_err(&dw_v.data, &n_dwv);
+        assert!(e < 1e-3, "gqa dW_v: rel err {e:e}");
+
+        // Check dW_o
+        let mut wod = w_o.data.clone();
+        let n_dwo = num_grad(&mut wod, &mut |v| {
+            probe(&x, &w_q, &w_k, &w_v, &Mat::from_vec(d, n_heads * hd, v.to_vec()))
+        });
+        let e = rel_err(&dw_o.data, &n_dwo);
+        assert!(e < 1e-3, "gqa dW_o: rel err {e:e}");
+    }
+
+    #[test]
+    fn gqa_mqa_single_kv_head() {
+        // MQA: n_kv_heads=1, all Q heads share the same KV
+        let mut rng = Rng::new(101);
+        let (batch, seq_len, n_heads, n_kv_heads) = (1, 3, 4, 1);
+        let d = 8;
+        let hd = d / n_heads;
+        let n = batch * seq_len;
+
+        let x = rng.rand_mat(n, d, 0.5);
+        let w_q = rng.rand_mat(n_heads * hd, d, 0.3);
+        let w_k = rng.rand_mat(n_kv_heads * hd, d, 0.3);
+        let w_v = rng.rand_mat(n_kv_heads * hd, d, 0.3);
+        let w_o = rng.rand_mat(d, n_heads * hd, 0.3);
+        let wh = rng.rand_mat(n, d, 1.0);
+
+        let (_, q_proj, k_proj, v_proj, all_attns) =
+            gqa_fwd(&x, &w_q, &w_k, &w_v, &w_o, batch, seq_len, n_heads, n_kv_heads);
+        let (dx, _, _, _, _) = gqa_bwd(
+            &wh, &x, &w_q, &w_k, &w_v, &w_o, &q_proj, &k_proj, &v_proj,
+            &all_attns, batch, seq_len, n_heads, n_kv_heads,
+        );
+
+        let mut xd = x.data.clone();
+        let n_dx = num_grad(&mut xd, &mut |v| {
+            let (out, _, _, _, _) = gqa_fwd(
+                &Mat::from_vec(n, d, v.to_vec()),
+                &w_q, &w_k, &w_v, &w_o,
+                batch, seq_len, n_heads, n_kv_heads,
+            );
+            out.data.iter().zip(&wh.data).map(|(a, b)| a * b).sum()
+        });
+        let e = rel_err(&dx.data, &n_dx);
+        assert!(e < 1e-3, "gqa mqa dx: rel err {e:e}");
     }
 
     #[test]

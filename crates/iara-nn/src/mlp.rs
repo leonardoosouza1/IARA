@@ -4,9 +4,10 @@
 //! - Standard: Linear -> GELU -> Linear
 //! - SwiGLU (LLaMA/Qwen): gate + up Linears -> SwiGLU -> down Linear
 
+use iara_hip::dispatch::GpuContext;
 use iara_tensor::{DType, TensorView};
 
-use crate::activation::Activation;
+use crate::activation::{self, Activation};
 use crate::linear::Linear;
 use crate::param::Param;
 
@@ -53,16 +54,19 @@ impl Mlp {
     /// - `out`: output [N, d_model]
     pub fn forward(
         &self,
-        _x: TensorView<'_>,
-        _hidden: TensorView<'_>,
-        _pre_act: TensorView<'_>,
-        _out: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        hidden: TensorView<'_>,
+        pre_act: TensorView<'_>,
+        out: TensorView<'_>,
     ) {
-        // 1. hidden = x @ fc1.W^T + fc1.b     [N, d_ff]
-        // 2. Save pre_act = hidden
-        // 3. hidden = activation(hidden)
-        // 4. out = hidden @ fc2.W^T + fc2.b    [N, d_model]
-        todo!("Mlp::forward: fc1 + activation + fc2")
+        self.fc1.forward(gpu, x, hidden);
+        match self.activation {
+            Activation::Gelu => activation::gelu_forward(gpu, hidden, hidden, pre_act),
+            Activation::Silu => activation::silu_forward(gpu, hidden, hidden, pre_act),
+            Activation::Swiglu => panic!("use SwigluMlp for SwiGLU activation"),
+        }
+        self.fc2.forward(gpu, hidden, out);
     }
 
     /// Backward pass.
@@ -75,18 +79,21 @@ impl Mlp {
     /// - `d_hidden`: scratch [N, d_ff]
     pub fn backward(
         &self,
-        _x: TensorView<'_>,
-        _hidden: TensorView<'_>,
-        _pre_act: TensorView<'_>,
-        _dy: TensorView<'_>,
-        _dx: TensorView<'_>,
-        _d_hidden: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        hidden: TensorView<'_>,
+        pre_act: TensorView<'_>,
+        dy: TensorView<'_>,
+        dx: TensorView<'_>,
+        d_hidden: TensorView<'_>,
     ) {
-        // Reverse of forward:
-        // 1. d_hidden = dy @ fc2.W -> dW_fc2 += dy^T @ hidden, db_fc2 += colsum(dy)
-        // 2. d_hidden *= activation'(pre_act)
-        // 3. dx = d_hidden @ fc1.W -> dW_fc1 += d_hidden^T @ x, db_fc1 += colsum(d_hidden)
-        todo!("Mlp::backward: reverse fc2 + activation' + fc1")
+        self.fc2.backward(gpu, hidden, dy, Some(d_hidden));
+        match self.activation {
+            Activation::Gelu => activation::gelu_backward(gpu, pre_act, d_hidden, d_hidden),
+            Activation::Silu => activation::silu_backward(gpu, pre_act, d_hidden, d_hidden),
+            Activation::Swiglu => panic!("use SwigluMlp for SwiGLU activation"),
+        }
+        self.fc1.backward(gpu, x, d_hidden, Some(dx));
     }
 }
 
@@ -137,18 +144,18 @@ impl SwigluMlp {
     /// - `out`: output [N, d_model]
     pub fn forward(
         &self,
-        _x: TensorView<'_>,
-        _gate: TensorView<'_>,
-        _up: TensorView<'_>,
-        _hidden: TensorView<'_>,
-        _gate_pre_act: TensorView<'_>,
-        _out: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        gate: TensorView<'_>,
+        up: TensorView<'_>,
+        hidden: TensorView<'_>,
+        gate_pre_act: TensorView<'_>,
+        out: TensorView<'_>,
     ) {
-        // 1. gate = x @ gate_proj.W^T + gate_proj.b    [N, d_ff]
-        // 2. up   = x @ up_proj.W^T + up_proj.b        [N, d_ff]
-        // 3. hidden = SiLU(gate) * up                   [N, d_ff]
-        // 4. out  = hidden @ down_proj.W^T + down_proj.b [N, d_model]
-        todo!("SwigluMlp::forward: gate + up + SwiGLU + down")
+        self.gate_proj.forward(gpu, x, gate);
+        self.up_proj.forward(gpu, x, up);
+        activation::swiglu_forward(gpu, gate, up, hidden, gate_pre_act);
+        self.down_proj.forward(gpu, hidden, out);
     }
 
     /// Backward pass.
@@ -164,21 +171,22 @@ impl SwigluMlp {
     /// - `d_hidden`: scratch [N, d_ff]
     pub fn backward(
         &self,
-        _x: TensorView<'_>,
-        _gate_pre_act: TensorView<'_>,
-        _up: TensorView<'_>,
-        _hidden: TensorView<'_>,
-        _dy: TensorView<'_>,
-        _dx: TensorView<'_>,
-        _d_gate: TensorView<'_>,
-        _d_up: TensorView<'_>,
-        _d_hidden: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        gate_pre_act: TensorView<'_>,
+        up: TensorView<'_>,
+        hidden: TensorView<'_>,
+        dy: TensorView<'_>,
+        dx: TensorView<'_>,
+        d_gate: TensorView<'_>,
+        d_up: TensorView<'_>,
+        d_hidden: TensorView<'_>,
     ) {
-        // Reverse of forward:
-        // 1. d_hidden = dy @ down_proj.W -> dW_down += dy^T @ hidden, db_down
-        // 2. SwiGLU backward: d_gate, d_up from d_hidden
-        // 3. dx  = d_gate @ gate_proj.W -> dW_gate += d_gate^T @ x, db_gate
-        // 4. dx += d_up @ up_proj.W     -> dW_up += d_up^T @ x, db_up
-        todo!("SwigluMlp::backward: reverse down + SwiGLU' + gate + up")
+        self.down_proj.backward(gpu, hidden, dy, Some(d_hidden));
+        activation::swiglu_backward(gpu, d_hidden, gate_pre_act, up, d_gate, d_up);
+        self.gate_proj.backward(gpu, x, d_gate, Some(dx));
+        // up_proj gradient: accumulates dW_up but dx already written by gate_proj.
+        // Pass None for dx to avoid overwriting.
+        self.up_proj.backward(gpu, x, d_up, None);
     }
 }

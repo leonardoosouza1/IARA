@@ -13,10 +13,12 @@ pub enum Cli {
     Train(TrainArgs),
     Serve(ServeArgs),
     Bench(BenchArgs),
+    Brasa(BrasaArgs),
     Info,
     Check(CheckArgs),
     Version,
 }
+
 
 // ── Per-command arguments ──────────────────────────────────────────────────
 
@@ -68,6 +70,46 @@ pub struct CheckArgs {
     pub path: String,
 }
 
+/// BRASA subcommand.
+#[derive(Debug)]
+pub enum BrasaArgs {
+    /// Train a BRASA byte model.
+    Train(BrasaTrainArgs),
+    /// Benchmark byte tokenization vs BPE.
+    Bench(BrasaBenchArgs),
+    /// Show BRASA model info.
+    Info(BrasaInfoArgs),
+}
+
+/// Arguments for `iara brasa train`.
+#[derive(Debug)]
+pub struct BrasaTrainArgs {
+    /// Path to a JSON config file (mutually exclusive with `preset`).
+    pub config: Option<String>,
+    /// Preset name: "tiny" or "small".
+    pub preset: Option<String>,
+    /// Path to raw byte training data (a text file read as bytes).
+    pub data: Option<String>,
+    /// Output directory for checkpoints.
+    pub output: Option<String>,
+}
+
+/// Arguments for `iara brasa bench`.
+#[derive(Debug)]
+pub struct BrasaBenchArgs {
+    /// Path to a HuggingFace model directory with tokenizer.json (for BPE comparison).
+    pub model_path: Option<String>,
+    /// Text to benchmark on.
+    pub prompt: String,
+}
+
+/// Arguments for `iara brasa info`.
+#[derive(Debug)]
+pub struct BrasaInfoArgs {
+    /// Preset to show info for ("tiny" or "small"). Default: both.
+    pub preset: Option<String>,
+}
+
 // ── Help text ──────────────────────────────────────────────────────────────
 
 const MAIN_HELP: &str = "\
@@ -81,6 +123,7 @@ COMMANDS:
     train   Start or resume a training run
     serve   Start the HTTP inference server
     bench   Benchmark forward-pass throughput
+    brasa   BRASA byte-level model (train, bench, info)
     info    Show GPU device information
     check   Verify checkpoint integrity (FNV-1a hash)
     version Print version and build info
@@ -186,6 +229,72 @@ USAGE:
 OPTIONS:
     --help              Show this help message";
 
+const BRASA_HELP: &str = "\
+iara brasa -- BRASA byte-level model tools
+
+BRASA (Byte-Raw Adaptive Sequence Architecture) operates on raw bytes
+(vocab 256) with bit-aware embeddings and causal conv n-grams.
+
+USAGE:
+    iara brasa <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+    train   Train a BRASA byte model
+    bench   Benchmark byte tokenization vs BPE
+    info    Show BRASA model configuration and parameter counts
+
+Run `iara brasa <subcommand> --help` for details.";
+
+const BRASA_TRAIN_HELP: &str = "\
+iara brasa train -- train a BRASA byte model
+
+USAGE:
+    iara brasa train --preset tiny --data <path>
+    iara brasa train --config <config.json> --data <path>
+
+OPTIONS:
+    --preset <NAME>     Use preset config: tiny (~2M), small (~50M)
+    --config <PATH>     Path to a JSON config file (overrides --preset)
+    --data <PATH>       Path to raw byte training data (text file)
+    --output <DIR>      Checkpoint output directory
+    --help              Show this help message
+
+EXAMPLES:
+    iara brasa train --preset tiny --data corpus.txt
+    iara brasa train --preset small --data /media/llm-data/datasets/wiki_pt.txt";
+
+const BRASA_BENCH_HELP: &str = "\
+iara brasa bench -- benchmark byte tokenization vs BPE
+
+USAGE:
+    iara brasa bench [OPTIONS]
+
+Compares BRASA's byte tokenization (zero-cost: just memcpy) against
+BPE tokenization from a HuggingFace tokenizer.json. Demonstrates the
+fundamental speed advantage of byte-level vocabulary.
+
+OPTIONS:
+    --model <PATH>      Path to HF model dir with tokenizer.json (for BPE comparison)
+    --prompt <TEXT>      Text to benchmark (default: built-in)
+    --help              Show this help message
+
+EXAMPLES:
+    iara brasa bench
+    iara brasa bench --model /media/llm-data/models/qwen2.5-0.5b";
+
+const BRASA_INFO_HELP: &str = "\
+iara brasa info -- show BRASA model info
+
+USAGE:
+    iara brasa info [--preset tiny|small]
+
+Shows model configuration, parameter count breakdown, and architecture
+details. Without --preset, shows both tiny and small configurations.
+
+OPTIONS:
+    --preset <NAME>     Show only this preset (tiny or small)
+    --help              Show this help message";
+
 // ── Parser implementation ──────────────────────────────────────────────────
 
 /// Parse CLI arguments. Prints help/error and exits on invalid input.
@@ -209,6 +318,7 @@ pub fn parse() -> Cli {
         "train" => parse_train(&args[2..]),
         "serve" => parse_serve(&args[2..]),
         "bench" => parse_bench(&args[2..]),
+        "brasa" => parse_brasa(&args[2..]),
         "info" => parse_info(&args[2..]),
         "check" => parse_check(&args[2..]),
         "version" | "--version" | "-V" => parse_version(&args[2..]),
@@ -492,4 +602,190 @@ fn parse_version(args: &[String]) -> Cli {
         process::exit(0);
     }
     Cli::Version
+}
+
+fn parse_brasa(args: &[String]) -> Cli {
+    if args.is_empty() || has_help(args) {
+        if args.is_empty() {
+            eprintln!("error: brasa requires a subcommand (train, bench, info)");
+            eprintln!();
+        }
+        println!("{BRASA_HELP}");
+        process::exit(if args.is_empty() { 1 } else { 0 });
+    }
+
+    let sub = args[0].as_str();
+    match sub {
+        "train" => parse_brasa_train(&args[1..]),
+        "bench" => parse_brasa_bench(&args[1..]),
+        "info" => parse_brasa_info(&args[1..]),
+        other => {
+            eprintln!("error: unknown brasa subcommand '{other}'");
+            eprintln!();
+            eprintln!("{BRASA_HELP}");
+            process::exit(1);
+        }
+    }
+}
+
+fn parse_brasa_train(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_TRAIN_HELP}");
+        process::exit(0);
+    }
+
+    let mut config: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut data: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --config requires a path");
+                    process::exit(1);
+                }
+                config = Some(args[i].clone());
+            }
+            "--preset" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --preset requires a name (tiny or small)");
+                    process::exit(1);
+                }
+                let name = args[i].as_str();
+                if name != "tiny" && name != "small" {
+                    eprintln!("error: unknown preset '{name}' (use tiny or small)");
+                    process::exit(1);
+                }
+                preset = Some(args[i].clone());
+            }
+            "--data" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --data requires a path");
+                    process::exit(1);
+                }
+                data = Some(args[i].clone());
+            }
+            "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --output requires a directory path");
+                    process::exit(1);
+                }
+                output = Some(args[i].clone());
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{arg}' for brasa train");
+                eprintln!();
+                eprintln!("{BRASA_TRAIN_HELP}");
+                process::exit(1);
+            }
+            _ => {
+                eprintln!("error: unexpected argument '{}'", args[i]);
+                eprintln!();
+                eprintln!("{BRASA_TRAIN_HELP}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    if config.is_none() && preset.is_none() {
+        eprintln!("error: brasa train requires --preset or --config");
+        eprintln!();
+        eprintln!("{BRASA_TRAIN_HELP}");
+        process::exit(1);
+    }
+
+    Cli::Brasa(BrasaArgs::Train(BrasaTrainArgs { config, preset, data, output }))
+}
+
+fn parse_brasa_bench(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_BENCH_HELP}");
+        process::exit(0);
+    }
+
+    let mut model_path: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --model requires a path");
+                    process::exit(1);
+                }
+                model_path = Some(args[i].clone());
+            }
+            "--prompt" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --prompt requires text");
+                    process::exit(1);
+                }
+                prompt = Some(args[i].clone());
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{arg}' for brasa bench");
+                eprintln!();
+                eprintln!("{BRASA_BENCH_HELP}");
+                process::exit(1);
+            }
+            _ => {
+                eprintln!("error: unexpected argument '{}'", args[i]);
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let prompt = prompt.unwrap_or_else(|| BenchArgs::DEFAULT_PROMPT.to_string());
+    Cli::Brasa(BrasaArgs::Bench(BrasaBenchArgs { model_path, prompt }))
+}
+
+fn parse_brasa_info(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_INFO_HELP}");
+        process::exit(0);
+    }
+
+    let mut preset: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preset" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --preset requires a name");
+                    process::exit(1);
+                }
+                let name = args[i].as_str();
+                if name != "tiny" && name != "small" {
+                    eprintln!("error: unknown preset '{name}' (use tiny or small)");
+                    process::exit(1);
+                }
+                preset = Some(args[i].clone());
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{arg}' for brasa info");
+                process::exit(1);
+            }
+            _ => {
+                eprintln!("error: unexpected argument '{}'", args[i]);
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    Cli::Brasa(BrasaArgs::Info(BrasaInfoArgs { preset }))
 }

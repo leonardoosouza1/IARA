@@ -22,6 +22,8 @@
 //! }
 //! ```
 
+use std::ffi::c_void;
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::Tensor;
 
 /// Gradient accumulation helper.
@@ -75,6 +77,12 @@ impl GradAccumulator {
         self.current >= self.accum_steps
     }
 
+    /// Increment the micro-batch counter by one.
+    #[inline]
+    pub fn tick(&mut self) {
+        self.current += 1;
+    }
+
     /// Reset the counter after an optimizer step.
     #[inline]
     pub fn reset(&mut self) {
@@ -99,7 +107,13 @@ impl GradAccumulator {
     /// # Panics
     ///
     /// Panics if `grad_buffer` and `new_grad` have different lengths.
-    pub fn accumulate(&mut self, grad_buffer: &mut Tensor, new_grad: &Tensor, scale: f32) {
+    pub fn accumulate(
+        &mut self,
+        grad_buffer: &mut Tensor,
+        new_grad: &Tensor,
+        scale: f32,
+        gpu: &mut GpuContext,
+    ) {
         assert_eq!(
             grad_buffer.len(),
             new_grad.len(),
@@ -107,14 +121,15 @@ impl GradAccumulator {
             grad_buffer.len(),
             new_grad.len()
         );
-        let _n = grad_buffer.len();
-        let _scale = scale;
-        let _dst = grad_buffer.as_f32_ptr_mut();
-        let _src = new_grad.as_f32_ptr();
+        let n = grad_buffer.len();
+        let dst = GpuPtr(grad_buffer.as_f32_ptr_mut() as *mut c_void);
+        let src = GpuPtr(new_grad.as_f32_ptr() as *mut c_void);
 
-        // axpy_f32<<<grid, 256>>>(scale, src, dst, n as i32)
-        // where axpy computes: y[i] += alpha * x[i]
-        todo!("axpy_f32 kernel dispatch via iara-hip")
+        unsafe {
+            gpu.axpy_f32(src, dst, scale, n)
+                .expect("axpy_f32 dispatch failed");
+        }
+        self.current += 1;
     }
 }
 

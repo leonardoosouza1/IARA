@@ -20,3 +20,4 @@ iara-serve = { path = "../iara-serve" }
 iara-ckpt = { path = "../iara-ckpt" }
 iara-data = { path = "../iara-data" }
 iara-optim = { path = "../iara-optim" }
+iara-brasa = { path = "../iara-brasa" }

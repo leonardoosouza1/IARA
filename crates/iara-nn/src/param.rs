@@ -91,9 +91,19 @@ impl Param {
         &self.m
     }
 
+    /// Mutably borrow the first moment (Adam m).
+    pub fn m_mut(&mut self) -> &mut Tensor {
+        &mut self.m
+    }
+
     /// Borrow the second moment (Adam v).
     pub fn v(&self) -> &Tensor {
         &self.v
+    }
+
+    /// Mutably borrow the second moment (Adam v).
+    pub fn v_mut(&mut self) -> &mut Tensor {
+        &mut self.v
     }
 
     /// Parameter name.

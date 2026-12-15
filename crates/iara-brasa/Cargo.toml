@@ -14,3 +14,5 @@ iara-hip = { path = "../iara-hip" }
 iara-tensor = { path = "../iara-tensor" }
 iara-kernels = { path = "../iara-kernels" }
 iara-nn = { path = "../iara-nn" }
+iara-ckpt = { path = "../iara-ckpt" }
+libc = "0.2"

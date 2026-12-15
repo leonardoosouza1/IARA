@@ -406,6 +406,161 @@ impl GpuContext {
         }
     }
 
+    /// LayerNorm forward: `y = gain * (x - mean) / sqrt(var + eps) + bias`.
+    ///
+    /// Dispatches `ln_fwd_f32` from `norm.hip`. One block per row.
+    ///
+    /// # Safety
+    /// - `x`, `out`: `[rows, d]`.
+    /// - `weight`: `[d]` gain. `bias`: `[d]` additive bias.
+    /// - `mean_out`, `rstd_out`: `[rows]`, saved for backward.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ln_fwd(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        weight: GpuPtr,
+        bias: GpuPtr,
+        mean_out: GpuPtr,
+        rstd_out: GpuPtr,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("ln_fwd: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .ptr(weight.0 as *const f32)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(mean_out.0 as *mut f32)
+            .ptr_mut(rstd_out.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .f32(eps);
+        unsafe {
+            self.launch_kernel("norm", "ln_fwd_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// LayerNorm backward: compute dx and prod (dy * xhat) for gain/bias gradients.
+    ///
+    /// Dispatches `ln_bwd_f32` from `norm.hip`. One block per row.
+    /// `prod` is a `[rows, d]` scratch that stores `dy * xhat` — needed by
+    /// [`norm_bwd_gb`](Self::norm_bwd_gb) to compute dweight.
+    ///
+    /// When `acc` is true, dx is accumulated (`dx += ...`) instead of overwritten.
+    ///
+    /// # Safety
+    /// All pointers must be valid. `dx` and `prod` are `[rows, d]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ln_bwd(
+        &mut self,
+        dy: GpuPtr,
+        x: GpuPtr,
+        mean: GpuPtr,
+        rstd: GpuPtr,
+        weight: GpuPtr,
+        dx: GpuPtr,
+        prod: GpuPtr,
+        rows: usize,
+        d: usize,
+        acc: bool,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("ln_bwd: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr(dy.0 as *const f32)
+            .ptr(x.0 as *const f32)
+            .ptr(mean.0 as *const f32)
+            .ptr(rstd.0 as *const f32)
+            .ptr(weight.0 as *const f32)
+            .ptr_mut(dx.0 as *mut f32)
+            .ptr_mut(prod.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .i32(acc as i32);
+        unsafe {
+            self.launch_kernel("norm", "ln_bwd_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// RMSNorm backward: compute dx.
+    ///
+    /// Dispatches `rms_norm_bwd_f32` from `norm.hip`. One block per row.
+    /// When `acc` is true, dx is accumulated instead of overwritten.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rms_norm_bwd(
+        &mut self,
+        dy: GpuPtr,
+        x: GpuPtr,
+        weight: GpuPtr,
+        rstd: GpuPtr,
+        dx: GpuPtr,
+        rows: usize,
+        d: usize,
+        acc: bool,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("rms_norm_bwd: rows={rows} overflows u32"),
+        })?;
+        let mut args = Args::new()
+            .ptr(dy.0 as *const f32)
+            .ptr(x.0 as *const f32)
+            .ptr(weight.0 as *const f32)
+            .ptr(rstd.0 as *const f32)
+            .ptr_mut(dx.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .i32(acc as i32);
+        unsafe {
+            self.launch_kernel("norm", "rms_norm_bwd_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Norm gain/bias gradients: `dg[c] = sum_r dy[r,c] * xhat[r,c]`, `db[c] = sum_r dy[r,c]`.
+    ///
+    /// Dispatches `norm_bwd_gb_f32` from `norm.hip`. Grid-stride loop over D columns.
+    /// Works for both LayerNorm and RMSNorm: pass `GpuPtr::null()` for `mean`
+    /// (RMSNorm has no mean) and for `db` (RMSNorm has no bias).
+    ///
+    /// # Safety
+    /// `dy`, `x`: `[rows, d]`. `mean`, `rstd`: `[rows]`. `dg`, `db`: `[d]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn norm_bwd_gb(
+        &mut self,
+        dy: GpuPtr,
+        x: GpuPtr,
+        mean: GpuPtr,
+        rstd: GpuPtr,
+        dg: GpuPtr,
+        db: GpuPtr,
+        rows: usize,
+        d: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(dy.0 as *const f32)
+            .ptr(x.0 as *const f32)
+            .ptr(mean.0 as *const f32)
+            .ptr(rstd.0 as *const f32)
+            .ptr_mut(dg.0 as *mut f32)
+            .ptr_mut(db.0 as *mut f32)
+            .dim(rows)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("norm", "norm_bwd_gb_f32", d, BLOCK, 0, &mut args)
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Kernel dispatch — Activations
     // ═══════════════════════════════════════════════════════════════════
@@ -453,6 +608,104 @@ impl GpuContext {
             .dim(n);
         unsafe {
             self.launch_1d_kernel("activation", "swiglu_fwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// GELU (tanh approximation) forward: `out[i] = gelu(x[i])`.
+    ///
+    /// Dispatches `gelu_tanh_fwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `x` and `out` must be valid device allocations of at least `n` floats.
+    pub unsafe fn gelu_fwd(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "gelu_tanh_fwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// GELU backward: `dx[i] = dy[i] * gelu'(pre_act[i])`.
+    ///
+    /// Dispatches `gelu_tanh_bwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    pub unsafe fn gelu_bwd(
+        &mut self,
+        pre_act: GpuPtr,
+        dy: GpuPtr,
+        dx: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(pre_act.0 as *const f32)
+            .ptr(dy.0 as *const f32)
+            .ptr_mut(dx.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "gelu_tanh_bwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// SiLU backward: `dx[i] = dy[i] * silu'(pre_act[i])`.
+    ///
+    /// Dispatches `silu_bwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    pub unsafe fn silu_bwd(
+        &mut self,
+        pre_act: GpuPtr,
+        dy: GpuPtr,
+        dx: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(pre_act.0 as *const f32)
+            .ptr(dy.0 as *const f32)
+            .ptr_mut(dx.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "silu_bwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// SwiGLU backward: compute gate and up gradients from the upstream gradient.
+    ///
+    /// `dgate[i] = dout[i] * up[i] * silu'(gate[i])`
+    /// `dup[i] = dout[i] * silu(gate[i])`
+    ///
+    /// Dispatches `swiglu_bwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn swiglu_bwd(
+        &mut self,
+        gate: GpuPtr,
+        up: GpuPtr,
+        dout: GpuPtr,
+        dgate: GpuPtr,
+        dup: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(gate.0 as *const f32)
+            .ptr(up.0 as *const f32)
+            .ptr(dout.0 as *const f32)
+            .ptr_mut(dgate.0 as *mut f32)
+            .ptr_mut(dup.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "swiglu_bwd_f32", n, BLOCK, 0, &mut args)
         }
     }
 
@@ -771,6 +1024,31 @@ impl GpuContext {
         }
     }
 
+    /// AXPY: `y[i] += alpha * x[i]`.
+    ///
+    /// Dispatches `axpy_f32` from `elementwise.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `x` must be a valid device allocation of at least `n` floats (read-only).
+    /// `y` must be a valid device allocation of at least `n` floats (read-write).
+    pub unsafe fn axpy_f32(
+        &mut self,
+        x: GpuPtr,
+        y: GpuPtr,
+        alpha: f32,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (float alpha, const float* x, float* y, int n)
+        let mut args = Args::new()
+            .f32(alpha)
+            .ptr(x.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "axpy_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
     /// Fill a device buffer with a constant value: `y[i] = val`.
     ///
     /// Dispatches `fill_f32` from `elementwise.hip`. Grid-stride loop.
@@ -790,6 +1068,58 @@ impl GpuContext {
             .dim(n);
         unsafe {
             self.launch_1d_kernel("elementwise", "fill_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Column sum: `out[c] = sum_r x[r, c]`.
+    ///
+    /// Dispatches `col_sum_f32` from `elementwise.hip`. Grid-stride loop over columns.
+    /// Used for bias gradient accumulation in `Linear::backward`.
+    ///
+    /// # Safety
+    /// `x`: `[rows, cols]`. `out`: `[cols]`.
+    pub unsafe fn col_sum(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(rows)
+            .dim(cols);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "col_sum_f32", cols, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Broadcast bias add: `y[r, c] += b[c]` for all rows.
+    ///
+    /// Dispatches `bias_add_f32` from `elementwise.hip`. Grid-stride loop
+    /// over `rows * cols` elements.
+    ///
+    /// # Safety
+    /// `y`: `[rows, cols]` (read-write). `bias`: `[cols]`.
+    pub unsafe fn bias_add(
+        &mut self,
+        y: GpuPtr,
+        bias: GpuPtr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let total = rows.checked_mul(cols).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "bias_add: rows * cols overflows".into(),
+        })?;
+        let mut args = Args::new()
+            .ptr_mut(y.0 as *mut f32)
+            .ptr(bias.0 as *const f32)
+            .dim(rows)
+            .dim(cols);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "bias_add_f32", total, BLOCK, 0, &mut args)
         }
     }
 
@@ -925,6 +1255,216 @@ impl GpuContext {
                 0,
                 &mut args,
             )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Attention
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Fused attention scores: Q·K^T with causal softmax.
+    ///
+    /// Dispatches `attn_scores_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * n_heads * seq_len` entries.
+    ///
+    /// Layout: Q, K are `[batch * seq_len, d_model]` with head h in columns
+    /// `[h*d_head, (h+1)*d_head)`. Output `attn` is `[batch * n_heads * seq_len, seq_len]`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_scores(
+        &mut self,
+        q: GpuPtr,
+        k: GpuPtr,
+        attn: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let total = batch * n_heads * seq_len;
+        let mut args = Args::new()
+            .ptr(q.0 as *const f32)
+            .ptr(k.0 as *const f32)
+            .ptr_mut(attn.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads)
+            .f32(scale);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_scores_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Attention × Values: `O[b,t,c] = sum_{j<=t} A[b,h,t,j] * V[b,j,c]`.
+    ///
+    /// Dispatches `attn_av_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * d_model` elements.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    pub unsafe fn attn_av(
+        &mut self,
+        attn: GpuPtr,
+        v: GpuPtr,
+        out: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+    ) -> Result<()> {
+        let total = batch * seq_len * d_model;
+        let mut args = Args::new()
+            .ptr(attn.0 as *const f32)
+            .ptr(v.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_av_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Attention backward: dS (pre-softmax score gradient).
+    ///
+    /// `dS[b,h,i,j] = scale * A_ij * (dA_ij - sum_k dA_ik * A_ik)`
+    /// where `dA_ij = dO_i . V_j` per head.
+    ///
+    /// Dispatches `attn_bwd_ds_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * n_heads * seq_len`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_bwd_ds(
+        &mut self,
+        d_out: GpuPtr,
+        v: GpuPtr,
+        attn: GpuPtr,
+        d_scores: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let total = batch * n_heads * seq_len;
+        let mut args = Args::new()
+            .ptr(d_out.0 as *const f32)
+            .ptr(v.0 as *const f32)
+            .ptr(attn.0 as *const f32)
+            .ptr_mut(d_scores.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads)
+            .f32(scale);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_bwd_ds_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Attention backward: dV.
+    ///
+    /// `dV[b,j,c] = sum_{i>=j} A[b,h,i,j] * dO[b,i,c]`.
+    ///
+    /// Dispatches `attn_bwd_dv_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * d_model`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    pub unsafe fn attn_bwd_dv(
+        &mut self,
+        attn: GpuPtr,
+        d_out: GpuPtr,
+        d_v: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+    ) -> Result<()> {
+        let total = batch * seq_len * d_model;
+        let mut args = Args::new()
+            .ptr(attn.0 as *const f32)
+            .ptr(d_out.0 as *const f32)
+            .ptr_mut(d_v.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_bwd_dv_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Attention backward: dQ.
+    ///
+    /// `dQ[b,i,c] = sum_{j<=i} dS[b,h,i,j] * K[b,j,c]`.
+    ///
+    /// Dispatches `attn_bwd_dq_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * d_model`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    pub unsafe fn attn_bwd_dq(
+        &mut self,
+        d_scores: GpuPtr,
+        k: GpuPtr,
+        d_q: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+    ) -> Result<()> {
+        let total = batch * seq_len * d_model;
+        let mut args = Args::new()
+            .ptr(d_scores.0 as *const f32)
+            .ptr(k.0 as *const f32)
+            .ptr_mut(d_q.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_bwd_dq_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Attention backward: dK.
+    ///
+    /// `dK[b,j,c] = sum_{i>=j} dS[b,h,i,j] * Q[b,i,c]`.
+    ///
+    /// Dispatches `attn_bwd_dk_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * d_model`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    pub unsafe fn attn_bwd_dk(
+        &mut self,
+        d_scores: GpuPtr,
+        q: GpuPtr,
+        d_k: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d_model: usize,
+        n_heads: usize,
+    ) -> Result<()> {
+        let total = batch * seq_len * d_model;
+        let mut args = Args::new()
+            .ptr(d_scores.0 as *const f32)
+            .ptr(q.0 as *const f32)
+            .ptr_mut(d_k.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d_model)
+            .dim(n_heads);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_bwd_dk_f32", total, BLOCK, 0, &mut args)
         }
     }
 }

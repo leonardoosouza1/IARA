@@ -1,8 +1,24 @@
 //! Normalization layers: LayerNorm and RMSNorm.
+//! Dispatch forward/backward to iara-kernels via GpuContext.
 
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::{DType, TensorView};
 
 use crate::param::Param;
+
+fn vptr(v: TensorView<'_>) -> GpuPtr {
+    GpuPtr(v.ptr() as *mut c_void)
+}
+
+fn pptr(p: &Param) -> GpuPtr {
+    GpuPtr(p.weight().ptr() as *mut c_void)
+}
+
+fn gptr(p: &Param) -> GpuPtr {
+    GpuPtr(p.grad().ptr() as *mut c_void)
+}
 
 /// LayerNorm: y = gain * (x - mean) / sqrt(var + eps) + bias.
 ///
@@ -35,7 +51,7 @@ impl LayerNorm {
         vec![&self.weight, &self.bias]
     }
 
-    /// Forward pass dispatching to the iara-kernels LayerNorm kernel.
+    /// Forward pass: y = gain * (x - mean) / sqrt(var + eps) + bias.
     ///
     /// - `x`: input [N, d_model]
     /// - `y`: output [N, d_model] (pre-allocated)
@@ -43,31 +59,48 @@ impl LayerNorm {
     /// - `rstd`: scratch [N] for per-row inverse std
     pub fn forward(
         &self,
-        _x: TensorView<'_>,
-        _y: TensorView<'_>,
-        _mean: TensorView<'_>,
-        _rstd: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        y: TensorView<'_>,
+        mean: TensorView<'_>,
+        rstd: TensorView<'_>,
     ) {
-        todo!("LayerNorm::forward: dispatch to iara-kernels norm::ln_fwd")
+        let rows = x.len() / self.d_model;
+        unsafe {
+            gpu.ln_fwd(
+                vptr(x), vptr(y), pptr(&self.weight), pptr(&self.bias),
+                vptr(mean), vptr(rstd), rows, self.d_model, self.eps,
+            ).expect("LayerNorm::forward");
+        }
     }
 
-    /// Backward pass dispatching to the iara-kernels LayerNorm backward kernel.
+    /// Backward pass: compute dx and accumulate dweight, dbias.
     ///
     /// - `dy`: upstream gradient [N, d_model]
     /// - `x`: original input (from forward)
     /// - `mean`, `rstd`: saved statistics from forward
     /// - `dx`: output gradient [N, d_model]
-    ///
-    /// Also accumulates dweight and dbias into the parameter gradient tensors.
     pub fn backward(
-        &self,
-        _dy: TensorView<'_>,
-        _x: TensorView<'_>,
-        _mean: TensorView<'_>,
-        _rstd: TensorView<'_>,
-        _dx: TensorView<'_>,
+        &mut self,
+        gpu: &mut GpuContext,
+        dy: TensorView<'_>,
+        x: TensorView<'_>,
+        mean: TensorView<'_>,
+        rstd: TensorView<'_>,
+        dx: TensorView<'_>,
     ) {
-        todo!("LayerNorm::backward: dispatch to iara-kernels norm::ln_bwd + accumulate dw, db")
+        let rows = x.len() / self.d_model;
+        let d = self.d_model;
+        unsafe {
+            gpu.ln_bwd(
+                vptr(dy), vptr(x), vptr(mean), vptr(rstd), pptr(&self.weight),
+                vptr(dx), vptr(dx), rows, d, false,
+            ).expect("LayerNorm::backward: dx");
+            gpu.norm_bwd_gb(
+                vptr(dy), vptr(x), vptr(mean), vptr(rstd),
+                gptr(&self.weight), gptr(&self.bias), rows, d,
+            ).expect("LayerNorm::backward: dw/db");
+        }
     }
 }
 
@@ -98,35 +131,48 @@ impl RmsNorm {
         vec![&self.weight]
     }
 
-    /// Forward pass dispatching to the iara-kernels RMSNorm kernel.
+    /// Forward pass: y = weight * x / rms(x).
     ///
     /// - `x`: input [N, d_model]
     /// - `y`: output [N, d_model] (pre-allocated)
     /// - `rstd`: scratch [N] for per-row inverse RMS
     pub fn forward(
         &self,
-        _x: TensorView<'_>,
-        _y: TensorView<'_>,
-        _rstd: TensorView<'_>,
+        gpu: &mut GpuContext,
+        x: TensorView<'_>,
+        y: TensorView<'_>,
+        rstd: TensorView<'_>,
     ) {
-        todo!("RmsNorm::forward: dispatch to iara-kernels norm::rms_fwd")
+        let rows = x.len() / self.d_model;
+        unsafe {
+            gpu.rms_norm_fwd(
+                vptr(x), vptr(y), pptr(&self.weight), vptr(rstd),
+                rows, self.d_model, self.eps,
+            ).expect("RmsNorm::forward");
+        }
     }
 
-    /// Backward pass dispatching to the iara-kernels RMSNorm backward kernel.
+    /// Backward pass: compute dx and accumulate dweight.
     ///
     /// - `dy`: upstream gradient [N, d_model]
     /// - `x`: original input (from forward)
     /// - `rstd`: saved statistics from forward
     /// - `dx`: output gradient [N, d_model]
-    ///
-    /// Also accumulates dweight into the parameter gradient tensor.
     pub fn backward(
-        &self,
-        _dy: TensorView<'_>,
-        _x: TensorView<'_>,
-        _rstd: TensorView<'_>,
-        _dx: TensorView<'_>,
+        &mut self,
+        gpu: &mut GpuContext,
+        dy: TensorView<'_>,
+        x: TensorView<'_>,
+        rstd: TensorView<'_>,
+        dx: TensorView<'_>,
     ) {
-        todo!("RmsNorm::backward: dispatch to iara-kernels norm::rms_bwd + accumulate dw")
+        let rows = x.len() / self.d_model;
+        let d = self.d_model;
+        unsafe {
+            gpu.rms_norm_bwd(
+                vptr(dy), vptr(x), pptr(&self.weight), vptr(rstd),
+                vptr(dx), rows, d, false,
+            ).expect("RmsNorm::backward: dx");
+        }
     }
 }
