@@ -267,6 +267,8 @@ pub struct BrasaModel {
     target_ids_cap: usize,
     /// Adam step counter on GPU: `[1]` f32.
     adam_step_dev: GpuPtr,
+    /// Scalar loss accumulator on GPU: `[1]` f32.
+    loss_scalar_dev: GpuPtr,
     /// Sequence length from the last forward pass (for backward).
     last_seq_len: usize,
 }
@@ -326,6 +328,7 @@ impl BrasaModel {
             target_ids_dev: GpuPtr::null(),
             target_ids_cap: 0,
             adam_step_dev: GpuPtr::null(),
+            loss_scalar_dev: GpuPtr::null(),
             last_seq_len: 0,
         }
     }
@@ -671,10 +674,8 @@ impl BrasaModel {
 
     /// Run forward pass and compute cross-entropy loss on GPU.
     ///
-    /// Returns the mean loss. The gradient of the logits (`d_logits`)
-    /// is computed inside `cross_entropy_fwd` and stored in scratch.
-    ///
-    /// The forward state is preserved in scratch for the backward pass.
+    /// Returns the mean loss. Host convenience wrapper — uploads bytes then
+    /// delegates to `forward_loss_gpu_dev`.
     pub fn forward_loss_gpu(
         &mut self,
         input_bytes: &[u8],
@@ -682,6 +683,31 @@ impl BrasaModel {
         gpu: &mut GpuContext,
     ) -> f64 {
         let seq_len = input_bytes.len();
+        let input_dev = gpu.alloc_bytes(seq_len).expect("alloc input_dev");
+        let target_dev = gpu.alloc_bytes(seq_len).expect("alloc target_dev");
+        unsafe {
+            gpu.copy_h2d_bytes(input_bytes, input_dev).expect("H2D input");
+            gpu.copy_h2d_bytes(target_bytes, target_dev).expect("H2D target");
+        }
+        let loss = self.forward_loss_gpu_dev(input_dev, target_dev, seq_len, gpu);
+        unsafe {
+            iara_hip::ffi::hipFree(input_dev.0);
+            iara_hip::ffi::hipFree(target_dev.0);
+        }
+        loss
+    }
+
+    /// Forward + loss with data already on GPU.
+    ///
+    /// `input_dev` and `target_dev` are GPU pointers to u8 byte arrays of length `seq_len`.
+    /// No host round-trip for input data — the main training path.
+    pub fn forward_loss_gpu_dev(
+        &mut self,
+        input_dev: GpuPtr,
+        target_dev: GpuPtr,
+        seq_len: usize,
+        gpu: &mut GpuContext,
+    ) -> f64 {
         let d = self.config.d_model;
         let n = seq_len;
         let v = BrasaConfig::VOCAB_SIZE;
@@ -698,11 +724,10 @@ impl BrasaModel {
         }
         let scratch = self.scratch.as_ref().unwrap();
 
-        // ── 1. ByteEmbed ────────────────────────────────────────────
-        self.embed.forward_gpu(
-            input_bytes,
-            scratch.raw_embed.view(),
-            scratch.proj_scratch.view(),
+        // ── 1. ByteEmbed (fully GPU — uses fused kernel) ────────────
+        self.embed.forward_gpu_dev(
+            &[], // unused host bytes — data is already on GPU
+            input_dev,
             scratch.x.view(),
             seq_len,
             gpu,
@@ -822,8 +847,8 @@ impl BrasaModel {
         // ── 5. Output head ──────────────────────────────────────────
         self.head.forward(gpu, scratch.norm_out.view(), scratch.logits.view());
 
-        // ── 6. Upload targets and compute cross-entropy loss ────────
-        // Ensure target ID buffer is large enough.
+        // ── 6. Convert target u8→i32 on GPU and compute loss ────────
+        // target_dev is already on GPU as u8 — just convert to i32 in-place.
         if self.target_ids_cap < seq_len {
             if !self.target_ids_dev.is_null() {
                 unsafe { gpu.free(self.target_ids_dev).ok(); }
@@ -833,12 +858,9 @@ impl BrasaModel {
             self.target_ids_cap = seq_len;
         }
 
-        let target_i32: Vec<i32> = target_bytes.iter()
-            .map(|&b| b as i32)
-            .collect();
         unsafe {
-            gpu.copy_h2d_i32(&target_i32, self.target_ids_dev)
-                .expect("H2D target_ids");
+            gpu.u8_to_i32(target_dev, self.target_ids_dev, seq_len)
+                .expect("u8_to_i32 target conversion on GPU");
         }
 
         let logits_ptr = GpuPtr(scratch.logits.ptr() as *mut c_void);
@@ -852,14 +874,21 @@ impl BrasaModel {
             ).expect("cross_entropy_fwd");
         }
 
-        // D2H the per-token losses and compute mean on host.
-        let mut loss_host = vec![0.0f32; n];
-        unsafe {
-            gpu.copy_d2h(loss_ptr, &mut loss_host)
-                .expect("D2H loss");
+        // Reduce loss on GPU — single scalar D2H instead of full per-token array.
+        if self.loss_scalar_dev.is_null() {
+            self.loss_scalar_dev = gpu.alloc_f32(1)
+                .expect("alloc loss_scalar");
         }
-        let total: f64 = loss_host.iter().map(|&x| x as f64).sum();
-        total / n as f64
+        unsafe {
+            gpu.reduce_sum_f32(loss_ptr, self.loss_scalar_dev, n)
+                .expect("reduce_sum loss");
+        }
+        let mut loss_scalar = [0.0f32; 1];
+        unsafe {
+            gpu.copy_d2h(self.loss_scalar_dev, &mut loss_scalar)
+                .expect("D2H loss scalar");
+        }
+        loss_scalar[0] as f64 / n as f64
     }
 
     /// Run the backward pass through all layers.
@@ -1080,6 +1109,9 @@ impl Drop for BrasaModel {
         }
         if !self.adam_step_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.adam_step_dev.0); }
+        }
+        if !self.loss_scalar_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.loss_scalar_dev.0); }
         }
     }
 }

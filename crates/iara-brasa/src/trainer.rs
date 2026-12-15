@@ -262,16 +262,27 @@ impl BrasaTrainer {
                 self.model.zero_grad(gpu);
 
                 // ── 2. Forward + loss on GPU ────────────────────────
-                // For batch_size > 1, we process each sample sequentially
-                // (BRASA F0 is single-sequence; batching is across samples).
+                // Upload full batch bytes to GPU once, then process each sample
+                // from GPU memory — eliminates per-sample H2D round-trips.
+                let total_bytes = batch.batch_size * batch.seq_len;
+                let input_dev = gpu.alloc_bytes(total_bytes)
+                    .expect("alloc batch input bytes");
+                let target_dev = gpu.alloc_bytes(total_bytes)
+                    .expect("alloc batch target bytes");
+                unsafe {
+                    gpu.copy_h2d_bytes(&batch.input[..total_bytes], input_dev)
+                        .expect("H2D batch input");
+                    gpu.copy_h2d_bytes(&batch.target[..total_bytes], target_dev)
+                        .expect("H2D batch target");
+                }
+
                 let mut batch_loss = 0.0;
                 for s in 0..batch.batch_size {
-                    let start = s * batch.seq_len;
-                    let end = start + batch.seq_len;
-                    let loss = self.model.forward_loss_gpu(
-                        &batch.input[start..end],
-                        &batch.target[start..end],
-                        gpu,
+                    let offset = s * batch.seq_len;
+                    let in_ptr = GpuPtr((input_dev.0 as usize + offset) as *mut c_void);
+                    let tgt_ptr = GpuPtr((target_dev.0 as usize + offset) as *mut c_void);
+                    let loss = self.model.forward_loss_gpu_dev(
+                        in_ptr, tgt_ptr, batch.seq_len, gpu,
                     );
                     batch_loss += loss;
 
@@ -279,6 +290,12 @@ impl BrasaTrainer {
                     self.model.backward_gpu(gpu);
                 }
                 let mean_loss = batch_loss / batch.batch_size as f64;
+
+                // Free batch device buffers.
+                unsafe {
+                    iara_hip::ffi::hipFree(input_dev.0);
+                    iara_hip::ffi::hipFree(target_dev.0);
+                }
 
                 // ── 3b. Scale gradients by 1/batch_size ────────────
                 // The backward pass accumulates gradients across samples

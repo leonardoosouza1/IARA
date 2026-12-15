@@ -38,6 +38,79 @@ extern "C" __global__ void embed_bwd_f32(const int* __restrict__ ids,
     }
 }
 
+// ---- Byte embedding forward (BRASA) ----
+// For each input byte b[row]:
+//   raw[row, 0..embed_dim] = E[b[row], 0..embed_dim]  (lookup)
+//   raw[row, embed_dim+j]  = (b[row] >> j) & 1         (8 bit features)
+// Then: out[row, c] = sum_k raw[row, k] * W[k, c] + P[row, c]
+//
+// This kernel fuses lookup + bit_features + matmul + pos_add to avoid
+// any host round-trip. bytes_dev is u8 uploaded directly.
+extern "C" __global__ void byte_embed_fwd_f32(
+    const unsigned char* __restrict__ bytes,  // [N] input bytes
+    const float* __restrict__ E,              // [256, embed_dim] lookup table
+    const float* __restrict__ W,              // [raw_dim, d_model] projection weight
+    const float* __restrict__ P,              // [max_seq, d_model] pos embed (or NULL)
+    float* __restrict__ out,                  // [N, d_model] output
+    int N,                                    // sequence length
+    int embed_dim,                            // byte embedding dimension
+    int raw_dim,                              // embed_dim + 8
+    int d_model,                              // output dimension
+    int max_seq                               // max sequence length for pos embed
+) {
+    GS_LOOP(idx, N * d_model) {
+        int row = idx / d_model;
+        int c   = idx % d_model;
+        unsigned char b = bytes[row];
+
+        // Dot product: raw[row] @ W[:, c]
+        float acc = 0.f;
+        // Lookup portion: E[b, 0..embed_dim] @ W[0..embed_dim, c]
+        for (int k = 0; k < embed_dim; k++) {
+            acc += E[(int)b * embed_dim + k] * W[k * d_model + c];
+        }
+        // Bit features: ((b >> j) & 1) @ W[embed_dim+j, c]
+        for (int j = 0; j < 8; j++) {
+            float bit_val = (float)((b >> j) & 1);
+            acc += bit_val * W[(embed_dim + j) * d_model + c];
+        }
+
+        // Add positional embedding
+        if (P) acc += P[(size_t)(row % max_seq) * d_model + c];
+
+        out[idx] = acc;
+    }
+}
+
+// ---- Reduce sum (scalar output) ----
+// Sums N floats into a single scalar on GPU. out[0] = sum(in[0..N]).
+// Launch with 1 block of 256 threads for N <= ~100k (typical loss buffer).
+extern "C" __global__ void reduce_sum_f32(
+    const float* __restrict__ in_data,
+    float* __restrict__ out,
+    int N
+) {
+    __shared__ float sh[32]; // enough for 1024/WAVE warps
+    float local_sum = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        local_sum += in_data[i];
+    }
+    float total = block_sum_f32(local_sum, sh);
+    if (threadIdx.x == 0) out[0] = total;
+}
+
+// ---- Convert u8 to i32 on GPU ----
+// Avoids host-side u8→i32 conversion + H2D for target IDs.
+extern "C" __global__ void u8_to_i32_f32(
+    const unsigned char* __restrict__ in_u8,
+    int* __restrict__ out_i32,
+    int N
+) {
+    GS_LOOP(i, N) {
+        out_i32[i] = (int)in_u8[i];
+    }
+}
+
 // ---- Positional embedding backward ----
 // dP[t, c] = sum_b dh[b*T + t, c] for t < T; rows t >= rowsP are zeroed.
 extern "C" __global__ void pos_bwd_f32(const float* __restrict__ dh,

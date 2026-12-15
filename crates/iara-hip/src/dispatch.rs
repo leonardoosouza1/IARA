@@ -1034,6 +1034,97 @@ impl GpuContext {
         }
     }
 
+    /// BRASA byte embedding forward: fused lookup + bit features + projection + pos add.
+    ///
+    /// For each byte b[row]:
+    ///   out[row, c] = sum_k (E[b, k] | bits(b)) * W[k, c] + P[row, c]
+    ///
+    /// Everything on GPU — no host round-trip for embed table.
+    ///
+    /// # Safety
+    /// - `bytes_dev`: `[n]` u8 on GPU.
+    /// - `embed_table`: `[256, embed_dim]` f32 on GPU.
+    /// - `proj_weight`: `[raw_dim, d_model]` f32 on GPU (raw_dim = embed_dim + 8).
+    /// - `pos_embed`: `[max_seq, d_model]` f32 on GPU (or null).
+    /// - `out`: `[n, d_model]` f32 on GPU.
+    pub unsafe fn byte_embed_fwd(
+        &mut self,
+        bytes_dev: GpuPtr,
+        embed_table: GpuPtr,
+        proj_weight: GpuPtr,
+        pos_embed: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+        embed_dim: usize,
+        raw_dim: usize,
+        d_model: usize,
+        max_seq: usize,
+    ) -> Result<()> {
+        let total = n.checked_mul(d_model).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "byte_embed_fwd: n * d_model overflows".into(),
+        })?;
+        let mut args = Args::new()
+            .ptr(bytes_dev.0 as *const u8)
+            .ptr(embed_table.0 as *const f32)
+            .ptr(proj_weight.0 as *const f32)
+            .ptr(pos_embed.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n)
+            .i32(embed_dim as i32)
+            .i32(raw_dim as i32)
+            .i32(d_model as i32)
+            .i32(max_seq as i32);
+        unsafe {
+            self.launch_1d_kernel("embed", "byte_embed_fwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// GPU reduce sum: out[0] = sum(data[0..n]).
+    ///
+    /// Single-block cooperative reduction. No host round-trip.
+    ///
+    /// # Safety
+    /// - `data`: `[n]` f32 on GPU (read-only).
+    /// - `out`: at least 1 f32 on GPU (written).
+    pub unsafe fn reduce_sum_f32(
+        &mut self,
+        data: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let shared_bytes = 32 * std::mem::size_of::<f32>() as u32;
+        let mut args = Args::new()
+            .ptr(data.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("embed", "reduce_sum_f32", BLOCK as usize, BLOCK, shared_bytes, &mut args)
+        }
+    }
+
+    /// Convert u8 to i32 on GPU: out[i] = (i32)bytes[i].
+    ///
+    /// Avoids host-side u8→i32 conversion + H2D round-trip for target IDs.
+    ///
+    /// # Safety
+    /// - `bytes_dev`: `[n]` u8 on GPU.
+    /// - `out`: `[n]` i32 on GPU.
+    pub unsafe fn u8_to_i32(
+        &mut self,
+        bytes_dev: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(bytes_dev.0 as *const u8)
+            .ptr_mut(out.0 as *mut i32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("embed", "u8_to_i32_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Kernel dispatch — Element-wise
     // ═══════════════════════════════════════════════════════════════════
