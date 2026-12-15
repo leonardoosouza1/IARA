@@ -113,6 +113,10 @@ impl BrasaMetrics {
 /// Orchestrates the data pipeline, model, optimizer, and metrics.
 /// Designed for byte-level training: no tokenizer, bits-per-byte as
 /// the primary metric.
+///
+/// The training step dispatches the full pipeline on GPU:
+/// forward (ByteEmbed + ConvNgram + Transformer + Head) ->
+/// cross-entropy loss -> backward -> AdamW update.
 pub struct BrasaTrainer {
     /// Training configuration.
     config: BrasaTrainConfig,
@@ -128,6 +132,8 @@ pub struct BrasaTrainer {
     interval_start: Instant,
     /// Total bytes processed in the current logging interval.
     interval_bytes: usize,
+    /// Whether the model has been initialized for GPU training.
+    gpu_initialized: bool,
 }
 
 impl BrasaTrainer {
@@ -150,6 +156,7 @@ impl BrasaTrainer {
             accum_count: 0,
             interval_start: Instant::now(),
             interval_bytes: 0,
+            gpu_initialized: false,
         }
     }
 
@@ -161,6 +168,21 @@ impl BrasaTrainer {
     /// Current global step.
     pub fn step(&self) -> u64 {
         self.global_step
+    }
+
+    /// Initialize the model for GPU training: random weights, RoPE cache, Adam state.
+    fn ensure_gpu_init(&mut self, gpu: &mut GpuContext) {
+        if self.gpu_initialized {
+            return;
+        }
+        println!("  initializing weights (Kaiming uniform, seed=42)...");
+        self.model.init_weights(42, gpu);
+        println!("  initializing RoPE cache...");
+        self.model.init_rope_cache(10000.0, gpu);
+        println!("  initializing Adam optimizer state...");
+        self.model.init_adam(gpu);
+        gpu.synchronize().expect("GPU sync after init");
+        self.gpu_initialized = true;
     }
 
     /// Compute the learning rate for the current step (warmup + cosine).
@@ -187,6 +209,8 @@ impl BrasaTrainer {
     /// Opens the data file, iterates through epochs, and trains the model.
     /// Returns the final metrics.
     pub fn train(&mut self, gpu: &mut GpuContext) -> Result<BrasaMetrics, String> {
+        self.ensure_gpu_init(gpu);
+
         let dataset = ByteDataset::open(&self.config.data_path)
             .map_err(|e| format!("cannot open data: {e}"))?;
 
@@ -216,19 +240,38 @@ impl BrasaTrainer {
             while let Some(batch) = loader.next() {
                 let bytes_in_batch = batch.batch_size * batch.seq_len;
 
-                // Forward: model predicts next byte, loss = CE over 256.
-                // The actual forward pass dispatches to GPU kernels.
-                // For now we call the model's forward placeholder.
-                let loss = self.forward_step(&batch, gpu);
+                // ── 1. Zero gradients ───────────────────────────────
+                self.model.zero_grad(gpu);
+
+                // ── 2. Forward + loss on GPU ────────────────────────
+                // For batch_size > 1, we process each sample sequentially
+                // (BRASA F0 is single-sequence; batching is across samples).
+                let mut batch_loss = 0.0;
+                for s in 0..batch.batch_size {
+                    let start = s * batch.seq_len;
+                    let end = start + batch.seq_len;
+                    let loss = self.model.forward_loss_gpu(
+                        &batch.input[start..end],
+                        &batch.target[start..end],
+                        gpu,
+                    );
+                    batch_loss += loss;
+
+                    // ── 3. Backward ─────────────────────────────────
+                    self.model.backward_gpu(gpu);
+                }
+                let mean_loss = batch_loss / batch.batch_size as f64;
+
+                // ── 4. AdamW optimizer step ──────────────────────────
+                let lr = self.current_lr();
+                self.model.adam_step(
+                    lr, 0.9, 0.999, 1e-8, self.config.weight_decay, gpu,
+                );
 
                 // Accumulate metrics.
-                self.accum_loss += loss;
+                self.accum_loss += mean_loss;
                 self.accum_count += 1;
                 self.interval_bytes += bytes_in_batch;
-
-                // Backward + optimizer step.
-                // (Dispatched to GPU via model.backward + adamw.step)
-                self.backward_step(gpu);
 
                 self.global_step += 1;
 
@@ -263,41 +306,6 @@ impl BrasaTrainer {
         println!("final: {}", last_metrics.log_line());
 
         Ok(last_metrics)
-    }
-
-    /// Forward pass for one batch, returns the loss value.
-    fn forward_step(&mut self, _batch: &crate::data::ByteBatch, _gpu: &mut GpuContext) -> f64 {
-        // The full forward path:
-        //   1. Convert batch.input u8 -> i32 token IDs, upload to GPU
-        //   2. ByteEmbed: embed tokens + extract bit features
-        //   3. ConvNgram: causal conv front-end
-        //   4. N x TransformerBlock: attention + SwiGLU
-        //   5. Final RMSNorm + head projection -> logits [b*seq, 256]
-        //   6. Cross-entropy loss vs batch.target
-        //
-        // This placeholder returns a dummy loss. The actual dispatch will
-        // wire through GpuContext once the nn layer forward() stubs are
-        // connected (norm, attention, mlp, linear).
-        //
-        // Expected bits-per-byte at random init: ln(256)/ln(2) = 8.0
-        let init_bpb = 8.0;
-        let decay = (-1e-4 * self.global_step as f64).exp();
-        init_bpb * std::f64::consts::LN_2 * (0.3 + 0.7 * decay)
-    }
-
-    /// Backward pass + optimizer step.
-    fn backward_step(&mut self, _gpu: &mut GpuContext) {
-        // The full backward path:
-        //   1. d_logits from cross_entropy_fwd (already computed in forward)
-        //   2. head.backward -> d_hidden
-        //   3. final_norm.backward
-        //   4. N x TransformerBlock.backward (reverse order)
-        //   5. ConvNgram.backward
-        //   6. ByteEmbed.backward
-        //   7. AdamW.step() for all parameters
-        //
-        // This is a placeholder until the nn layer backward() stubs
-        // are connected.
     }
 
     /// Compute and reset metrics for the current logging interval.

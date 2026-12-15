@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use crate::generate::GenerateConfig;
 use crate::model_server::ModelServer;
@@ -117,6 +118,10 @@ impl HttpResponse {
 /// Reads the request line, headers, and body (via Content-Length).
 /// Returns `None` if the connection was closed or the request is malformed.
 pub fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    // CR-7: Set read timeout to prevent slowloris DoS.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok()?;
     let mut reader = BufReader::new(stream.try_clone().ok()?);
 
     // 1. Request line: "METHOD /path HTTP/1.1\r\n"
@@ -150,10 +155,22 @@ pub fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
 
     // 3. Body (from Content-Length).
+    const MAX_BODY_SIZE: usize = 16 * 1024 * 1024; // CR-6: 16 MB cap against OOM DoS.
     let content_length: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+
+    if content_length > MAX_BODY_SIZE {
+        // CR-6: Reject oversized payloads before allocating. Send 413 and close.
+        let resp = HttpResponse::json(
+            413,
+            "Payload Too Large",
+            r#"{"error":{"message":"request body exceeds 16 MB limit","type":"invalid_request_error"}}"#,
+        );
+        let _ = stream.write_all(&resp.to_bytes());
+        return None;
+    }
 
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
@@ -192,7 +209,7 @@ pub fn json_escape(s: &str) -> String {
 
 /// Extract a string value from a JSON object by key.
 /// Minimal parser — handles `"key": "value"` and `"key": number`.
-/// Does NOT handle nested objects, arrays, or escaped quotes in values.
+/// HI-11: Handles escaped quotes (`\"`) and escaped backslashes (`\\`) in values.
 pub fn json_get_string(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let idx = json.find(&needle)?;
@@ -202,10 +219,32 @@ pub fn json_get_string(json: &str, key: &str) -> Option<String> {
     let after_colon = after_colon.trim_start();
 
     if after_colon.starts_with('"') {
-        // String value.
+        // HI-11: Walk the string respecting escape sequences.
         let content = &after_colon[1..];
-        let end = content.find('"')?;
-        Some(content[..end].to_string())
+        let mut result = String::new();
+        let mut chars = content.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(result),
+                '\\' => {
+                    // Consume the escaped character.
+                    match chars.next()? {
+                        '"' => result.push('"'),
+                        '\\' => result.push('\\'),
+                        'n' => result.push('\n'),
+                        'r' => result.push('\r'),
+                        't' => result.push('\t'),
+                        '/' => result.push('/'),
+                        other => {
+                            result.push('\\');
+                            result.push(other);
+                        }
+                    }
+                }
+                _ => result.push(ch),
+            }
+        }
+        None // Unterminated string.
     } else {
         // Number or literal: read until comma, brace, or bracket.
         let end = after_colon
@@ -432,6 +471,11 @@ fn parse_messages(body: &str) -> Vec<(String, String)> {
 
 // ── Streaming handlers ─────────────────────────────────────────────────────
 
+/// M23: Maximum allowed `max_tokens` value (absolute cap).
+const MAX_TOKENS_HARD_LIMIT: usize = 8192;
+/// M23: Default `max_tokens` when not specified by the client.
+const MAX_TOKENS_DEFAULT: usize = 4096;
+
 /// Handle POST /v1/completions with stream=true (SSE).
 fn handle_completions_stream(
     body: &str,
@@ -439,7 +483,9 @@ fn handle_completions_stream(
     stream: &mut TcpStream,
 ) -> std::io::Result<()> {
     let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let max_tokens = json_get_usize(body, "max_tokens")
+        .unwrap_or(MAX_TOKENS_DEFAULT)
+        .min(MAX_TOKENS_HARD_LIMIT);
     let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
     let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
@@ -481,7 +527,9 @@ fn handle_chat_completions_stream(
     stream: &mut TcpStream,
 ) -> std::io::Result<()> {
     let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let max_tokens = json_get_usize(body, "max_tokens")
+        .unwrap_or(MAX_TOKENS_DEFAULT)
+        .min(MAX_TOKENS_HARD_LIMIT);
     let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
     let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
@@ -546,7 +594,9 @@ fn handle_health() -> HttpResponse {
 fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
     let prompt = json_get_string(body, "prompt").unwrap_or_default();
     let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let max_tokens = json_get_usize(body, "max_tokens")
+        .unwrap_or(MAX_TOKENS_DEFAULT)
+        .min(MAX_TOKENS_HARD_LIMIT);
     let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
     let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
@@ -639,7 +689,9 @@ fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpRespon
 /// ```
 fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
     let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let max_tokens = json_get_usize(body, "max_tokens")
+        .unwrap_or(MAX_TOKENS_DEFAULT)
+        .min(MAX_TOKENS_HARD_LIMIT);
     let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
     let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
@@ -843,7 +895,7 @@ fn handle_client(mut stream: TcpStream, model: Option<&mut ModelServer>) {
 ///
 /// Accepts connections sequentially (one at a time). For production use,
 /// spawn threads or use an async runtime.
-pub fn serve(config: &ServerConfig, model: Option<&mut ModelServer>) -> std::io::Result<()> {
+pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std::io::Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     eprintln!("[iara-serve] listening on {addr}");
@@ -854,15 +906,11 @@ pub fn serve(config: &ServerConfig, model: Option<&mut ModelServer>) -> std::io:
         eprintln!("[iara-serve] no model loaded, /v1/ endpoints will return 503");
     }
 
-    // We reborrow on each iteration so the mutable ref stays alive.
-    // The server is single-threaded, so this is safe.
-    let model_ptr = model.map(|m| m as *mut ModelServer);
-
+    // CR-8: Reborrow directly — no raw pointer needed for single-threaded loop.
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let model_ref = model_ptr.map(|p| unsafe { &mut *p });
-                handle_client(s, model_ref);
+                handle_client(s, model.as_deref_mut());
             }
             Err(e) => {
                 eprintln!("[iara-serve] accept error: {e}");
@@ -894,6 +942,29 @@ mod tests {
         assert_eq!(json_get_string(json, "prompt"), Some("hello".to_string()));
         assert_eq!(json_get_string(json, "temperature"), Some("0.7".to_string()));
         assert_eq!(json_get_string(json, "missing"), None);
+    }
+
+    #[test]
+    fn json_get_string_with_escaped_quotes() {
+        // HI-11: Escaped quotes in string values.
+        let json = r#"{"prompt": "say \"hello\" to them", "note": "back\\slash"}"#;
+        assert_eq!(
+            json_get_string(json, "prompt"),
+            Some("say \"hello\" to them".to_string())
+        );
+        assert_eq!(
+            json_get_string(json, "note"),
+            Some("back\\slash".to_string())
+        );
+    }
+
+    #[test]
+    fn json_get_string_with_escape_sequences() {
+        let json = r#"{"text": "line1\nline2\ttab"}"#;
+        assert_eq!(
+            json_get_string(json, "text"),
+            Some("line1\nline2\ttab".to_string())
+        );
     }
 
     #[test]
@@ -1069,6 +1140,19 @@ mod tests {
         assert!(matches!(ChatTemplate::from_model_type("qwen2"), ChatTemplate::ChatMl));
         assert!(matches!(ChatTemplate::from_model_type("llama"), ChatTemplate::Llama));
         assert!(matches!(ChatTemplate::from_model_type("unknown"), ChatTemplate::ChatMl));
+    }
+
+    #[test]
+    fn json_parse_speculative_params() {
+        // n_draft present
+        let body = r#"{"model":"qwen","prompt":"hi","n_draft":4,"draft_layers":6}"#;
+        assert_eq!(json_get_usize(body, "n_draft"), Some(4));
+        assert_eq!(json_get_usize(body, "draft_layers"), Some(6));
+
+        // n_draft absent -> normal generation
+        let body2 = r#"{"model":"qwen","prompt":"hi","max_tokens":50}"#;
+        assert_eq!(json_get_usize(body2, "n_draft"), None);
+        assert_eq!(json_get_usize(body2, "draft_layers"), None);
     }
 
     #[test]

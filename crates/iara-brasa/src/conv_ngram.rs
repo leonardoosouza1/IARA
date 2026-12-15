@@ -57,6 +57,11 @@ impl CausalConv1d {
         vec![&self.weight, &self.bias]
     }
 
+    /// Collect mutable references to trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        vec![&mut self.weight, &mut self.bias]
+    }
+
     /// Number of trainable parameters.
     pub fn n_params(&self) -> usize {
         self.channels * self.channels * self.kernel_size + self.channels
@@ -185,6 +190,16 @@ impl ConvNgram {
             p.extend(conv.params());
         }
         p.extend(self.gate.params());
+        p
+    }
+
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut p = Vec::new();
+        for conv in &mut self.convs {
+            p.extend(conv.params_mut());
+        }
+        p.extend(self.gate.params_mut());
         p
     }
 

@@ -569,16 +569,36 @@ impl GgufFile {
             .tensors
             .get(name)
             .ok_or_else(|| CkptError::TensorNotFound(name.into()))?;
-        let start = self.data_offset + info.offset as usize;
+
+        // HI-10: use checked arithmetic on untrusted offsets to prevent
+        // integer overflow that could lead to out-of-bounds reads.
+        let offset_usize = usize::try_from(info.offset).map_err(|_| {
+            CkptError::InvalidFormat(format!(
+                "tensor '{name}' offset {} does not fit in usize",
+                info.offset
+            ))
+        })?;
+        let start = self.data_offset.checked_add(offset_usize).ok_or_else(|| {
+            CkptError::InvalidFormat(format!(
+                "tensor '{name}' data_offset + offset overflows \
+                 (data_offset={}, offset={})",
+                self.data_offset, info.offset
+            ))
+        })?;
         let byte_size = info.byte_size();
-        let end = start + byte_size;
+        let end = start.checked_add(byte_size).ok_or_else(|| {
+            CkptError::InvalidFormat(format!(
+                "tensor '{name}' start + byte_size overflows \
+                 (start={start}, byte_size={byte_size})"
+            ))
+        })?;
         if end > self.file_len {
             return Err(CkptError::InvalidFormat(format!(
                 "tensor '{name}' data [{start}..{end}) exceeds file size {}",
                 self.file_len
             )));
         }
-        // SAFETY: file_data is valid for file_len bytes.
+        // SAFETY: file_data is valid for file_len bytes; bounds checked above.
         Ok(unsafe { std::slice::from_raw_parts(self.file_data.add(start), byte_size) })
     }
 

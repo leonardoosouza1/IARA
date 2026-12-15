@@ -93,6 +93,15 @@ impl Linear {
         ps
     }
 
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut ps: Vec<&mut Param> = vec![&mut self.weight];
+        if let Some(ref mut b) = self.bias {
+            ps.push(b);
+        }
+        ps
+    }
+
     /// Forward pass: y [N, out] = x [N, in] @ W^T + b.
     ///
     /// When N=1 (autoregressive decode), dispatches a custom GEMV kernel with

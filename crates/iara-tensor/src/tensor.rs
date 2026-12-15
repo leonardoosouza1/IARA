@@ -169,6 +169,19 @@ impl Tensor {
                 got: data.len(),
             });
         }
+        // Guard against zero-element allocation: hipMalloc(0) behaviour
+        // is undefined on some runtimes.
+        if len == 0 {
+            let strides = compute_strides(shape);
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                shape: shape.to_vec(),
+                strides,
+                dtype: DType::F32,
+                len: 0,
+                backing: TensorBacking::Owned,
+            });
+        }
         let ptr: *mut f32 = unsafe {
             iara_hip::hip_malloc::<f32>(len).map_err(hip_err)?
         };
@@ -198,6 +211,18 @@ impl Tensor {
             return Err(TensorError::ShapeMismatch {
                 expected: len,
                 got: bits.len(),
+            });
+        }
+        // Guard against zero-element allocation.
+        if len == 0 {
+            let strides = compute_strides(shape);
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                shape: shape.to_vec(),
+                strides,
+                dtype: DType::BF16,
+                len: 0,
+                backing: TensorBacking::Owned,
             });
         }
         let ptr: *mut u16 = unsafe {

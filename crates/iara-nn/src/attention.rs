@@ -167,6 +167,15 @@ impl Attention {
         ps
     }
 
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut ps = self.q_proj.params_mut();
+        ps.extend(self.k_proj.params_mut());
+        ps.extend(self.v_proj.params_mut());
+        ps.extend(self.out_proj.params_mut());
+        ps
+    }
+
     /// Forward pass: multi-head causal self-attention with GQA.
     ///
     /// The attention kernels (`attn_scores_f32`, `attn_av_f32`) work on the
@@ -225,23 +234,21 @@ impl Attention {
         // 3. GQA: expand K, V to full n_heads dimension
         //    For MHA (n_rep == 1), just copy pointers
         if self.n_rep > 1 {
-            let n = batch * seq_len;
-            let kv_dim = self.n_kv_heads * self.d_head;
-            // repeat_kv on GPU: copy each KV head n_rep times
-            // For now, do this via host round-trip (will be replaced with GPU kernel)
-            let mut k_host = vec![0.0f32; n * kv_dim];
-            unsafe { gpu.copy_d2h(vptr(k_buf), &mut k_host) }
-                .expect("Attention::forward: K D2H");
-            let k_expanded = repeat_kv(&k_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
-            unsafe { gpu.copy_h2d(&k_expanded, vptr(k_exp)) }
-                .expect("Attention::forward: K H2D expanded");
-
-            let mut v_host = vec![0.0f32; n * kv_dim];
-            unsafe { gpu.copy_d2h(vptr(v_buf), &mut v_host) }
-                .expect("Attention::forward: V D2H");
-            let v_expanded = repeat_kv(&v_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
-            unsafe { gpu.copy_h2d(&v_expanded, vptr(v_exp)) }
-                .expect("Attention::forward: V H2D expanded");
+            // repeat_kv on GPU: each KV head is duplicated n_rep times
+            unsafe {
+                gpu.repeat_kv_f32(
+                    vptr(k_buf), vptr(k_exp),
+                    batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
+                )
+            }
+            .expect("Attention::forward: K repeat_kv");
+            unsafe {
+                gpu.repeat_kv_f32(
+                    vptr(v_buf), vptr(v_exp),
+                    batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
+                )
+            }
+            .expect("Attention::forward: V repeat_kv");
         } else {
             let n_bytes = batch * seq_len * self.d_model * 4;
             unsafe { gpu.copy_d2d(vptr(k_buf), vptr(k_exp), n_bytes) }
@@ -429,27 +436,25 @@ impl Attention {
         //    For MHA, the expanded buffers ARE the KV-sized buffers
         if self.n_rep > 1 {
             let n = batch * seq_len;
-            let full_dim = self.n_heads * self.d_head;
             let kv_dim = self.n_kv_heads * self.d_head;
 
-            let mut dk_host = vec![0.0f32; n * full_dim];
-            unsafe { gpu.copy_d2h(vptr(d_k_exp), &mut dk_host) }
-                .expect("Attention::backward: dK D2H");
-            let dk_reduced = reduce_kv(&dk_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
-
-            let mut dv_host = vec![0.0f32; n * full_dim];
-            unsafe { gpu.copy_d2h(vptr(d_v_exp), &mut dv_host) }
-                .expect("Attention::backward: dV D2H");
-            let dv_reduced = reduce_kv(&dv_host, batch, seq_len, self.n_kv_heads, self.d_head, self.n_rep);
-
-            // Upload reduced gradients for projection backward
-            // We need temporary GpuPtr for the reduced KV grads
+            // Reduce expanded gradients on GPU (sum n_rep heads back to n_kv_heads)
             let dk_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dk_reduced");
             let dv_dev = gpu.alloc_f32(n * kv_dim).expect("alloc dv_reduced");
             unsafe {
-                gpu.copy_h2d(&dk_reduced, dk_dev).expect("dk_reduced H2D");
-                gpu.copy_h2d(&dv_reduced, dv_dev).expect("dv_reduced H2D");
+                gpu.reduce_kv_f32(
+                    vptr(d_k_exp), dk_dev,
+                    batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
+                )
             }
+            .expect("Attention::backward: dK reduce_kv");
+            unsafe {
+                gpu.reduce_kv_f32(
+                    vptr(d_v_exp), dv_dev,
+                    batch, seq_len, self.n_kv_heads, self.n_heads, self.d_head,
+                )
+            }
+            .expect("Attention::backward: dV reduce_kv");
 
             // 7. Projection backward: accumulate weight grads and compute dx
             // dx = q_proj.bwd(dQ) + k_proj.bwd(dK_reduced) + v_proj.bwd(dV_reduced)

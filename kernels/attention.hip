@@ -181,6 +181,52 @@ extern "C" __global__ void attn_bwd_dk_f32(const float* dS, const float* Q, floa
     }
 }
 
+// ---- repeat_kv: expand KV from n_kv_heads to n_heads by repeating ----
+// Input:  kv[N, n_kv_heads * d_head]   where N = batch * seq_len
+// Output: out[N, n_heads * d_head]
+// n_rep = n_heads / n_kv_heads
+// out[row, h * d_head + d] = kv[row, (h / n_rep) * d_head + d]
+extern "C" __global__ void repeat_kv_f32(
+    const float* kv, float* out,
+    int N, int n_kv_heads, int n_heads, int d_head)
+{
+    int n_rep = n_heads / n_kv_heads;
+    int out_cols = n_heads * d_head;
+    int in_cols = n_kv_heads * d_head;
+    GS_LOOP(i, N * out_cols) {
+        int row = i / out_cols;
+        int col = i % out_cols;
+        int h   = col / d_head;
+        int d   = col % d_head;
+        int h_kv = h / n_rep;
+        out[i] = kv[(size_t)row * in_cols + h_kv * d_head + d];
+    }
+}
+
+// ---- reduce_kv: sum expanded KV gradients back to n_kv_heads ----
+// Input:  expanded[N, n_heads * d_head]   where N = batch * seq_len
+// Output: reduced[N, n_kv_heads * d_head]
+// reduced[row, kv_h * d_head + d] = sum_{r=0}^{n_rep-1} expanded[row, (kv_h * n_rep + r) * d_head + d]
+extern "C" __global__ void reduce_kv_f32(
+    const float* expanded, float* reduced,
+    int N, int n_kv_heads, int n_heads, int d_head)
+{
+    int n_rep = n_heads / n_kv_heads;
+    int out_cols = n_kv_heads * d_head;
+    int in_cols = n_heads * d_head;
+    GS_LOOP(i, N * out_cols) {
+        int row  = i / out_cols;
+        int col  = i % out_cols;
+        int kv_h = col / d_head;
+        int d    = col % d_head;
+        float sum = 0.f;
+        for (int r = 0; r < n_rep; r++) {
+            sum += expanded[(size_t)row * in_cols + (kv_h * n_rep + r) * d_head + d];
+        }
+        reduced[i] = sum;
+    }
+}
+
 // ============================================================================
 // KV-cached attention kernels (supports different Q/KV sequence lengths + GQA)
 // ============================================================================

@@ -1476,10 +1476,33 @@ impl GpuContext {
         n_kv_heads: usize,
         scale: f32,
     ) -> Result<()> {
+        // HI-7: validate before truncating usize -> u32.
+        let smem_elems = kv_len.checked_add(16).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: format!("fused_attn_decode: kv_len + 16 overflows usize (kv_len={kv_len})"),
+        })?;
+        let shared_bytes_usize = smem_elems.checked_mul(4).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: format!("fused_attn_decode: shared_bytes overflows usize (kv_len={kv_len})"),
+        })?;
+
+        // HI-5: LDS on RDNA2/CDNA is at most 64 KB. Reject launches that
+        // would overflow the LDS rather than silently corrupting memory.
+        const MAX_LDS_BYTES: usize = 65536;
+        if shared_bytes_usize > MAX_LDS_BYTES {
+            return Err(HipError::Hip {
+                code: -1,
+                msg: format!(
+                    "fused_attn_decode: kv_len={kv_len} requires {} bytes of LDS \
+                     (limit {MAX_LDS_BYTES}); use flash_attn_prefill instead",
+                    shared_bytes_usize
+                ),
+            });
+        }
+
+        let shared_bytes = shared_bytes_usize as u32;
         let grid_x = (n_heads * batch) as u32;
         let block_x = 256u32;
-        // smem: kv_len scores + 8 warp_max + 8 warp_sum
-        let shared_bytes = ((kv_len + 16) as u32) * 4;
 
         let mut args = Args::new()
             .ptr(q.0 as *const f32)
@@ -1538,7 +1561,29 @@ impl GpuContext {
         let grid_x = blocks_per_head * (n_heads as u32) * (batch as u32);
         let block_x = br;
         let bc = 32u32; // must match FA_BC in flash_attn.hip
-        let shared_bytes = (br * (d_head as u32) + 2 * bc * (d_head as u32)) * 4;
+
+        // HI-6: shared memory = (br + 2*bc) * d_head * 4 = 384 * d_head bytes.
+        // For d_head > 170 this exceeds the 64 KB LDS limit.
+        let shared_bytes_usize = (br as usize + 2 * bc as usize)
+            .checked_mul(d_head)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| HipError::Hip {
+                code: -1,
+                msg: format!("flash_attn_prefill: shared_bytes overflow (d_head={d_head})"),
+            })?;
+
+        const MAX_LDS_BYTES: usize = 65536;
+        if shared_bytes_usize > MAX_LDS_BYTES {
+            return Err(HipError::Hip {
+                code: -1,
+                msg: format!(
+                    "flash_attn_prefill: d_head={d_head} requires {} bytes of LDS \
+                     (limit {MAX_LDS_BYTES}); reduce d_head or tile size",
+                    shared_bytes_usize
+                ),
+            });
+        }
+        let shared_bytes = shared_bytes_usize as u32;
 
         let mut args = Args::new()
             .ptr(q.0 as *const f32)
@@ -1665,6 +1710,91 @@ impl GpuContext {
             .dim(n_heads);
         unsafe {
             self.launch_1d_kernel("attention", "attn_bwd_dq_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Repeat KV heads on the GPU to match Q head count for GQA.
+    ///
+    /// Each of the `n_kv_heads` KV heads is duplicated `n_heads / n_kv_heads`
+    /// times along the head dimension, entirely on-device (no host round-trip).
+    ///
+    /// Dispatches `repeat_kv_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * n_heads * d_head` output elements.
+    ///
+    /// # Layout
+    ///
+    /// - `kv`: `[batch * seq_len, n_kv_heads * d_head]` row-major.
+    /// - `out`: `[batch * seq_len, n_heads * d_head]` row-major.
+    ///
+    /// # Safety
+    /// Both pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn repeat_kv_f32(
+        &mut self,
+        kv: GpuPtr,
+        out: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        n_kv_heads: usize,
+        n_heads: usize,
+        d_head: usize,
+    ) -> Result<()> {
+        let n = batch * seq_len;
+        let total = n * n_heads * d_head;
+        // Kernel signature: (const float* kv, float* out, int N,
+        //                     int n_kv_heads, int n_heads, int d_head)
+        let mut args = Args::new()
+            .ptr(kv.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n)
+            .dim(n_kv_heads)
+            .dim(n_heads)
+            .dim(d_head);
+        unsafe {
+            self.launch_1d_kernel("attention", "repeat_kv_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Reduce expanded KV gradients back to original KV head count on GPU.
+    ///
+    /// Sums the gradients from multiple Q heads that share the same KV head,
+    /// entirely on-device. This is the inverse of [`repeat_kv_f32`] for the
+    /// backward pass.
+    ///
+    /// Dispatches `reduce_kv_f32` from `attention.hip`. Grid-stride loop
+    /// over `batch * seq_len * n_kv_heads * d_head` output elements.
+    ///
+    /// # Layout
+    ///
+    /// - `expanded`: `[batch * seq_len, n_heads * d_head]` row-major.
+    /// - `reduced`: `[batch * seq_len, n_kv_heads * d_head]` row-major.
+    ///
+    /// # Safety
+    /// Both pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn reduce_kv_f32(
+        &mut self,
+        expanded: GpuPtr,
+        reduced: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        n_kv_heads: usize,
+        n_heads: usize,
+        d_head: usize,
+    ) -> Result<()> {
+        let n = batch * seq_len;
+        let total = n * n_kv_heads * d_head;
+        // Kernel signature: (const float* expanded, float* reduced, int N,
+        //                     int n_kv_heads, int n_heads, int d_head)
+        let mut args = Args::new()
+            .ptr(expanded.0 as *const f32)
+            .ptr_mut(reduced.0 as *mut f32)
+            .dim(n)
+            .dim(n_kv_heads)
+            .dim(n_heads)
+            .dim(d_head);
+        unsafe {
+            self.launch_1d_kernel("attention", "reduce_kv_f32", total, BLOCK, 0, &mut args)
         }
     }
 

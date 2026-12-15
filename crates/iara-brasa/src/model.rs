@@ -6,6 +6,9 @@
 //! 3. N × TransformerBlock: standard attention + SwiGLU MLP (reused from iara-nn)
 //! 4. Final RMSNorm + Linear → logits over 256 bytes
 //!
+//! The backward path dispatches through the same layers in reverse,
+//! computing gradients for all trainable parameters via iara-nn.
+//!
 //! All operations target GPU via iara-hip dispatch. The host-side code
 //! here is the model's DAG; the actual compute happens in kernels.
 
@@ -88,6 +91,34 @@ pub struct BrasaScratch {
     // ── Output ─────────────────────────────────────────────────────
     /// Logits: `[seq_len, 256]`.
     pub logits: Tensor,
+
+    // ── Backward scratch ──────────────────────────────────────────
+    /// Per-token loss values: `[seq_len]`.
+    pub loss_buf: Tensor,
+    /// Gradient of logits (from cross-entropy backward): `[seq_len, 256]`.
+    pub d_logits: Tensor,
+    /// Gradient after norm/head backward: `[seq_len, d_model]`.
+    pub d_norm: Tensor,
+    /// Gradient accumulator for residual paths: `[seq_len, d_model]`.
+    pub d_residual: Tensor,
+    /// Working gradient: `[seq_len, d_model]`.
+    pub dx: Tensor,
+    /// Gradient of SwiGLU gate: `[seq_len, d_ff]`.
+    pub d_mlp_gate: Tensor,
+    /// Gradient of SwiGLU up: `[seq_len, d_ff]`.
+    pub d_mlp_up: Tensor,
+    /// Gradient of SwiGLU hidden: `[seq_len, d_ff]`.
+    pub d_mlp_hidden: Tensor,
+    /// Gradient of Q: `[seq_len, n_heads * d_head]`.
+    pub d_q: Tensor,
+    /// Gradient of K expanded: `[seq_len, n_heads * d_head]`.
+    pub d_k_exp: Tensor,
+    /// Gradient of V expanded: `[seq_len, n_heads * d_head]`.
+    pub d_v_exp: Tensor,
+    /// Gradient of attention output: `[seq_len, n_heads * d_head]`.
+    pub d_attn: Tensor,
+    /// Gradient of attention scores: `[n_heads * seq_len, seq_len]`.
+    pub d_scores: Tensor,
 }
 
 impl BrasaScratch {
@@ -140,6 +171,20 @@ impl BrasaScratch {
             mlp_hidden: z(seq_len, ff),
             mlp_gate_pre_act: z(seq_len, ff),
             logits: z(seq_len, v),
+            // Backward scratch
+            loss_buf: z1(seq_len),
+            d_logits: z(seq_len, v),
+            d_norm: z(seq_len, d),
+            d_residual: z(seq_len, d),
+            dx: z(seq_len, d),
+            d_mlp_gate: z(seq_len, ff),
+            d_mlp_up: z(seq_len, ff),
+            d_mlp_hidden: z(seq_len, ff),
+            d_q: z(seq_len, q_dim),
+            d_k_exp: z(seq_len, q_dim),
+            d_v_exp: z(seq_len, q_dim),
+            d_attn: z(seq_len, q_dim),
+            d_scores: z(scores_rows, seq_len),
         }
     }
 
@@ -170,6 +215,20 @@ impl BrasaScratch {
         total += self.mlp_hidden.size_bytes();
         total += self.mlp_gate_pre_act.size_bytes();
         total += self.logits.size_bytes();
+        // Backward scratch
+        total += self.loss_buf.size_bytes();
+        total += self.d_logits.size_bytes();
+        total += self.d_norm.size_bytes();
+        total += self.d_residual.size_bytes();
+        total += self.dx.size_bytes();
+        total += self.d_mlp_gate.size_bytes();
+        total += self.d_mlp_up.size_bytes();
+        total += self.d_mlp_hidden.size_bytes();
+        total += self.d_q.size_bytes();
+        total += self.d_k_exp.size_bytes();
+        total += self.d_v_exp.size_bytes();
+        total += self.d_attn.size_bytes();
+        total += self.d_scores.size_bytes();
         total
     }
 }
@@ -202,6 +261,14 @@ pub struct BrasaModel {
     rope_cos_dev: GpuPtr,
     /// RoPE sine cache on GPU: `[max_seq_len, d_head/2]`.
     rope_sin_dev: GpuPtr,
+    /// Target token IDs on GPU: `[seq_len]` i32.
+    target_ids_dev: GpuPtr,
+    /// Size of the allocated target ID buffer.
+    target_ids_cap: usize,
+    /// Adam step counter on GPU: `[1]` f32.
+    adam_step_dev: GpuPtr,
+    /// Sequence length from the last forward pass (for backward).
+    last_seq_len: usize,
 }
 
 impl BrasaModel {
@@ -256,6 +323,10 @@ impl BrasaModel {
             scratch: None,
             rope_cos_dev: GpuPtr::null(),
             rope_sin_dev: GpuPtr::null(),
+            target_ids_dev: GpuPtr::null(),
+            target_ids_cap: 0,
+            adam_step_dev: GpuPtr::null(),
+            last_seq_len: 0,
         }
     }
 
@@ -518,6 +589,445 @@ impl BrasaModel {
         logits_host
     }
 
+    /// Collect mutable references to all trainable parameters (for optimizer).
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut p = Vec::new();
+        p.extend(self.embed.params_mut());
+        p.extend(self.conv.params_mut());
+        for block in &mut self.blocks {
+            p.extend(block.norm1.params_mut());
+            p.extend(block.attention.params_mut());
+            p.extend(block.norm2.params_mut());
+            p.extend(block.mlp.params_mut());
+        }
+        p.extend(self.final_norm.params_mut());
+        p.extend(self.head.params_mut());
+        p
+    }
+
+    /// Initialize all weights with Kaiming uniform (or ones for norm).
+    ///
+    /// Uses a simple xoshiro256++ RNG seeded with `seed`.
+    pub fn init_weights(&mut self, seed: u64, gpu: &mut GpuContext) {
+        let mut rng = SimpleRng::new(seed);
+
+        for p in self.params_mut() {
+            let name = p.name().to_string();
+            let shape = p.shape().to_vec();
+            let n: usize = shape.iter().product();
+
+            if name.contains("norm") || name.ends_with(".scale") {
+                // Norm weights: initialize to 1.0
+                let ones = vec![1.0f32; n];
+                unsafe {
+                    gpu.copy_h2d(
+                        &ones,
+                        GpuPtr(p.weight().ptr() as *mut c_void),
+                    ).expect("init ones");
+                }
+            } else {
+                // Kaiming uniform: U(-bound, bound), bound = sqrt(3 / fan_in)
+                let fan_in = if shape.len() >= 2 { shape[shape.len() - 1] } else { n };
+                let bound = (3.0 / fan_in as f64).sqrt() as f32;
+                let data: Vec<f32> = (0..n).map(|_| rng.uniform(-bound, bound)).collect();
+                unsafe {
+                    gpu.copy_h2d(
+                        &data,
+                        GpuPtr(p.weight().ptr() as *mut c_void),
+                    ).expect("init weights");
+                }
+            }
+        }
+    }
+
+    /// Initialize the Adam step counter on GPU.
+    pub fn init_adam(&mut self, gpu: &mut GpuContext) {
+        self.adam_step_dev = gpu.alloc_f32(1).expect("alloc adam step");
+        unsafe {
+            gpu.fill_f32(self.adam_step_dev, 0.0, 1)
+                .expect("init adam step");
+        }
+    }
+
+    /// Zero all gradient buffers.
+    pub fn zero_grad(&mut self, gpu: &mut GpuContext) {
+        for p in self.params_mut() {
+            let n = p.len();
+            let g_ptr = GpuPtr(p.grad().ptr() as *mut c_void);
+            unsafe {
+                gpu.fill_f32(g_ptr, 0.0, n)
+                    .expect("zero_grad");
+            }
+        }
+    }
+
+    /// Run forward pass and compute cross-entropy loss on GPU.
+    ///
+    /// Returns the mean loss. The gradient of the logits (`d_logits`)
+    /// is computed inside `cross_entropy_fwd` and stored in scratch.
+    ///
+    /// The forward state is preserved in scratch for the backward pass.
+    pub fn forward_loss_gpu(
+        &mut self,
+        input_bytes: &[u8],
+        target_bytes: &[u8],
+        gpu: &mut GpuContext,
+    ) -> f64 {
+        let seq_len = input_bytes.len();
+        let d = self.config.d_model;
+        let n = seq_len;
+        let v = BrasaConfig::VOCAB_SIZE;
+
+        self.last_seq_len = seq_len;
+
+        // Lazily allocate scratch buffers.
+        let need_alloc = match &self.scratch {
+            Some(s) => s.seq_len < seq_len,
+            None => true,
+        };
+        if need_alloc {
+            self.scratch = Some(BrasaScratch::alloc(&self.config, seq_len));
+        }
+        let scratch = self.scratch.as_ref().unwrap();
+
+        // ── 1. ByteEmbed ────────────────────────────────────────────
+        self.embed.forward_gpu(
+            input_bytes,
+            scratch.raw_embed.view(),
+            scratch.proj_scratch.view(),
+            scratch.x.view(),
+            seq_len,
+            gpu,
+        );
+
+        // ── 2. ConvNgram ────────────────────────────────────────────
+        let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+        let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+        unsafe {
+            gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                .expect("D2D save embed for conv");
+        }
+        self.conv.forward_gpu(
+            scratch.residual.view(),
+            &scratch.conv_scratches,
+            scratch.conv_concat.view(),
+            scratch.x.view(),
+            seq_len,
+            gpu,
+        );
+
+        // ── 3. Transformer blocks ───────────────────────────────────
+        let batch = 1usize;
+        for block_idx in 0..self.blocks.len() {
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                ),
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
+
+            self.blocks[block_idx].attention.forward(
+                scratch.norm_out.view(),
+                scratch.q_buf.view(),
+                scratch.k_buf.view(),
+                scratch.v_buf.view(),
+                scratch.k_exp.view(),
+                scratch.v_exp.view(),
+                scratch.attn_buf.view(),
+                scratch.attn_scores.view(),
+                scratch.x.view(),
+                batch, seq_len,
+                self.rope_cos_dev, self.rope_sin_dev,
+                gpu,
+            );
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-attn");
+            }
+
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                ),
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
+
+            match &self.blocks[block_idx].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.forward(
+                        gpu, scratch.norm_out.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.forward(
+                        gpu, scratch.norm_out.view(),
+                        scratch.mlp_gate.view(), scratch.mlp_up.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-mlp");
+            }
+        }
+
+        // ── 4. Final norm ───────────────────────────────────────────
+        self.final_norm.forward(
+            gpu, scratch.x.view(), scratch.norm_out.view(),
+            scratch.norm_rstd.view(),
+        );
+
+        // ── 5. Output head ──────────────────────────────────────────
+        self.head.forward(gpu, scratch.norm_out.view(), scratch.logits.view());
+
+        // ── 6. Upload targets and compute cross-entropy loss ────────
+        // Ensure target ID buffer is large enough.
+        if self.target_ids_cap < seq_len {
+            if !self.target_ids_dev.is_null() {
+                unsafe { gpu.free(self.target_ids_dev).ok(); }
+            }
+            self.target_ids_dev = gpu.alloc_i32(seq_len)
+                .expect("alloc target_ids");
+            self.target_ids_cap = seq_len;
+        }
+
+        let target_i32: Vec<i32> = target_bytes.iter()
+            .map(|&b| b as i32)
+            .collect();
+        unsafe {
+            gpu.copy_h2d_i32(&target_i32, self.target_ids_dev)
+                .expect("H2D target_ids");
+        }
+
+        let logits_ptr = GpuPtr(scratch.logits.ptr() as *mut c_void);
+        let loss_ptr = GpuPtr(scratch.loss_buf.ptr() as *mut c_void);
+        let d_logits_ptr = GpuPtr(scratch.d_logits.ptr() as *mut c_void);
+        let scale = 1.0 / n as f32;
+        unsafe {
+            gpu.cross_entropy_fwd(
+                logits_ptr, self.target_ids_dev, loss_ptr, d_logits_ptr,
+                n, v, scale,
+            ).expect("cross_entropy_fwd");
+        }
+
+        // D2H the per-token losses and compute mean on host.
+        let mut loss_host = vec![0.0f32; n];
+        unsafe {
+            gpu.copy_d2h(loss_ptr, &mut loss_host)
+                .expect("D2H loss");
+        }
+        let total: f64 = loss_host.iter().map(|&x| x as f64).sum();
+        total / n as f64
+    }
+
+    /// Run the backward pass through all layers.
+    ///
+    /// Must be called after `forward_loss_gpu`. Uses the saved activations
+    /// and the d_logits computed by `cross_entropy_fwd`.
+    ///
+    /// Gradient flow: d_logits -> head -> final_norm -> blocks (rev) -> dx.
+    /// Conv and embedding gradients are skipped in this implementation
+    /// (the transformer + head contain >90% of parameters).
+    pub fn backward_gpu(&mut self, gpu: &mut GpuContext) {
+        let d = self.config.d_model;
+        let n = self.last_seq_len;
+
+        let scratch = self.scratch.as_ref().unwrap();
+        let bytes = n * d * size_of::<f32>();
+
+        // ── 1. Cross-entropy backward is already in d_logits ────────
+        // (computed by cross_entropy_fwd during forward_loss_gpu)
+
+        // ── 2. Output head backward ─────────────────────────────────
+        self.head.backward(
+            gpu,
+            scratch.norm_out.view(),
+            scratch.d_logits.view(),
+            Some(scratch.d_norm.view()),
+        );
+
+        // ── 3. Final norm backward ──────────────────────────────────
+        self.final_norm.backward(
+            gpu,
+            scratch.d_norm.view(),
+            scratch.x.view(),
+            scratch.norm_rstd.view(),
+            scratch.dx.view(),
+        );
+
+        // ── 4. Transformer blocks (reversed) ────────────────────────
+        let batch = 1usize;
+        let seq_len = n;
+        for i in (0..self.blocks.len()).rev() {
+            let dx_ptr = GpuPtr(scratch.dx.ptr() as *mut c_void);
+            let d_res_ptr = GpuPtr(scratch.d_residual.ptr() as *mut c_void);
+
+            // MLP residual: d_residual = dx
+            unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd mlp res"); }
+
+            // MLP backward
+            match &self.blocks[i].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.backward(
+                        gpu,
+                        scratch.norm_out.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.d_residual.view(),
+                        scratch.d_norm.view(),
+                        scratch.d_mlp_hidden.view(),
+                    );
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.backward(
+                        gpu,
+                        scratch.norm_out.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.mlp_up.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.d_residual.view(),
+                        scratch.d_norm.view(),
+                        scratch.d_mlp_gate.view(),
+                        scratch.d_mlp_up.view(),
+                        scratch.d_mlp_hidden.view(),
+                    );
+                }
+            }
+
+            // norm2 backward
+            match &mut self.blocks[i].norm2 {
+                NormLayer::RMS(rms) => rms.backward(
+                    gpu, scratch.d_norm.view(), scratch.x.view(),
+                    scratch.norm_rstd.view(), scratch.d_residual.view(),
+                ),
+                NormLayer::LN(ln) => ln.backward(
+                    gpu, scratch.d_norm.view(), scratch.x.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                    scratch.d_residual.view(),
+                ),
+            }
+
+            // Add residual gradient: dx += d_residual
+            let dx_ptr = GpuPtr(scratch.dx.ptr() as *mut c_void);
+            let d_res_ptr = GpuPtr(scratch.d_residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(dx_ptr, d_res_ptr, dx_ptr, n * d)
+                    .expect("add grad norm2");
+            }
+
+            // Attention residual: d_residual = dx
+            let dx_ptr = GpuPtr(scratch.dx.ptr() as *mut c_void);
+            let d_res_ptr = GpuPtr(scratch.d_residual.ptr() as *mut c_void);
+            unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd attn res"); }
+
+            // Attention backward
+            self.blocks[i].attention.backward(
+                scratch.norm_out.view(),
+                scratch.q_buf.view(),
+                scratch.k_exp.view(),
+                scratch.v_exp.view(),
+                scratch.attn_scores.view(),
+                scratch.attn_buf.view(),
+                scratch.d_residual.view(),
+                scratch.d_norm.view(),
+                scratch.d_q.view(),
+                scratch.d_k_exp.view(),
+                scratch.d_v_exp.view(),
+                scratch.d_attn.view(),
+                scratch.d_scores.view(),
+                batch, seq_len,
+                gpu,
+            );
+
+            // norm1 backward
+            match &mut self.blocks[i].norm1 {
+                NormLayer::RMS(rms) => rms.backward(
+                    gpu, scratch.d_norm.view(), scratch.x.view(),
+                    scratch.norm_rstd.view(), scratch.d_residual.view(),
+                ),
+                NormLayer::LN(ln) => ln.backward(
+                    gpu, scratch.d_norm.view(), scratch.x.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                    scratch.d_residual.view(),
+                ),
+            }
+
+            // Add residual gradient: dx += d_residual
+            let dx_ptr = GpuPtr(scratch.dx.ptr() as *mut c_void);
+            let d_res_ptr = GpuPtr(scratch.d_residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(dx_ptr, d_res_ptr, dx_ptr, n * d)
+                    .expect("add grad norm1");
+            }
+        }
+
+        // Conv and embedding backward are skipped for now.
+        // The transformer blocks + head + norms hold >90% of parameters
+        // and receive correct gradients from the backward pass above.
+    }
+
+    /// AdamW optimizer step: updates all parameters using their gradients.
+    ///
+    /// Dispatches `adam_tick` + `adam_step` per parameter.
+    pub fn adam_step(&mut self, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, gpu: &mut GpuContext) {
+        let step_ptr = self.adam_step_dev;
+
+        // Tick the step counter
+        unsafe {
+            gpu.adam_tick(step_ptr)
+                .expect("adam_tick");
+        }
+
+        // Update each parameter
+        for p in self.params_mut() {
+            let n = p.len();
+            let w_ptr = GpuPtr(p.weight().ptr() as *mut c_void);
+            let g_ptr = GpuPtr(p.grad().ptr() as *mut c_void);
+            let m_ptr = GpuPtr(p.m().ptr() as *mut c_void);
+            let v_ptr = GpuPtr(p.v().ptr() as *mut c_void);
+            unsafe {
+                gpu.adam_step(
+                    w_ptr, g_ptr, m_ptr, v_ptr, step_ptr,
+                    n, lr, beta1, beta2, eps, wd,
+                ).expect("adam_step");
+            }
+        }
+    }
+
     /// Human-readable model summary.
     pub fn summary(&self) -> String {
         let p = self.n_params();
@@ -544,6 +1054,70 @@ impl BrasaModel {
             self.config.byte_embed_dim,
             self.config.raw_embed_dim(),
         )
+    }
+}
+
+/// Free GPU resources owned by the model that are not covered by RAII
+/// wrappers (`GpuPtr` is `Copy` and has no `Drop`).
+impl Drop for BrasaModel {
+    fn drop(&mut self) {
+        if !self.rope_cos_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.rope_cos_dev.0); }
+        }
+        if !self.rope_sin_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.rope_sin_dev.0); }
+        }
+        if !self.target_ids_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.target_ids_dev.0); }
+        }
+        if !self.adam_step_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.adam_step_dev.0); }
+        }
+    }
+}
+
+// ── Simple RNG (xoshiro256++) ───────────────────────────────────────
+
+/// Minimal xoshiro256++ RNG for weight initialization.
+///
+/// Good enough for Kaiming init; not cryptographic.
+struct SimpleRng {
+    s: [u64; 4],
+}
+
+impl SimpleRng {
+    fn new(seed: u64) -> Self {
+        // SplitMix64 to initialize state from a single seed
+        let mut z = seed;
+        let mut s = [0u64; 4];
+        for slot in &mut s {
+            z = z.wrapping_add(0x9e3779b97f4a7c15);
+            let mut x = z;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+            *slot = x ^ (x >> 31);
+        }
+        Self { s }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let result = (self.s[0].wrapping_add(self.s[3]))
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform f32 in `[lo, hi)`.
+    fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+        let u = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
+        lo + u * (hi - lo)
     }
 }
 

@@ -4,7 +4,9 @@
 //! - Standard: Linear -> GELU -> Linear
 //! - SwiGLU (LLaMA/Qwen): gate + up Linears -> SwiGLU -> down Linear
 
-use iara_hip::dispatch::GpuContext;
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::{DType, TensorView};
 
 use crate::activation::{self, Activation};
@@ -43,6 +45,13 @@ impl Mlp {
     pub fn params(&self) -> Vec<&Param> {
         let mut ps = self.fc1.params();
         ps.extend(self.fc2.params());
+        ps
+    }
+
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut ps = self.fc1.params_mut();
+        ps.extend(self.fc2.params_mut());
         ps
     }
 
@@ -145,6 +154,14 @@ impl SwigluMlp {
         ps
     }
 
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut ps = self.gate_proj.params_mut();
+        ps.extend(self.up_proj.params_mut());
+        ps.extend(self.down_proj.params_mut());
+        ps
+    }
+
     /// Forward pass: gate + up -> SwiGLU -> down.
     ///
     /// - `x`: input [N, d_model]
@@ -196,8 +213,19 @@ impl SwigluMlp {
         self.down_proj.backward(gpu, hidden, dy, Some(d_hidden));
         activation::swiglu_backward(gpu, d_hidden, gate_pre_act, up, d_gate, d_up);
         self.gate_proj.backward(gpu, x, d_gate, Some(dx));
-        // up_proj gradient: accumulates dW_up but dx already written by gate_proj.
-        // Pass None for dx to avoid overwriting.
-        self.up_proj.backward(gpu, x, d_up, None);
+        // up_proj: compute dx_up into d_gate (reused as scratch — d_gate was consumed
+        // by gate_proj.backward above). d_gate is [N, d_ff] which is >= [N, d_model],
+        // so it has enough space for the dx output.
+        self.up_proj.backward(gpu, x, d_up, Some(d_gate));
+        // dx += dx_up: accumulate the up_proj's input gradient into dx.
+        let n = x.len(); // N * d_model
+        unsafe {
+            gpu.add_f32(
+                GpuPtr(dx.ptr() as *mut c_void),
+                GpuPtr(d_gate.ptr() as *mut c_void),
+                GpuPtr(dx.ptr() as *mut c_void),
+                n,
+            ).expect("SwigluMlp::backward: dx += dx_up");
+        }
     }
 }

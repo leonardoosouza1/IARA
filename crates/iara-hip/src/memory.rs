@@ -131,7 +131,17 @@ unsafe impl<T: Sync> Sync for DeviceBuffer<T> {}
 
 impl<T: Copy> DeviceBuffer<T> {
     /// Allocate `n` uninitialised elements on the device.
+    ///
+    /// A zero-element allocation returns a buffer with a null pointer
+    /// and length 0 — no HIP call is made. This prevents undefined
+    /// behaviour from `hipMalloc(0)` on some runtimes.
     pub fn alloc(n: usize) -> Result<Self> {
+        if n == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            });
+        }
         let ptr = unsafe { hip_malloc::<T>(n)? };
         Ok(Self { ptr, len: n })
     }

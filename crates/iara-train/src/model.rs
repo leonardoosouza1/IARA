@@ -14,6 +14,7 @@ use std::mem::size_of;
 
 use iara_data::Batch;
 use iara_hip::dispatch::{GpuContext, GpuPtr};
+use iara_hip::ffi as hip_ffi;
 use iara_nn::linear::Linear;
 use iara_nn::param::Param;
 use iara_nn::transformer::{Layout, MlpBlock, NormLayer, NormType, TransformerBlock};
@@ -342,6 +343,21 @@ impl KvCache {
     }
 }
 
+impl Drop for KvCache {
+    fn drop(&mut self) {
+        for &ptr in &self.k {
+            if !ptr.is_null() {
+                unsafe { hip_ffi::hipFree(ptr.0); }
+            }
+        }
+        for &ptr in &self.v {
+            if !ptr.is_null() {
+                unsafe { hip_ffi::hipFree(ptr.0); }
+            }
+        }
+    }
+}
+
 // ── Pointer helpers ─────────────────────────────────────────────────────
 
 /// Convert an owned [`Tensor`]'s device pointer to a [`GpuPtr`] for dispatch.
@@ -405,6 +421,14 @@ pub struct TransformerModel {
     kv_scores_dev: GpuPtr,
     /// Capacity (elements) of kv_scores_dev.
     kv_scores_cap: usize,
+
+    // ── Activation checkpointing ────────────────────────────────────
+
+    /// Per-block snapshots of the hidden state `x` at the INPUT of each
+    /// transformer block, saved during forward for use by backward.
+    /// Each tensor is `[N, d_model]` where N = batch * seq_len.
+    /// Empty for inference-only models.
+    saved_block_inputs: Vec<Tensor>,
 }
 
 impl TransformerModel {
@@ -484,6 +508,22 @@ impl TransformerModel {
         // Scratch buffers for the maximum micro-batch.
         let bufs = ModelBuffers::alloc(batch_size, seq_len, &layout, dtype);
 
+        // Activation checkpointing: one [N, d_model] snapshot per block to hold
+        // the hidden state at the block's input. Only needed for training.
+        let saved_block_inputs = if inference_only {
+            Vec::new()
+        } else {
+            let n = batch_size * seq_len;
+            let d = layout.d_model;
+            (0..blocks.len())
+                .map(|i| {
+                    Tensor::zeros(&[n, d], dtype).unwrap_or_else(|e| {
+                        panic!("saved_block_inputs[{i}] alloc [{n},{d}]: {e}")
+                    })
+                })
+                .collect()
+        };
+
         Self {
             tok_embed,
             pos_embed,
@@ -503,6 +543,7 @@ impl TransformerModel {
             kv_cache: None,
             kv_scores_dev: GpuPtr::null(),
             kv_scores_cap: 0,
+            saved_block_inputs,
         }
     }
 
@@ -598,6 +639,15 @@ impl TransformerModel {
 
         // ── 4. Transformer block stack ───────────────────────────────
         for i in 0..self.blocks.len() {
+            // Activation checkpointing: snapshot x (block input) for backward.
+            if !self.saved_block_inputs.is_empty() {
+                let dst = gpu_ptr_of(&self.saved_block_inputs[i]);
+                let src = gpu_ptr_of(&self.bufs.x);
+                unsafe {
+                    gpu.copy_d2d(src, dst, n * d * size_of::<f32>())
+                        .expect("save block input for activation checkpoint");
+                }
+            }
             self.forward_block_gpu(i, b, t, n, d, gpu);
         }
 
@@ -1236,6 +1286,16 @@ impl TransformerModel {
     }
 
     /// Backward through one transformer block (reverse of forward_block).
+    ///
+    /// Uses **activation checkpointing**: instead of storing all intermediate
+    /// activations per block during forward, we save only the block input `x`
+    /// and recompute the forward pass here to restore the scratch buffers.
+    ///
+    /// Two-phase recompute:
+    /// 1. Full block forward (restores norm2 output, MLP buffers, attention
+    ///    buffers, and `residual` = post-attn x for norm2 backward).
+    /// 2. norm1-only recompute after norm2/MLP backward (restores norm1 output
+    ///    and norm1 stats for attention + norm1 backward).
     fn backward_block_gpu(
         &mut self,
         block_idx: usize,
@@ -1248,6 +1308,28 @@ impl TransformerModel {
         let dx_ptr = gpu_ptr_of(&self.bufs.dx);
         let d_res_ptr = gpu_ptr_of(&self.bufs.d_residual);
         let bytes = n * d * size_of::<f32>();
+
+        // ═══ Phase 1: Recompute full block forward ══════════════════
+        // Restore x = saved block input, then run forward to fill all
+        // scratch buffers with this block's activations.
+        {
+            let saved_ptr = gpu_ptr_of(&self.saved_block_inputs[block_idx]);
+            let x_ptr_buf = gpu_ptr_of(&self.bufs.x);
+            unsafe {
+                gpu.copy_d2d(saved_ptr, x_ptr_buf, bytes)
+                    .expect("restore block input for activation checkpoint");
+            }
+        }
+        self.forward_block_gpu(block_idx, batch, seq_len, n, d, gpu);
+        // After forward_block_gpu:
+        //   norm_out      = norm2 output (MLP input)              ✓
+        //   mlp_*         = MLP activations                       ✓
+        //   q_buf, k_exp, v_exp, attn_scores, attn_buf = attn    ✓
+        //   residual      = post-attention x (norm2 input)        ✓
+        //   norm_mean/rstd = norm2 stats                          ✓
+        //   x             = block output (NOT what we need later)
+        //   norm1 output  = overwritten by norm2 in norm_out      ✗
+        //   norm1 stats   = overwritten by norm2                  ✗
 
         // ── MLP residual backward: d_residual = dx (gradient splits) ─
         unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd mlp res"); }
@@ -1282,9 +1364,12 @@ impl TransformerModel {
         }
 
         // ── norm2 backward ───────────────────────────────────────────
+        // Use `residual` as x (the post-attention hidden state that was
+        // the input to norm2), NOT `self.bufs.x` which now holds the
+        // block output after the recompute.
         {
             let dy = self.bufs.d_norm.view();
-            let x_bwd = self.bufs.x.view();
+            let x_bwd = self.bufs.residual.view(); // norm2 input = post-attn x
             let dx_norm = self.bufs.d_residual.view();
             let mean_view = self.bufs.norm_mean.view();
             let rstd_view = self.bufs.norm_rstd.view();
@@ -1303,9 +1388,34 @@ impl TransformerModel {
         // ── Attention backward: d_residual = dx (gradient splits) ────
         unsafe { gpu.copy_d2d(dx_ptr, d_res_ptr, bytes).expect("D2D bwd attn res"); }
 
+        // ═══ Phase 2: Recompute norm1 only ══════════════════════════
+        // Restore x = saved block input and run only norm1.forward to
+        // get norm1 output (into norm_out) and norm1 stats (into
+        // norm_mean/rstd). Attention buffers from Phase 1 are still valid.
+        {
+            let saved_ptr = gpu_ptr_of(&self.saved_block_inputs[block_idx]);
+            let x_ptr_buf = gpu_ptr_of(&self.bufs.x);
+            unsafe {
+                gpu.copy_d2d(saved_ptr, x_ptr_buf, bytes)
+                    .expect("restore block input for norm1 recompute");
+            }
+        }
+        {
+            let x_view = self.bufs.x.view();
+            let norm_out = self.bufs.norm_out.view();
+            let mean_view = self.bufs.norm_mean.view();
+            let rstd_view = self.bufs.norm_rstd.view();
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.forward(gpu, x_view, norm_out, mean_view, rstd_view),
+                NormLayer::RMS(rms) => rms.forward(gpu, x_view, norm_out, rstd_view),
+            }
+        }
+        // Now: norm_out = norm1 output, norm_mean/rstd = norm1 stats,
+        //       x = block input (just restored), attention buffers = valid.
+
         self.blocks[block_idx].attention.backward(
-            self.bufs.norm_out.view(),  // x (input to attention)
-            self.bufs.q_buf.view(),     // saved Q
+            self.bufs.norm_out.view(),  // x (input to attention) = norm1 output
+            self.bufs.q_buf.view(),     // saved Q (from Phase 1 recompute)
             self.bufs.k_exp.view(),     // saved K expanded
             self.bufs.v_exp.view(),     // saved V expanded
             self.bufs.attn_scores.view(),
@@ -1323,9 +1433,10 @@ impl TransformerModel {
         );
 
         // ── norm1 backward ───────────────────────────────────────────
+        // x = block input (restored above), norm stats = norm1 stats.
         {
             let dy = self.bufs.d_norm.view();
-            let x_bwd = self.bufs.x.view();
+            let x_bwd = self.bufs.x.view(); // block input (just restored)
             let dx_norm = self.bufs.d_residual.view();
             let mean_view = self.bufs.norm_mean.view();
             let rstd_view = self.bufs.norm_rstd.view();
@@ -1812,5 +1923,31 @@ impl TransformerModel {
             }
         }
         loaded
+    }
+}
+
+/// Free GPU resources owned by the model that are not covered by RAII
+/// wrappers (`GpuPtr` is `Copy` and has no `Drop`).
+impl Drop for TransformerModel {
+    fn drop(&mut self) {
+        // RoPE caches.
+        if !self.rope_cos_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.rope_cos_dev.0); }
+        }
+        if !self.rope_sin_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.rope_sin_dev.0); }
+        }
+        // Batch ID buffers.
+        if !self.input_ids_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.input_ids_dev.0); }
+        }
+        if !self.target_ids_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.target_ids_dev.0); }
+        }
+        // KV-cached attention score buffer.
+        if !self.kv_scores_dev.is_null() {
+            unsafe { hip_ffi::hipFree(self.kv_scores_dev.0); }
+        }
+        // KvCache is freed by its own Drop impl.
     }
 }

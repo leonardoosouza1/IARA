@@ -18,40 +18,76 @@ pub fn run(args: &BrasaArgs) {
 // ── Train ────────────────────────────────────────────────────────────────────
 
 fn run_train(args: &BrasaTrainArgs) {
-    let config = resolve_config(args);
+    let model_config = resolve_config(args);
 
     println!("╔═══════════════════════════════════════════════════╗");
     println!("║          BRASA — Byte-Raw Adaptive Sequence       ║");
     println!("╚═══════════════════════════════════════════════════╝");
     println!();
 
-    let model = BrasaModel::new(config.clone());
-    println!("{}", model.summary());
-    println!();
-
-    if let Some(ref data_path) = args.data {
-        match std::fs::metadata(data_path) {
-            Ok(m) => {
-                let size_mb = m.len() as f64 / (1024.0 * 1024.0);
-                println!("data: {} ({:.1} MB, {} bytes)", data_path, size_mb, m.len());
-            }
-            Err(e) => {
-                eprintln!("error: cannot read data file '{data_path}': {e}");
-                std::process::exit(1);
-            }
+    let data_path = match &args.data {
+        Some(p) => p.clone(),
+        None => {
+            eprintln!("error: --data <path> is required");
+            std::process::exit(1);
         }
-    } else {
-        println!("warning: no --data specified");
+    };
+
+    match std::fs::metadata(&data_path) {
+        Ok(m) => {
+            let size_mb = m.len() as f64 / (1024.0 * 1024.0);
+            println!("data: {} ({:.1} MB, {} bytes)", data_path, size_mb, m.len());
+        }
+        Err(e) => {
+            eprintln!("error: cannot read data file '{data_path}': {e}");
+            std::process::exit(1);
+        }
     }
 
-    if let Some(ref out) = args.output {
-        println!("output: {out}");
-    }
+    let ckpt_dir = args.output.clone()
+        .unwrap_or_else(|| "/media/llm-data/models/brasa-ckpt".to_string());
 
+    let train_config = iara_brasa::BrasaTrainConfig {
+        model: model_config,
+        data_path: std::path::PathBuf::from(&data_path),
+        batch_size: 1,
+        epochs: 5,
+        lr: 1e-3,
+        lr_min: 1e-5,
+        warmup_steps: 10,
+        weight_decay: 0.01,
+        log_every: 1,
+        ckpt_every: 0,
+        ckpt_dir: std::path::PathBuf::from(&ckpt_dir),
+        max_grad_norm: 1.0,
+        grad_accum_steps: 1,
+    };
+
+    let mut trainer = iara_brasa::BrasaTrainer::new(train_config);
+
+    // Initialize GPU context
+    let mut gpu = iara_hip::dispatch::GpuContext::new(
+        0,
+        iara_kernels::MODULES,
+        iara_kernels::WAVE_SIZE,
+    ).unwrap_or_else(|e| {
+        eprintln!("error: cannot initialize GPU: {e}");
+        std::process::exit(1);
+    });
+
+    println!("GPU: device {} (wave size {})", gpu.device_id(), gpu.wave_size());
     println!();
-    eprintln!("error: BRASA training loop not yet implemented");
-    eprintln!("       (model + params work; forward/backward dispatch pending)");
-    std::process::exit(1);
+
+    match trainer.train(&mut gpu) {
+        Ok(metrics) => {
+            println!();
+            println!("final bpb: {:.4}", metrics.bpb);
+        }
+        Err(e) => {
+            eprintln!("error: training failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn resolve_config(args: &BrasaTrainArgs) -> BrasaConfig {

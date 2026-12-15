@@ -588,19 +588,33 @@ impl Trainer {
 
 /// Build `iara_optim::adam::Param` values from `iara_nn::param::Param` values.
 ///
-/// In the real implementation these would share GPU memory (the OptimParam's
-/// `w` and `g` fields would point to the same device buffers as the NnParam's
-/// `weight` and `grad`). For now, we create separate zero-filled tensors to
-/// satisfy the type system until shared-ownership device buffers are
-/// implemented in iara-tensor.
+/// Each `OptimParam.w` and `OptimParam.g` alias the same GPU memory as the
+/// corresponding `NnParam.weight()` and `NnParam.grad()`. We use
+/// `Tensor::from_pool_ptr` (which sets `TensorBacking::Pooled`, meaning the
+/// tensor does NOT free on drop) to create non-owning views into the model's
+/// existing device buffers. This ensures the optimizer reads and writes the
+/// model's actual weights and gradients.
 fn build_optim_params(nn_params: &[NnParam]) -> Vec<OptimParam> {
     nn_params
         .iter()
         .map(|p| {
-            let w = iara_tensor::Tensor::zeros(p.shape(), p.dtype())
-                .unwrap_or_else(|e| panic!("build_optim_params: w alloc for {}: {e}", p.name()));
-            let g = iara_tensor::Tensor::zeros(p.shape(), p.dtype())
-                .unwrap_or_else(|e| panic!("build_optim_params: g alloc for {}: {e}", p.name()));
+            // SAFETY: p.weight() and p.grad() outlive the OptimParam because both
+            // live in Trainer.nn_params (same struct). from_pool_ptr creates a
+            // non-owning (Pooled) tensor that will not free the memory on drop.
+            let w = unsafe {
+                iara_tensor::Tensor::from_pool_ptr(
+                    p.weight().ptr(),
+                    p.shape().to_vec(),
+                    p.dtype(),
+                )
+            };
+            let g = unsafe {
+                iara_tensor::Tensor::from_pool_ptr(
+                    p.grad().ptr(),
+                    p.shape().to_vec(),
+                    p.dtype(),
+                )
+            };
             OptimParam { w, g }
         })
         .collect()

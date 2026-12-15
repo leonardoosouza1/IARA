@@ -51,6 +51,11 @@ impl LayerNorm {
         vec![&self.weight, &self.bias]
     }
 
+    /// Collect mutable references to trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        vec![&mut self.weight, &mut self.bias]
+    }
+
     /// Forward pass: y = gain * (x - mean) / sqrt(var + eps) + bias.
     ///
     /// - `x`: input [N, d_model]
@@ -140,6 +145,11 @@ impl RmsNorm {
         vec![&self.weight]
     }
 
+    /// Collect mutable references to trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        vec![&mut self.weight]
+    }
+
     /// Forward pass: y = weight * x / rms(x).
     ///
     /// - `x`: input [N, d_model]
@@ -182,6 +192,16 @@ impl RmsNorm {
                 vptr(dy), vptr(x), pptr(&self.weight), vptr(rstd),
                 vptr(dx), rows, d, false,
             ).expect("RmsNorm::backward: dx");
+            // Accumulate weight (gain) gradient. RMSNorm has no mean and no bias,
+            // so pass null pointers — the kernel handles this case.
+            gpu.norm_bwd_gb(
+                vptr(dy), vptr(x),
+                GpuPtr::null(), // no mean for RMSNorm
+                vptr(rstd),
+                gptr(&self.weight),
+                GpuPtr::null(), // no bias for RMSNorm
+                rows, d,
+            ).expect("RmsNorm::backward: dweight");
         }
     }
 }

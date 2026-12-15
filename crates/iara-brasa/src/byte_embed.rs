@@ -80,6 +80,13 @@ impl ByteEmbed {
         p
     }
 
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut p: Vec<&mut Param> = vec![&mut self.embed_table, &mut self.pos_embed];
+        p.extend(self.proj.params_mut());
+        p
+    }
+
     /// Number of trainable parameters.
     pub fn n_params(&self) -> usize {
         let embed = BrasaConfig::VOCAB_SIZE * self.byte_embed_dim;

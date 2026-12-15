@@ -98,6 +98,14 @@ impl MlpBlock {
             MlpBlock::Swiglu(m) => m.params(),
         }
     }
+
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        match self {
+            MlpBlock::Standard(m) => m.params_mut(),
+            MlpBlock::Swiglu(m) => m.params_mut(),
+        }
+    }
 }
 
 /// Pre-norm normalization layer (either LayerNorm or RMSNorm).
@@ -114,6 +122,14 @@ impl NormLayer {
         match self {
             NormLayer::LN(ln) => ln.params(),
             NormLayer::RMS(rms) => rms.params(),
+        }
+    }
+
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        match self {
+            NormLayer::LN(ln) => ln.params_mut(),
+            NormLayer::RMS(rms) => rms.params_mut(),
         }
     }
 }
@@ -231,6 +247,15 @@ impl TransformerBlock {
         ps.extend(self.attention.params());
         ps.extend(self.norm2.params());
         ps.extend(self.mlp.params());
+        ps
+    }
+
+    /// Collect mutable references to all trainable parameters.
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut ps = self.norm1.params_mut();
+        ps.extend(self.attention.params_mut());
+        ps.extend(self.norm2.params_mut());
+        ps.extend(self.mlp.params_mut());
         ps
     }
 

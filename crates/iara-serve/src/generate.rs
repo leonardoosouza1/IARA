@@ -443,4 +443,160 @@ mod tests {
         let result_b = generate(&mut model_b, &[0], &config);
         assert_eq!(result_a, result_b, "same seed must produce same output");
     }
+
+    // ── Speculative decoding tests ────────────────────────────────────────
+
+    /// Mock model supporting speculative (early-exit) decoding.
+    /// The "draft" (early-exit) and "full" models agree perfectly —
+    /// acceptance rate should be 100%.
+    struct SpecConstantModel {
+        cache_len: usize,
+    }
+
+    impl ForwardPass for SpecConstantModel {
+        fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+            self.cache_len = tokens.len();
+            let mut logits = vec![0.0f32; 10];
+            logits[3] = 100.0;
+            logits
+        }
+        fn vocab_size(&self) -> usize { 10 }
+        fn reset(&mut self) { self.cache_len = 0; }
+    }
+
+    impl SpeculativeForwardPass for SpecConstantModel {
+        fn forward_early_exit(&mut self, tokens: &[u32], _n_layers: usize) -> Vec<f32> {
+            self.cache_len = tokens.len();
+            let mut logits = vec![0.0f32; 10];
+            logits[3] = 100.0; // draft agrees with full
+            logits
+        }
+        fn forward_validate(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
+            let old = self.cache_len;
+            let new_count = tokens.len() - old;
+            self.cache_len = tokens.len();
+            (0..new_count).map(|_| {
+                let mut logits = vec![0.0f32; 10];
+                logits[3] = 100.0;
+                logits
+            }).collect()
+        }
+        fn rewind_cache(&mut self, len: usize) { self.cache_len = len; }
+        fn cache_len(&self) -> usize { self.cache_len }
+        fn n_layers(&self) -> usize { 24 }
+    }
+
+    #[test]
+    fn speculative_matches_normal_greedy() {
+        // With temperature=0 (greedy), speculative and normal must produce
+        // the same token values. Speculative may generate 1 bonus token per
+        // round when all drafts are accepted, so we compare the shared prefix.
+        let config = GenerateConfig {
+            max_tokens: 10,
+            temperature: 0.0,
+            ..Default::default()
+        };
+
+        let mut normal_model = ConstantModel;
+        let normal_result = generate(&mut normal_model, &[1, 2], &config);
+
+        let mut spec_model = SpecConstantModel { cache_len: 0 };
+        let spec_result = generate_speculative(
+            &mut spec_model, &[1, 2], &config, 4, 6,
+        );
+
+        // Speculative may overshoot by 1 bonus token per all-accepted round.
+        assert!(
+            spec_result.tokens.len() >= normal_result.len(),
+            "speculative should generate at least as many tokens as normal"
+        );
+        // The first max_tokens tokens must match.
+        let prefix = &spec_result.tokens[..normal_result.len()];
+        assert_eq!(
+            normal_result, prefix,
+            "speculative greedy must match normal greedy on shared prefix"
+        );
+        // With a constant model, all drafts should be accepted.
+        assert!(spec_result.total_accepted > 0, "should accept drafts");
+    }
+
+    #[test]
+    fn speculative_acceptance_stats() {
+        let mut model = SpecConstantModel { cache_len: 0 };
+        let config = GenerateConfig {
+            max_tokens: 20,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let result = generate_speculative(&mut model, &[1], &config, 4, 6);
+
+        // Speculative may overshoot by 1 bonus token per all-accepted round.
+        assert!(
+            result.tokens.len() >= 20,
+            "should generate at least max_tokens (got {})", result.tokens.len(),
+        );
+        // Perfect agreement: acceptance rate should be 100%.
+        assert_eq!(
+            result.total_accepted, result.total_drafted,
+            "constant model should have 100% acceptance"
+        );
+    }
+
+    #[test]
+    fn speculative_with_rejection() {
+        /// Model where draft (early-exit) always predicts token 5,
+        /// but the full model always predicts token 3.
+        /// Every draft should be rejected.
+        struct DisagreeModel {
+            cache_len: usize,
+        }
+
+        impl ForwardPass for DisagreeModel {
+            fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+                self.cache_len = tokens.len();
+                let mut logits = vec![0.0f32; 10];
+                logits[3] = 100.0;
+                logits
+            }
+            fn vocab_size(&self) -> usize { 10 }
+            fn reset(&mut self) { self.cache_len = 0; }
+        }
+
+        impl SpeculativeForwardPass for DisagreeModel {
+            fn forward_early_exit(&mut self, tokens: &[u32], _n_layers: usize) -> Vec<f32> {
+                self.cache_len = tokens.len();
+                let mut logits = vec![0.0f32; 10];
+                logits[5] = 100.0; // draft picks token 5
+                logits
+            }
+            fn forward_validate(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
+                let old = self.cache_len;
+                let new_count = tokens.len() - old;
+                self.cache_len = tokens.len();
+                (0..new_count).map(|_| {
+                    let mut logits = vec![0.0f32; 10];
+                    logits[3] = 100.0; // full picks token 3
+                    logits
+                }).collect()
+            }
+            fn rewind_cache(&mut self, len: usize) { self.cache_len = len; }
+            fn cache_len(&self) -> usize { self.cache_len }
+            fn n_layers(&self) -> usize { 24 }
+        }
+
+        let mut model = DisagreeModel { cache_len: 0 };
+        let config = GenerateConfig {
+            max_tokens: 5,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let result = generate_speculative(&mut model, &[1], &config, 4, 6);
+
+        // Output should still be all token 3 (from the full model).
+        assert!(result.tokens.iter().all(|&t| t == 3),
+                "rejected drafts should use full model's token");
+        // Zero acceptance because draft and full disagree.
+        assert_eq!(result.total_accepted, 0, "should have 0 acceptance");
+        assert!(result.total_drafted > 0, "should have drafted tokens");
+    }
 }
