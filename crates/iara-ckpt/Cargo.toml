@@ -8,3 +8,4 @@ repository.workspace = true
 
 [dependencies]
 iara-tensor = { path = "../iara-tensor" }
+libc = "0.2"
