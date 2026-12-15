@@ -812,13 +812,16 @@ impl GpuContext {
         temperature: f32,
     ) -> Result<()> {
         // Kernel signature: (const float* logits, float* probs, int V, float temperature)
+        // Single block of 256 threads cooperating on one row.
+        let block = 256u32;
+        let smem = (block / self.wave_size * 4) as usize; // scratch for block reductions
         let mut args = Args::new()
             .ptr(logits.0 as *const f32)
             .ptr_mut(probs.0 as *mut f32)
             .dim(vocab)
             .f32(temperature);
         unsafe {
-            self.launch_kernel("loss", "softmax_row_f32", (1, 1, 1), (1, 1, 1), 0, &mut args)
+            self.launch_kernel("loss", "softmax_row_f32", (1, 1, 1), (block, 1, 1), smem, &mut args)
         }
     }
 

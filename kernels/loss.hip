@@ -85,19 +85,36 @@ extern "C" __global__ void softmax_ce_f32(const float* __restrict__ logits,
 }
 
 // ---- Softmax of a single row (for generation / sampling) ----
-// probs = softmax(logits / temperature). Single-threaded (one row at a time).
+// probs = softmax(logits / temperature). Single block, all threads cooperate.
+// Handles arbitrary V (including V=151936 for Qwen vocab).
+// Three passes: (1) parallel max, (2) parallel exp+sum, (3) parallel normalize.
 extern "C" __global__ void softmax_row_f32(const float* __restrict__ logits,
                                            float* __restrict__ probs, int V, float temperature) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    float mx = logits[0] / temperature;
-    for (int v = 1; v < V; v++) mx = fmaxf(mx, logits[v] / temperature);
-    float s = 0.f;
-    for (int v = 0; v < V; v++) {
-        float e = expf(logits[v] / temperature - mx);
-        probs[v] = e;
-        s += e;
+    __shared__ float sh[32]; // block_max/block_sum scratch
+
+    float inv_t = 1.f / temperature;
+
+    // Pass 1: parallel max
+    float local_max = -INFINITY;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        local_max = fmaxf(local_max, logits[v] * inv_t);
     }
-    for (int v = 0; v < V; v++) probs[v] /= s;
+    float mx = block_max_f32(local_max, sh);
+
+    // Pass 2: parallel exp + sum
+    float local_sum = 0.f;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        float e = expf(logits[v] * inv_t - mx);
+        probs[v] = e;
+        local_sum += e;
+    }
+    float total = block_sum_f32(local_sum, sh);
+
+    // Pass 3: parallel normalize
+    float inv_total = 1.f / total;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        probs[v] *= inv_total;
+    }
 }
 
 // ---- One-hot encoding ----
