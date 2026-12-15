@@ -180,3 +180,80 @@ extern "C" __global__ void attn_bwd_dk_f32(const float* dS, const float* Q, floa
         dK[x] = s;
     }
 }
+
+// ============================================================================
+// KV-cached attention kernels (supports different Q/KV sequence lengths + GQA)
+// ============================================================================
+//
+// Q  layout: [B, q_len, n_heads * d_head]    — full head space
+// K  layout: [B, kv_len, n_kv_heads * d_head] — KV head space (NOT expanded)
+// V  layout: [B, kv_len, n_kv_heads * d_head] — KV head space (NOT expanded)
+// A  layout: [B, n_heads, q_len, kv_len]      — attention weights
+// O  layout: [B, q_len, n_heads * d_head]     — output
+//
+// GQA mapping: Q head h uses KV head (h * n_kv_heads / n_heads).
+// Causal: Q position q_pos in the full sequence is (kv_len - q_len + q_pos),
+//         so it attends to K positions 0..(kv_len - q_len + q_pos) inclusive.
+
+// ---- KV-cached scores + causal softmax, one thread per (b, h, q_pos) ----
+extern "C" __global__ void attn_scores_kv_f32(
+    const float* Q, const float* K, float* A,
+    int B, int q_len, int kv_len, int dh,
+    int n_heads, int n_kv_heads, float scale)
+{
+    GS_LOOP(idx, B * n_heads * q_len) {
+        int b    = idx / (n_heads * q_len);
+        int h    = (idx / q_len) % n_heads;
+        int qpos = idx % q_len;
+
+        int h_kv = h * n_kv_heads / n_heads;
+        int full_pos = kv_len - q_len + qpos;
+
+        const float* q = Q + ((size_t)b * q_len + qpos) * (n_heads * dh) + h * dh;
+        float* Ar = A + (size_t)idx * kv_len;
+
+        float mx = -INFINITY;
+        for (int j = 0; j <= full_pos; j++) {
+            const float* k = K + ((size_t)b * kv_len + j) * (n_kv_heads * dh) + h_kv * dh;
+            float s = 0.f;
+            for (int c = 0; c < dh; c++) s += q[c] * k[c];
+            s *= scale;
+            Ar[j] = s;
+            mx = fmaxf(mx, s);
+        }
+        float sum = 0.f;
+        for (int j = 0; j <= full_pos; j++) {
+            float e = expf(Ar[j] - mx);
+            Ar[j] = e;
+            sum += e;
+        }
+        for (int j = 0; j <= full_pos; j++) Ar[j] /= sum;
+        for (int j = full_pos + 1; j < kv_len; j++) Ar[j] = 0.f;
+    }
+}
+
+// ---- KV-cached A * V product (GQA-aware) ----
+// O[b, qpos, h*dh + c] = sum_j A[b, h, qpos, j] * V[b, j, h_kv*dh + c]
+extern "C" __global__ void attn_av_kv_f32(
+    const float* A, const float* V, float* O,
+    int B, int q_len, int kv_len, int dh,
+    int n_heads, int n_kv_heads)
+{
+    int d_out = n_heads * dh;
+    GS_LOOP(i, B * q_len * d_out) {
+        int b    = i / (q_len * d_out);
+        int qpos = (i / d_out) % q_len;
+        int c    = i % d_out;
+        int h    = c / dh;
+        int c_in = c % dh;
+        int h_kv = h * n_kv_heads / n_heads;
+
+        int full_pos = kv_len - q_len + qpos;
+        const float* Ar = A + (((size_t)b * n_heads + h) * q_len + qpos) * kv_len;
+
+        float s = 0.f;
+        for (int j = 0; j <= full_pos; j++)
+            s += Ar[j] * V[((size_t)b * kv_len + j) * (n_kv_heads * dh) + h_kv * dh + c_in];
+        O[i] = s;
+    }
+}

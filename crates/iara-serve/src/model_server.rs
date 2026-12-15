@@ -192,6 +192,10 @@ impl ModelServer {
         model.init_rope_cache(rope_base, &mut gpu);
         eprintln!("[iara-serve] RoPE cache initialized (base={rope_base})");
 
+        // Initialize KV cache (cap at 2048 for now — fits in <50 MB).
+        let kv_max_seq = 2048.min(layout.max_seq_len);
+        model.init_kv_cache(kv_max_seq, &mut gpu);
+
         Ok(GpuInferenceState { model, gpu })
     }
 
@@ -285,14 +289,16 @@ struct GpuForwardPass<'a> {
 
 impl ForwardPass for GpuForwardPass<'_> {
     fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
-        self.model.forward_inference(tokens, self.gpu)
+        self.model.forward_inference_cached(tokens, self.gpu)
     }
 
     fn vocab_size(&self) -> usize {
         self.model.layout().vocab_size
     }
 
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.model.reset_kv_cache();
+    }
 }
 
 /// Host-side forward pass using loaded weights.

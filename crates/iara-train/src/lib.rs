@@ -32,5 +32,5 @@ pub use init::{
     ParamKind, ParamSpec,
 };
 pub use metrics::Metrics;
-pub use model::{ModelBuffers, TransformerModel};
+pub use model::{KvCache, ModelBuffers, TransformerModel};
 pub use trainer::{TrainError, TrainResult, Trainer};

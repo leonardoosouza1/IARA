@@ -173,6 +173,54 @@ impl ModelBuffers {
     }
 }
 
+// ── KV cache ───────────────────────────────────────────────────────────
+
+/// Per-layer KV cache for autoregressive decoding.
+///
+/// Stores K and V in KV-head space (n_kv_heads * d_head), NOT expanded for
+/// GQA. Expansion happens inside the attention kernel at query time.
+///
+/// Layout per tensor: `[max_seq, n_kv_heads * d_head]` on GPU.
+pub struct KvCache {
+    /// K cache for each layer (GPU allocation).
+    k: Vec<GpuPtr>,
+    /// V cache for each layer (GPU allocation).
+    v: Vec<GpuPtr>,
+    /// Number of tokens currently cached (monotonically increases).
+    pub current_len: usize,
+    /// Maximum sequence length this cache supports.
+    max_seq: usize,
+    /// KV dimension: n_kv_heads * d_head.
+    kv_dim: usize,
+    /// Number of layers.
+    n_layers: usize,
+}
+
+impl KvCache {
+    /// Allocate KV cache for all layers.
+    pub fn new(n_layers: usize, max_seq: usize, n_kv_heads: usize, d_head: usize, gpu: &mut GpuContext) -> Self {
+        let kv_dim = n_kv_heads * d_head;
+        let elems = max_seq * kv_dim;
+        let mut k = Vec::with_capacity(n_layers);
+        let mut v = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            k.push(gpu.alloc_f32(elems).expect("KvCache: alloc K"));
+            v.push(gpu.alloc_f32(elems).expect("KvCache: alloc V"));
+        }
+        Self { k, v, current_len: 0, max_seq, kv_dim, n_layers }
+    }
+
+    /// Reset cache (new generation).
+    pub fn reset(&mut self) {
+        self.current_len = 0;
+    }
+
+    /// VRAM used by this cache (bytes).
+    pub fn vram_bytes(&self) -> usize {
+        2 * self.n_layers * self.max_seq * self.kv_dim * size_of::<f32>()
+    }
+}
+
 // ── Pointer helpers ─────────────────────────────────────────────────────
 
 /// Convert an owned [`Tensor`]'s device pointer to a [`GpuPtr`] for dispatch.
@@ -229,6 +277,13 @@ pub struct TransformerModel {
     rope_cos_dev: GpuPtr,
     /// GPU device pointer for RoPE sine cache: `[max_seq_len, d_head/2]`.
     rope_sin_dev: GpuPtr,
+    /// KV cache for autoregressive decoding (lazily initialized).
+    kv_cache: Option<KvCache>,
+    /// GPU allocation for KV-cached attention scores: `[n_heads, kv_max_seq]`.
+    /// Lazily allocated when KV cache is used.
+    kv_scores_dev: GpuPtr,
+    /// Capacity (elements) of kv_scores_dev.
+    kv_scores_cap: usize,
 }
 
 impl TransformerModel {
@@ -324,6 +379,9 @@ impl TransformerModel {
             infer_bufs: None,
             rope_cos_dev: GpuPtr::null(),
             rope_sin_dev: GpuPtr::null(),
+            kv_cache: None,
+            kv_scores_dev: GpuPtr::null(),
+            kv_scores_cap: 0,
         }
     }
 
@@ -593,6 +651,249 @@ impl TransformerModel {
         // D2H the last token's logits.
         let last_offset = (n - 1) * v;
         let mut logits_host = vec![0.0f32; n * v];
+        let logits_ptr = gpu_ptr_of(&ibufs.logits);
+        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
+        let logits_slice = &logits_host[last_offset..last_offset + v];
+
+        logits_slice.to_vec()
+    }
+
+    /// Initialize KV cache for autoregressive decoding.
+    ///
+    /// Must be called before `forward_inference_cached`. Allocates GPU memory
+    /// for K/V tensors across all layers. For Qwen2.5-0.5B with max_seq=2048:
+    /// 2 * 24 * 2048 * 128 * 4 bytes = 48 MB.
+    pub fn init_kv_cache(&mut self, max_seq: usize, gpu: &mut GpuContext) {
+        let d_head = self.layout.d_head();
+        let cache = KvCache::new(
+            self.blocks.len(),
+            max_seq,
+            self.layout.n_kv_heads,
+            d_head,
+            gpu,
+        );
+        eprintln!(
+            "[iara-train] KV cache initialized: {} layers, max_seq={}, {:.1} MB VRAM",
+            self.blocks.len(), max_seq,
+            cache.vram_bytes() as f64 / (1024.0 * 1024.0),
+        );
+        self.kv_cache = Some(cache);
+    }
+
+    /// Reset KV cache for a new generation sequence.
+    pub fn reset_kv_cache(&mut self) {
+        if let Some(ref mut cache) = self.kv_cache {
+            cache.reset();
+        }
+    }
+
+    /// Cached forward inference: only process new tokens, reuse KV from previous steps.
+    ///
+    /// **Prefill** (cache empty): processes all tokens, fills KV cache.
+    /// **Decode** (cache has content): processes only new tokens (usually 1).
+    ///
+    /// Returns logits for the **last** new token only.
+    pub fn forward_inference_cached(
+        &mut self,
+        all_tokens: &[u32],
+        gpu: &mut GpuContext,
+    ) -> Vec<f32> {
+        let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
+        let cache_len = cache.current_len;
+        let total_len = all_tokens.len();
+        let new_len = total_len - cache_len;
+        assert!(new_len >= 1, "no new tokens");
+        assert!(total_len <= cache.max_seq, "sequence exceeds KV cache max_seq");
+
+        let new_tokens = &all_tokens[cache_len..];
+
+        let b = 1usize;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+        let d_head = self.layout.d_head();
+        let n_heads = self.layout.n_heads;
+        let n_kv_heads = self.layout.n_kv_heads;
+        let kv_dim = n_kv_heads * d_head;
+        let kv_len = total_len; // after appending new K/V
+
+        // (Re)allocate inference buffers for the new_len tokens.
+        let need_realloc = match &self.infer_bufs {
+            Some((_, alloc_t)) => new_len > *alloc_t,
+            None => true,
+        };
+        if need_realloc {
+            let new_bufs = ModelBuffers::alloc(b, new_len, &self.layout, DType::F32);
+            self.infer_bufs = Some((new_bufs, new_len));
+        }
+
+        // Upload only the new token IDs.
+        self.ensure_id_buffers(new_len, gpu);
+        let ids_i32: Vec<i32> = new_tokens.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+        }
+
+        // Token embedding (only new tokens).
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let x_ptr = gpu_ptr_of(&ibufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+                .expect("embed_fwd");
+        }
+
+        // Transformer block stack with KV caching.
+        for block_idx in 0..self.blocks.len() {
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let n_new = b * new_len;
+
+            // norm1
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+            }
+
+            // Save residual
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
+
+            // Q/K/V projections (only for new tokens)
+            self.blocks[block_idx].attention.q_proj.forward(gpu, ibufs.norm_out.view(), ibufs.q_buf.view());
+            self.blocks[block_idx].attention.k_proj.forward(gpu, ibufs.norm_out.view(), ibufs.k_buf.view());
+            self.blocks[block_idx].attention.v_proj.forward(gpu, ibufs.norm_out.view(), ibufs.v_buf.view());
+
+            // Apply RoPE with position offset = cache_len
+            let cos_offset = GpuPtr(unsafe {
+                (self.rope_cos_dev.0 as *mut f32).add(cache_len * d_head / 2) as *mut c_void
+            });
+            let sin_offset = GpuPtr(unsafe {
+                (self.rope_sin_dev.0 as *mut f32).add(cache_len * d_head / 2) as *mut c_void
+            });
+            unsafe {
+                gpu.rope_fwd(view_gpu_ptr(ibufs.q_buf.view()), cos_offset, sin_offset,
+                             b, new_len, n_heads, d_head)
+                    .expect("Q RoPE");
+                gpu.rope_fwd(view_gpu_ptr(ibufs.k_buf.view()), cos_offset, sin_offset,
+                             b, new_len, n_kv_heads, d_head)
+                    .expect("K RoPE");
+            }
+
+            // Append new K/V to cache
+            let cache = self.kv_cache.as_ref().unwrap();
+            let k_cache_ptr = cache.k[block_idx];
+            let v_cache_ptr = cache.v[block_idx];
+            let append_offset = cache_len * kv_dim * size_of::<f32>();
+            let append_bytes = new_len * kv_dim * size_of::<f32>();
+            unsafe {
+                gpu.copy_d2d(
+                    view_gpu_ptr(ibufs.k_buf.view()),
+                    GpuPtr((k_cache_ptr.0 as *mut u8).add(append_offset) as *mut c_void),
+                    append_bytes,
+                ).expect("append K to cache");
+                gpu.copy_d2d(
+                    view_gpu_ptr(ibufs.v_buf.view()),
+                    GpuPtr((v_cache_ptr.0 as *mut u8).add(append_offset) as *mut c_void),
+                    append_bytes,
+                ).expect("append V to cache");
+            }
+
+            // KV-cached attention: Q=[new_len, d_model] vs K/V=[kv_len, kv_dim] from cache
+            let scale = 1.0 / (d_head as f32).sqrt();
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+
+            // Ensure kv_scores_dev is large enough for [B * n_heads * new_len, kv_len]
+            let scores_need = b * n_heads * new_len * kv_len;
+            if scores_need > self.kv_scores_cap {
+                if !self.kv_scores_dev.is_null() {
+                    unsafe { let _ = gpu.free(self.kv_scores_dev); }
+                }
+                self.kv_scores_dev = gpu.alloc_f32(scores_need).expect("alloc kv_scores");
+                self.kv_scores_cap = scores_need;
+            }
+
+            unsafe {
+                gpu.attn_scores_kv(
+                    view_gpu_ptr(ibufs.q_buf.view()),
+                    k_cache_ptr,
+                    self.kv_scores_dev,
+                    b, new_len, kv_len, d_head, n_heads, n_kv_heads, scale,
+                ).expect("attn_scores_kv");
+
+                gpu.attn_av_kv(
+                    self.kv_scores_dev,
+                    v_cache_ptr,
+                    view_gpu_ptr(ibufs.attn_buf.view()),
+                    b, new_len, kv_len, d_head, n_heads, n_kv_heads,
+                ).expect("attn_av_kv");
+            }
+
+            // Output projection
+            self.blocks[block_idx].attention.out_proj.forward(gpu, ibufs.attn_buf.view(), ibufs.x.view());
+
+            // residual add
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                    .expect("residual add post-attn");
+            }
+
+            // norm2
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+            }
+
+            // Save residual for MLP
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
+
+            // MLP
+            match &self.blocks[block_idx].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.forward(gpu, ibufs.norm_out.view(), ibufs.mlp_hidden.view(),
+                                ibufs.mlp_pre_act.view(), ibufs.x.view());
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.forward(gpu, ibufs.norm_out.view(), ibufs.mlp_gate.view(),
+                                ibufs.mlp_up.view(), ibufs.mlp_hidden.view(),
+                                ibufs.mlp_gate_pre_act.view(), ibufs.x.view());
+                }
+            }
+
+            // residual add
+            let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+            let res_ptr = gpu_ptr_of(&ibufs.residual);
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                    .expect("residual add post-mlp");
+            }
+        }
+
+        // Update cache length.
+        self.kv_cache.as_mut().unwrap().current_len = total_len;
+
+        // Final layer norm (only on new tokens — we only need the last one).
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        match &self.ln_f {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+
+        // Output projection: logits for all new tokens.
+        self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
+
+        // D2H only the last new token's logits.
+        let n_new = b * new_len;
+        let last_offset = (n_new - 1) * v;
+        let mut logits_host = vec![0.0f32; n_new * v];
         let logits_ptr = gpu_ptr_of(&ibufs.logits);
         unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
         let logits_slice = &logits_host[last_offset..last_offset + v];

@@ -1330,6 +1330,86 @@ impl GpuContext {
         }
     }
 
+    /// KV-cached attention scores with causal softmax and built-in GQA.
+    ///
+    /// Q: `[B, q_len, n_heads * d_head]` (full head space).
+    /// K: `[B, kv_len, n_kv_heads * d_head]` (KV head space).
+    /// A: `[B * n_heads * q_len, kv_len]` (output scores).
+    ///
+    /// Each Q head h attends to KV head `h * n_kv_heads / n_heads`.
+    /// Causal mask: Q position q attends to K positions 0..(kv_len - q_len + q).
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_scores_kv(
+        &mut self,
+        q: GpuPtr,
+        k: GpuPtr,
+        attn: GpuPtr,
+        batch: usize,
+        q_len: usize,
+        kv_len: usize,
+        d_head: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let total = batch * n_heads * q_len;
+        let mut args = Args::new()
+            .ptr(q.0 as *const f32)
+            .ptr(k.0 as *const f32)
+            .ptr_mut(attn.0 as *mut f32)
+            .dim(batch)
+            .dim(q_len)
+            .dim(kv_len)
+            .dim(d_head)
+            .dim(n_heads)
+            .dim(n_kv_heads)
+            .f32(scale);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_scores_kv_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// KV-cached A*V product with built-in GQA.
+    ///
+    /// A: `[B, n_heads, q_len, kv_len]`.
+    /// V: `[B, kv_len, n_kv_heads * d_head]` (KV head space).
+    /// O: `[B, q_len, n_heads * d_head]`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_av_kv(
+        &mut self,
+        attn: GpuPtr,
+        v: GpuPtr,
+        out: GpuPtr,
+        batch: usize,
+        q_len: usize,
+        kv_len: usize,
+        d_head: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+    ) -> Result<()> {
+        let d_out = n_heads * d_head;
+        let total = batch * q_len * d_out;
+        let mut args = Args::new()
+            .ptr(attn.0 as *const f32)
+            .ptr(v.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(batch)
+            .dim(q_len)
+            .dim(kv_len)
+            .dim(d_head)
+            .dim(n_heads)
+            .dim(n_kv_heads);
+        unsafe {
+            self.launch_1d_kernel("attention", "attn_av_kv_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
     /// Attention backward: dS (pre-softmax score gradient).
     ///
     /// `dS[b,h,i,j] = scale * A_ij * (dA_ij - sum_k dA_ik * A_ik)`
