@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use iara_ckpt::safetensors::SafetensorsFile;
 use iara_data::BpeTokenizer;
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_train::hf_config::HfModelConfig;
+use iara_train::HfLoader;
 
 use crate::args::BenchArgs;
 
@@ -80,6 +82,8 @@ pub struct BenchResult {
     pub tokenizer: TokenizerResult,
     /// Weight loading measurement.
     pub weights: WeightResult,
+    /// GPU forward pass benchmark (`None` when no GPU is available).
+    pub gpu: Option<GpuResult>,
 }
 
 /// Model architecture metadata extracted from config.json.
@@ -131,6 +135,33 @@ pub struct WeightResult {
     pub parse_time_ms: f64,
 }
 
+/// GPU benchmark results (Phase 4).
+#[derive(Debug)]
+pub struct GpuResult {
+    /// GPU architecture string (e.g. "gfx1030").
+    pub gpu_arch: String,
+    /// Wave size used (32 or 64).
+    pub wave_size: u32,
+    /// Time to decode all weights from safetensors to host f32 (ms).
+    pub weight_decode_ms: f64,
+    /// Total f32 elements loaded.
+    pub total_elements: usize,
+    /// Time to upload all weights host -> device (ms).
+    pub h2d_upload_ms: f64,
+    /// H2D bandwidth achieved (GB/s).
+    pub h2d_bandwidth_gbs: f64,
+    /// GEMM size used for benchmark: M dimension.
+    pub gemm_m: usize,
+    /// GEMM size used for benchmark: N dimension.
+    pub gemm_n: usize,
+    /// GEMM size used for benchmark: K dimension.
+    pub gemm_k: usize,
+    /// GEMM throughput in GFLOPS (best of bench_steps iterations).
+    pub gemm_gflops: f64,
+    /// GEMM time in ms (best iteration).
+    pub gemm_time_ms: f64,
+}
+
 // ── Bench runner ─────────────────────────────────────────────────────────
 
 /// Run the benchmark suite and print a structured report.
@@ -163,10 +194,20 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchResult, String> {
     // ── Phase 3: Weight loading ─────────────────────────────────────────
     let weight_result = bench_weights(&config.model_path)?;
 
+    // ── Phase 4: GPU benchmark (graceful skip if no GPU) ──────────────
+    let gpu_result = match bench_gpu(&config.model_path, config) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            println!("  [GPU bench skipped: {e}]");
+            None
+        }
+    };
+
     let result = BenchResult {
         model_info,
         tokenizer: tokenizer_result,
         weights: weight_result,
+        gpu: gpu_result,
     };
 
     Ok(result)
@@ -273,6 +314,119 @@ fn bench_weights(model_dir: &str) -> Result<WeightResult, String> {
     })
 }
 
+/// Benchmark GPU operations: weight upload + GEMM throughput.
+fn bench_gpu(model_dir: &str, config: &BenchConfig) -> Result<GpuResult, String> {
+    let gpu_arch = iara_kernels::GPU_ARCH.to_string();
+    let wave_size = iara_kernels::WAVE_SIZE;
+
+    println!("  GPU: {} (wave{})", gpu_arch, wave_size);
+
+    // 1. Init GPU context.
+    let gpu = GpuContext::new(0, iara_kernels::MODULES, wave_size)
+        .map_err(|e| format!("GpuContext init failed: {e}"))?;
+
+    // 2. Load weights to host (decode safetensors → f32).
+    let loader = HfLoader::new(model_dir)
+        .map_err(|e| format!("HfLoader::new failed: {e}"))?;
+
+    let decode_start = Instant::now();
+    let weights = loader.load_weights()
+        .map_err(|e| format!("load_weights failed: {e}"))?;
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+    let total_elements: usize = weights.values().map(|v| v.len()).sum();
+    let total_bytes_f32 = (total_elements * 4) as f64;
+
+    println!("  weights decoded: {} tensors, {} elements ({:.1} MB f32) in {:.0} ms",
+        weights.len(), total_elements,
+        total_bytes_f32 / 1_048_576.0, decode_ms);
+
+    // 3. Upload all weights to GPU, measure H2D bandwidth.
+    let mut gpu_ptrs: Vec<GpuPtr> = Vec::with_capacity(weights.len());
+
+    let h2d_start = Instant::now();
+    for data in weights.values() {
+        let ptr = gpu.alloc_f32(data.len())
+            .map_err(|e| format!("alloc_f32 failed: {e}"))?;
+        unsafe {
+            gpu.copy_h2d(data, ptr)
+                .map_err(|e| format!("copy_h2d failed: {e}"))?;
+        }
+        gpu_ptrs.push(ptr);
+    }
+    gpu.synchronize().map_err(|e| format!("sync after H2D: {e}"))?;
+    let h2d_ms = h2d_start.elapsed().as_secs_f64() * 1000.0;
+
+    let h2d_bandwidth = total_bytes_f32 / (h2d_ms / 1000.0) / 1e9;
+    println!("  H2D upload: {:.1} ms ({:.1} GB/s)", h2d_ms, h2d_bandwidth);
+
+    // 4. GEMM benchmark: simulate the dominant operation of forward pass.
+    //    Use the model's actual hidden dimension for realistic measurement.
+    let hf_config = loader.config();
+    let m = config.batch_size * config.seq_len;
+    let n = hf_config.hidden_size;
+    let k = hf_config.hidden_size;
+
+    let a = gpu.alloc_f32(m * k).map_err(|e| format!("alloc A: {e}"))?;
+    let b = gpu.alloc_f32(k * n).map_err(|e| format!("alloc B: {e}"))?;
+    let c = gpu.alloc_f32(m * n).map_err(|e| format!("alloc C: {e}"))?;
+
+    // Warmup.
+    for _ in 0..config.warmup_steps {
+        unsafe {
+            gpu.gemm_f32(a, b, c, m, n, k, 1.0, 0.0, false, false)
+                .map_err(|e| format!("gemm warmup: {e}"))?;
+        }
+    }
+    gpu.synchronize().map_err(|e| format!("sync after warmup: {e}"))?;
+
+    // Timed iterations — take the best.
+    let mut best_time = std::time::Duration::MAX;
+    let steps = config.bench_steps.max(1);
+    for _ in 0..steps {
+        let t0 = Instant::now();
+        unsafe {
+            gpu.gemm_f32(a, b, c, m, n, k, 1.0, 0.0, false, false)
+                .map_err(|e| format!("gemm bench: {e}"))?;
+        }
+        gpu.synchronize().map_err(|e| format!("sync after gemm: {e}"))?;
+        let elapsed = t0.elapsed();
+        if elapsed < best_time {
+            best_time = elapsed;
+        }
+    }
+
+    let gemm_ms = best_time.as_secs_f64() * 1000.0;
+    let flops = 2.0 * m as f64 * n as f64 * k as f64;
+    let gflops = flops / (best_time.as_secs_f64()) / 1e9;
+
+    println!("  GEMM [{m}x{k}] x [{k}x{n}]: {:.2} ms, {:.1} GFLOPS", gemm_ms, gflops);
+
+    // Free GPU allocations.
+    unsafe {
+        let _ = gpu.free(a);
+        let _ = gpu.free(b);
+        let _ = gpu.free(c);
+        for ptr in &gpu_ptrs {
+            let _ = gpu.free(*ptr);
+        }
+    }
+
+    Ok(GpuResult {
+        gpu_arch,
+        wave_size,
+        weight_decode_ms: decode_ms,
+        total_elements,
+        h2d_upload_ms: h2d_ms,
+        h2d_bandwidth_gbs: h2d_bandwidth,
+        gemm_m: m,
+        gemm_n: n,
+        gemm_k: k,
+        gemm_gflops: gflops,
+        gemm_time_ms: gemm_ms,
+    })
+}
+
 // ── Report formatting ────────────────────────────────────────────────────
 
 /// Format a human-readable parameter count string (e.g. "494M", "1.5B").
@@ -375,26 +529,33 @@ fn print_report(result: &BenchResult, config: &BenchConfig) {
     println!("  |  {:<20}{:>w2$}  |", "Tensors:", wr.num_tensors, w2 = w - 24);
     println!("  |  {:<20}{:>w2$}  |", "Parse:", format!("{:.1} ms", wr.parse_time_ms), w2 = w - 24);
 
-    // Forward pass section (pending).
+    // GPU section.
     println!("  +{border}+");
-    println!("  |{:^w$}|", "FORWARD (GPU dispatch pending)");
+    if let Some(ref gr) = result.gpu {
+        println!("  |{:^w$}|", format!("GPU ({}  wave{})", gr.gpu_arch, gr.wave_size));
+        println!("  |{:-<w$}|", "");
+        println!("  |  {:<20}{:>w2$}  |", "Weight decode:", format!("{:.0} ms", gr.weight_decode_ms), w2 = w - 24);
+        println!("  |  {:<20}{:>w2$}  |", "Elements:", format!("{}", gr.total_elements), w2 = w - 24);
+        println!("  |  {:<20}{:>w2$}  |", "H2D upload:", format!("{:.1} ms ({:.1} GB/s)", gr.h2d_upload_ms, gr.h2d_bandwidth_gbs), w2 = w - 24);
+        println!("  |  {:<20}{:>w2$}  |", "GEMM size:",
+            format!("[{}x{}] x [{}x{}]", gr.gemm_m, gr.gemm_k, gr.gemm_k, gr.gemm_n), w2 = w - 24);
+        println!("  |  {:<20}{:>w2$}  |", "GEMM:", format!("{:.2} ms ({:.1} GFLOPS)", gr.gemm_time_ms, gr.gemm_gflops), w2 = w - 24);
+    } else {
+        println!("  |{:^w$}|", "GPU (not available)");
+        println!("  |{:-<w$}|", "");
+        println!("  |  {:<w3$}  |", "No AMD GPU / ROCm detected", w3 = w - 4);
+    }
+
+    // Config section.
+    println!("  +{border}+");
+    println!("  |{:^w$}|", "CONFIG");
     println!("  |{:-<w$}|", "");
-    println!("  |  {:<20}{:>w2$}  |", "tokens/sec:", "-", w2 = w - 24);
-    println!("  |  {:<20}{:>w2$}  |", "VRAM peak:", "-", w2 = w - 24);
     println!(
         "  |  {:<20}{:>w2$}  |",
-        "Config:",
+        "Bench:",
         format!("batch={} seq={} steps={}", config.batch_size, config.seq_len, config.bench_steps),
         w2 = w - 24
     );
-
-    // Baseline comparison.
-    println!("  +{border}+");
-    println!("  |{:^w$}|", "BASELINE COMPARISON");
-    println!("  |{:-<w$}|", "");
-    println!("  |  {:<w3$}  |", "llama.cpp: not yet integrated", w3 = w - 4);
-    println!("  |  {:<w3$}  |", "HuggingFace tokenizers (Python): compare", w3 = w - 4);
-    println!("  |  {:<w3$}  |", format!("  encode throughput vs {}", format_throughput(tr.tokens_per_sec)), w3 = w - 4);
     println!("  +{border}+");
     println!();
 }

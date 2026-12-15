@@ -61,6 +61,11 @@ impl std::fmt::Display for TensorError {
 
 impl std::error::Error for TensorError {}
 
+/// Convert a HIP error into a [`TensorError::Hip`].
+fn hip_err(e: iara_hip::HipError) -> TensorError {
+    TensorError::Hip(e.to_string())
+}
+
 /// Compute row-major (C-contiguous) strides from a shape.
 ///
 /// For shape `[a, b, c]` the strides are `[b*c, c, 1]`.
@@ -112,15 +117,26 @@ impl Tensor {
     // ---- constructors -----------------------------------------------------
 
     /// Allocate a zero-filled tensor on the device.
-    ///
-    /// Requires `iara-hip` device memory allocation + a memset kernel.
     pub fn zeros(shape: &[usize], dtype: DType) -> Result<Self, TensorError> {
         let len = shape.iter().product::<usize>().max(1);
-        let _size_bytes = len * dtype.size_of();
-        // TODO(iara-hip): allocate device memory and zero it
-        //   let ptr = iara_hip::device_alloc(size_bytes)?;
-        //   iara_hip::memset(ptr, 0, size_bytes)?;
-        todo!("Tensor::zeros requires iara-hip device allocation")
+        let size_bytes = len * dtype.size_of();
+        let ptr: *mut u8 = unsafe {
+            iara_hip::hip_malloc::<u8>(size_bytes).map_err(hip_err)?
+        };
+        unsafe {
+            iara_hip::error::hip_check(
+                iara_hip::ffi::hipMemset(ptr as *mut std::ffi::c_void, 0, size_bytes),
+            )
+            .map_err(hip_err)?;
+        }
+        let strides = compute_strides(shape);
+        Ok(Self {
+            ptr,
+            shape: shape.to_vec(),
+            strides,
+            dtype,
+            len,
+        })
     }
 
     /// Upload f32 host data to an F32 tensor on the device.
@@ -137,11 +153,20 @@ impl Tensor {
                 got: data.len(),
             });
         }
-        let _size_bytes = len * DType::F32.size_of();
-        // TODO(iara-hip): allocate + H2D copy
-        //   let ptr = iara_hip::device_alloc(size_bytes)?;
-        //   iara_hip::h2d(ptr, data.as_ptr() as *const u8, size_bytes)?;
-        todo!("Tensor::from_host_f32 requires iara-hip H2D transfer")
+        let ptr: *mut f32 = unsafe {
+            iara_hip::hip_malloc::<f32>(len).map_err(hip_err)?
+        };
+        unsafe {
+            iara_hip::hip_h2d(ptr, data).map_err(hip_err)?;
+        }
+        let strides = compute_strides(shape);
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            shape: shape.to_vec(),
+            strides,
+            dtype: DType::F32,
+            len,
+        })
     }
 
     /// Upload bf16 data (as raw `u16` bit patterns) to a BF16 tensor.
@@ -158,9 +183,20 @@ impl Tensor {
                 got: bits.len(),
             });
         }
-        let _size_bytes = len * DType::BF16.size_of();
-        // TODO(iara-hip): allocate + H2D copy
-        todo!("Tensor::from_host_bf16 requires iara-hip H2D transfer")
+        let ptr: *mut u16 = unsafe {
+            iara_hip::hip_malloc::<u16>(len).map_err(hip_err)?
+        };
+        unsafe {
+            iara_hip::hip_h2d(ptr, bits).map_err(hip_err)?;
+        }
+        let strides = compute_strides(shape);
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            shape: shape.to_vec(),
+            strides,
+            dtype: DType::BF16,
+            len,
+        })
     }
 
     /// Upload f32 host data to a BF16 tensor, converting on the host.
@@ -204,19 +240,52 @@ impl Tensor {
     /// For BF16 tensors the device data is downloaded as `u16` and converted
     /// to f32 on the host. For F32 tensors the data is copied directly.
     pub fn to_host_f32(&self) -> Result<Vec<f32>, TensorError> {
-        // TODO(iara-hip): D2H copy + bf16 conversion for BF16 dtype
-        //   match self.dtype {
-        //       DType::F32 => { /* D2H into Vec<f32> */ }
-        //       DType::BF16 => { /* D2H into Vec<u16>, then bf16_to_f32_vec */ }
-        //   }
-        todo!("Tensor::to_host_f32 requires iara-hip D2H transfer")
+        match self.dtype {
+            DType::F32 => {
+                let mut out = vec![0f32; self.len];
+                unsafe {
+                    iara_hip::hip_d2h(&mut out, self.ptr as *const f32)
+                        .map_err(hip_err)?;
+                }
+                Ok(out)
+            }
+            DType::BF16 => {
+                let mut bits = vec![0u16; self.len];
+                unsafe {
+                    iara_hip::hip_d2h(&mut bits, self.ptr as *const u16)
+                        .map_err(hip_err)?;
+                }
+                Ok(dtype::bf16_to_f32_vec(&bits))
+            }
+        }
     }
 
     /// Download raw bytes to host. For BF16 tensors, returns the `u16` bit
     /// patterns reinterpreted as a byte slice.
     pub fn to_host_raw(&self) -> Result<Vec<u8>, TensorError> {
-        // TODO(iara-hip): D2H copy of raw bytes
-        todo!("Tensor::to_host_raw requires iara-hip D2H transfer")
+        let size_bytes = self.size_bytes();
+        let mut out = vec![0u8; size_bytes];
+        unsafe {
+            iara_hip::hip_d2h(&mut out, self.ptr as *const u8)
+                .map_err(hip_err)?;
+        }
+        Ok(out)
+    }
+
+    // ---- in-place mutation -------------------------------------------------
+
+    /// Zero out the entire tensor on device via `hipMemset`.
+    pub fn fill_zero(&mut self) {
+        let size_bytes = self.size_bytes();
+        if size_bytes == 0 || self.ptr.is_null() {
+            return;
+        }
+        unsafe {
+            iara_hip::error::hip_check(
+                iara_hip::ffi::hipMemset(self.ptr as *mut std::ffi::c_void, 0, size_bytes),
+            )
+            .expect("Tensor::fill_zero: hipMemset failed");
+        }
     }
 
     // ---- shape manipulation -----------------------------------------------
@@ -409,12 +478,9 @@ impl Tensor {
 impl Drop for Tensor {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // TODO(iara-hip): free device memory
-            //   let _ = iara_hip::device_free(self.ptr);
-            //
-            // Cannot `todo!()` here — that would panic on every drop in tests.
-            // Instead, leave as a no-op until iara-hip provides `device_free`.
-            // In the real implementation this MUST free to avoid VRAM leaks.
+            unsafe {
+                let _ = iara_hip::hip_free(self.ptr);
+            }
         }
     }
 }

@@ -770,4 +770,161 @@ impl GpuContext {
             self.launch_1d_kernel("elementwise", "scale_f32", n, BLOCK, 0, &mut args)
         }
     }
+
+    /// Fill a device buffer with a constant value: `y[i] = val`.
+    ///
+    /// Dispatches `fill_f32` from `elementwise.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `y` must be a valid device allocation of at least `n` floats.
+    pub unsafe fn fill_f32(
+        &mut self,
+        y: GpuPtr,
+        val: f32,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (float* y, float v, int n)
+        let mut args = Args::new()
+            .ptr_mut(y.0 as *mut f32)
+            .f32(val)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "fill_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — AdamW optimizer
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Increment the device-side step counter by 1.
+    ///
+    /// Dispatches `adam_tick_f32<<<1,1>>>` from `adam.hip`.
+    ///
+    /// # Safety
+    /// `step` must be a valid 1-element f32 device allocation.
+    pub unsafe fn adam_tick(
+        &mut self,
+        step: GpuPtr,
+    ) -> Result<()> {
+        // Kernel signature: (float* step)
+        let mut args = Args::new()
+            .ptr_mut(step.0 as *mut f32);
+        unsafe {
+            self.launch_kernel(
+                "adam",
+                "adam_tick_f32",
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Fused AdamW step for one parameter (device-side step counter).
+    ///
+    /// Dispatches `adam_step_f32` from `adam.hip`. Reads the step counter
+    /// from device memory and computes bias corrections internally.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    /// `step` must be a valid 1-element f32 device allocation.
+    pub unsafe fn adam_step(
+        &mut self,
+        w: GpuPtr,
+        g: GpuPtr,
+        m: GpuPtr,
+        v: GpuPtr,
+        step: GpuPtr,
+        n: usize,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+    ) -> Result<()> {
+        // Kernel signature:
+        //   adam_step_f32(float* p, const float* g, float* m, float* v,
+        //                const float* step, int n,
+        //                float lr, float b1, float b2, float eps, float wd)
+        let mut args = Args::new()
+            .ptr_mut(w.0 as *mut f32)
+            .ptr(g.0 as *const f32)
+            .ptr_mut(m.0 as *mut f32)
+            .ptr_mut(v.0 as *mut f32)
+            .ptr(step.0 as *const f32)
+            .dim(n)
+            .f32(lr)
+            .f32(beta1)
+            .f32(beta2)
+            .f32(eps)
+            .f32(weight_decay);
+        unsafe {
+            self.launch_1d_kernel("adam", "adam_step_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Partial sum-of-squares reduction for gradient clipping.
+    ///
+    /// Dispatches `sumsq_partial_f32` from `adam.hip` with a fixed grid of
+    /// `n_blocks` blocks. Output: `partial[blockIdx.x] = sum(x[i]^2)`.
+    ///
+    /// # Safety
+    /// `x` must have `n` floats; `partial` must have `n_blocks` floats.
+    pub unsafe fn sumsq_partial(
+        &mut self,
+        x: GpuPtr,
+        partial: GpuPtr,
+        n: usize,
+        n_blocks: u32,
+    ) -> Result<()> {
+        // Kernel signature: (const float* x, float* part, int n)
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(partial.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_kernel(
+                "adam",
+                "sumsq_partial_f32",
+                (n_blocks, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    /// Reduce partial sums and compute clip scale factor.
+    ///
+    /// Dispatches `clip_scale_f32<<<1, 1024>>>` from `adam.hip`.
+    /// Output: `out[0] = norm`, `out[1] = scale`.
+    ///
+    /// # Safety
+    /// `partial` must have `n_partials` floats; `out` must have 2 floats.
+    pub unsafe fn clip_scale(
+        &mut self,
+        partial: GpuPtr,
+        out: GpuPtr,
+        n_partials: u32,
+        clip: f32,
+    ) -> Result<()> {
+        // Kernel signature: (const float* part, float* out, int np, float clip)
+        let mut args = Args::new()
+            .ptr(partial.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .i32(n_partials as i32)
+            .f32(clip);
+        unsafe {
+            self.launch_kernel(
+                "adam",
+                "clip_scale_f32",
+                (1, 1, 1),
+                (1024, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
 }

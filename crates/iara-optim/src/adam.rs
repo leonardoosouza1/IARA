@@ -16,6 +16,9 @@
 //! optim.zero_grad(&params);
 //! ```
 
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::Tensor;
 
 // ── Config ─────────────────────────────────────────────────────────────────
@@ -63,7 +66,6 @@ pub struct Param {
 // ── Per-parameter optimizer state ──────────────────────────────────────────
 
 /// First and second moment buffers for a single parameter.
-#[allow(dead_code)] // fields used once kernel dispatch replaces todo!()
 struct MomentBuffers {
     /// First moment estimate (exponential moving average of gradients).
     m: Tensor,
@@ -80,7 +82,6 @@ struct MomentBuffers {
 /// without a D2H copy.
 pub struct AdamW {
     /// Per-parameter moment buffers, in the same order as the params slice.
-    #[allow(dead_code)] // used once kernel dispatch replaces todo!()
     moments: Vec<MomentBuffers>,
     /// Device-side step counter (1-element F32 tensor). Incremented each
     /// [`step`](AdamW::step) call via the `adam_tick_f32` kernel.
@@ -129,37 +130,47 @@ impl AdamW {
     ///
     /// An optional `lr_override` replaces `config.lr` for this step (useful
     /// for LR schedules).
-    #[allow(unused_variables)] // params used once kernel dispatch replaces todo!()
-    pub fn step(&mut self, params: &mut [Param], lr_override: Option<f32>) {
-        let _lr = lr_override.unwrap_or(self.config.lr);
-        let _b1 = self.config.beta1;
-        let _b2 = self.config.beta2;
-        let _eps = self.config.eps;
-        let _wd = self.config.weight_decay;
+    pub fn step(&mut self, params: &mut [Param], lr_override: Option<f32>, gpu: &mut GpuContext) {
+        let lr = lr_override.unwrap_or(self.config.lr);
+        let b1 = self.config.beta1;
+        let b2 = self.config.beta2;
+        let eps = self.config.eps;
+        let wd = self.config.weight_decay;
+
+        let step_ptr = GpuPtr(self.step_counter.as_f32_ptr_mut() as *mut c_void);
 
         // 1. Increment step counter: adam_tick_f32<<<1,1>>>(step_ptr)
-        let _step_ptr = self.step_counter.as_f32_ptr_mut();
-        todo!("adam_tick_f32 kernel dispatch via iara-hip")
+        unsafe {
+            gpu.adam_tick(step_ptr)
+                .expect("adam_tick_f32 dispatch failed");
+        }
 
-        // 2. Per-parameter adam_step_f32:
-        //    adam_step_f32<<<grid,block>>>(
-        //        p.w.ptr, p.g.ptr, moments.m.ptr, moments.v.ptr,
-        //        step_ptr, n, lr, b1, b2, eps, wd
-        //    )
-        // for (p, mom) in params.iter_mut().zip(self.moments.iter_mut()) {
-        //     let n = p.w.len();
-        //     todo!("adam_step_f32 kernel dispatch")
-        // }
+        // 2. Per-parameter fused AdamW update.
+        for (p, mom) in params.iter_mut().zip(self.moments.iter_mut()) {
+            let n = p.w.len();
+            let w_ptr = GpuPtr(p.w.as_f32_ptr_mut() as *mut c_void);
+            let g_ptr = GpuPtr(p.g.as_f32_ptr() as *mut c_void);
+            let m_ptr = GpuPtr(mom.m.as_f32_ptr_mut() as *mut c_void);
+            let v_ptr = GpuPtr(mom.v.as_f32_ptr_mut() as *mut c_void);
+            unsafe {
+                gpu.adam_step(w_ptr, g_ptr, m_ptr, v_ptr, step_ptr, n, lr, b1, b2, eps, wd)
+                    .expect("adam_step_f32 dispatch failed");
+            }
+        }
     }
 
     /// Zero all gradient tensors.
     ///
     /// Launches `fill_f32` on each parameter's gradient buffer, setting
     /// all elements to 0.0.
-    pub fn zero_grad(&self, params: &mut [Param]) {
-        for _p in params.iter_mut() {
-            // fill_f32<<<grid,block>>>(p.g.ptr, 0.0, n)
-            todo!("fill_f32 kernel dispatch via iara-hip")
+    pub fn zero_grad(&self, params: &mut [Param], gpu: &mut GpuContext) {
+        for p in params.iter_mut() {
+            let n = p.g.len();
+            let g_ptr = GpuPtr(p.g.as_f32_ptr_mut() as *mut c_void);
+            unsafe {
+                gpu.fill_f32(g_ptr, 0.0, n)
+                    .expect("fill_f32 (zero_grad) dispatch failed");
+            }
         }
     }
 }

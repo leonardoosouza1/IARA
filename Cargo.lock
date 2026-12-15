@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "iara-brasa"
+version = "0.1.0"
+dependencies = [
+ "iara-hip",
+ "iara-kernels",
+ "iara-nn",
+ "iara-tensor",
+]
+
+[[package]]
 name = "iara-ckpt"
 version = "0.1.0"
 dependencies = [
@@ -71,9 +81,11 @@ name = "iara-serve"
 version = "0.1.0"
 dependencies = [
  "iara-ckpt",
+ "iara-data",
  "iara-hip",
  "iara-nn",
  "iara-tensor",
+ "iara-train",
 ]
 
 [[package]]

@@ -25,4 +25,4 @@ pub mod model_server;
 pub use sampling::{Rng, temperature_scale, softmax, top_k, top_p, sample_multinomial, sample_token};
 pub use generate::{GenerateConfig, ForwardPass, generate};
 pub use server::{ServerConfig, serve};
-pub use model_server::ModelServer;
+pub use model_server::{ModelServer, CompletionResult};

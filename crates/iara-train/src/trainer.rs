@@ -370,9 +370,11 @@ impl Trainer {
     /// Returns the global gradient norm (before clipping).
     fn clip_gradients(&mut self) -> f32 {
         let max_norm = self.config.training.grad_clip_norm;
-        // Dispatch through iara_optim::clip_by_global_norm which launches
-        // the sumsq + clip_scale + scale kernels on the GPU.
-        iara_optim::clip_by_global_norm(&mut self.optim_params, max_norm)
+        if let Some(ref mut gpu) = self.gpu {
+            iara_optim::clip_by_global_norm(&mut self.optim_params, max_norm, gpu)
+        } else {
+            0.0
+        }
     }
 
     /// AdamW optimizer step with the given learning rate.
@@ -383,7 +385,9 @@ impl Trainer {
     ///    AdamW update with decoupled weight decay
     fn optimizer_step(&mut self, lr: f32) {
         if let Some(ref mut optim) = self.optimizer {
-            optim.step(&mut self.optim_params, Some(lr));
+            if let Some(ref mut gpu) = self.gpu {
+                optim.step(&mut self.optim_params, Some(lr), gpu);
+            }
         }
     }
 
@@ -393,7 +397,9 @@ impl Trainer {
     /// from iara-kernels/elementwise.hip on each gradient buffer.
     fn zero_grad(&mut self) {
         if let Some(ref optim) = self.optimizer {
-            optim.zero_grad(&mut self.optim_params);
+            if let Some(ref mut gpu) = self.gpu {
+                optim.zero_grad(&mut self.optim_params, gpu);
+            }
         }
     }
 

@@ -63,7 +63,7 @@ impl Param {
 
     /// Zero out the gradient tensor.
     pub fn zero_grad(&mut self) {
-        todo!("zero_grad: fill grad tensor with zeros via iara-hip")
+        self.grad.fill_zero();
     }
 
     /// Borrow the weight tensor.

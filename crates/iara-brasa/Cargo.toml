@@ -1,0 +1,16 @@
+[package]
+name = "iara-brasa"
+description = "BRASA — Byte-Raw Adaptive Sequence Architecture. Research byte-level model with stress-guided adaptive resolution."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+gpu-tests = []
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-tensor = { path = "../iara-tensor" }
+iara-kernels = { path = "../iara-kernels" }
+iara-nn = { path = "../iara-nn" }

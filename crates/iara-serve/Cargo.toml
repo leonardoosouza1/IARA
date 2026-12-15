@@ -11,3 +11,5 @@ iara-hip = { path = "../iara-hip" }
 iara-tensor = { path = "../iara-tensor" }
 iara-nn = { path = "../iara-nn" }
 iara-ckpt = { path = "../iara-ckpt" }
+iara-data = { path = "../iara-data" }
+iara-train = { path = "../iara-train" }

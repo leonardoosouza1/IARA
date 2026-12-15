@@ -3,23 +3,40 @@
 use crate::args::ServeArgs;
 
 /// Load a model and start the HTTP inference server.
-///
-/// The server implementation is in `iara-serve`, which is being built
-/// in parallel. This function validates the model path and delegates.
 pub fn run(args: &ServeArgs) {
     println!("Starting IARA inference server");
     println!("  model: {}", args.model_path);
     println!("  port:  {}", args.port);
 
-    // Verify the model path exists.
     let path = std::path::Path::new(&args.model_path);
     if !path.exists() {
         eprintln!("error: model path not found: {}", args.model_path);
         std::process::exit(1);
     }
 
-    // TODO: load model weights via iara-ckpt, build inference model, start server
-    // let server = iara_serve::ModelServer::new(&args.model_path, args.port);
-    // server.run();
-    todo!("iara-serve model loading and HTTP server not yet implemented");
+    // Load model (config + tokenizer + weights).
+    let mut model = match iara_serve::ModelServer::load(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: failed to load model: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "  loaded: {} ({} params, vocab {})",
+        model.model_type(),
+        model.layout().n_params(),
+        model.vocab_size(),
+    );
+
+    let config = iara_serve::ServerConfig {
+        host: "0.0.0.0".to_string(),
+        port: args.port,
+    };
+
+    if let Err(e) = iara_serve::serve(&config, Some(&mut model)) {
+        eprintln!("error: server failed: {e}");
+        std::process::exit(1);
+    }
 }

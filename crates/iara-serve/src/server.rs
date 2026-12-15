@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use crate::generate::GenerateConfig;
+use crate::model_server::ModelServer;
+
 /// HTTP method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
@@ -321,26 +324,53 @@ fn handle_health() -> HttpResponse {
 ///   "seed": 42
 /// }
 /// ```
-fn handle_completions(body: &str) -> HttpResponse {
-    let _prompt = json_get_string(body, "prompt").unwrap_or_default();
-    let _model = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let _max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
-    let _temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let _top_p = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let _seed = json_get_u64(body, "seed").unwrap_or(42);
+fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
+    let prompt = json_get_string(body, "prompt").unwrap_or_default();
+    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
+    let seed = json_get_u64(body, "seed").unwrap_or(42);
 
-    // TODO: wire up ModelServer.complete() with the parsed config.
-    // For now, return a stub response in OpenAI format.
-    let prompt_escaped = json_escape(&_prompt);
+    let model = match model {
+        Some(m) => m,
+        None => {
+            return HttpResponse::json(
+                503,
+                "Service Unavailable",
+                r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
+            );
+        }
+    };
+
+    let config = GenerateConfig {
+        max_tokens,
+        temperature,
+        top_k: top_k_val,
+        top_p: top_p_val,
+        seed,
+        stop_token: None,
+    };
+
+    let result = model.complete(&prompt, &config);
+    let text_escaped = json_escape(&result.text);
+    let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
+    let total = result.prompt_tokens + result.completion_tokens;
+
     let response = format!(
         concat!(
             r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
-            r#""choices":[{{"text":"","index":0,"logprobs":null,"finish_reason":"length"}}],"#,
-            r#""usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
+            r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
+            r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
         ),
-        model = json_escape(&_model),
+        model = json_escape(&model_name),
+        text = text_escaped,
+        finish = finish,
+        pt = result.prompt_tokens,
+        ct = result.completion_tokens,
+        tt = total,
     );
-    let _ = prompt_escaped; // used when model is wired up
     HttpResponse::json(200, "OK", &response)
 }
 
@@ -357,37 +387,66 @@ fn handle_completions(body: &str) -> HttpResponse {
 ///   "temperature": 0.7
 /// }
 /// ```
-fn handle_chat_completions(body: &str) -> HttpResponse {
-    let _model = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let _max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
-    let _temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let _top_p = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let _seed = json_get_u64(body, "seed").unwrap_or(42);
+fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
+    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
+    let seed = json_get_u64(body, "seed").unwrap_or(42);
 
     // Parse messages array.
     let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
     let message_objects = json_split_array_objects(&messages_raw);
 
     // Build a concatenated prompt from messages (role: content).
-    let mut _prompt = String::new();
+    let mut prompt = String::new();
     for obj in &message_objects {
         let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
         let content = json_get_string(obj, "content").unwrap_or_default();
-        _prompt.push_str(&role);
-        _prompt.push_str(": ");
-        _prompt.push_str(&content);
-        _prompt.push('\n');
+        prompt.push_str(&role);
+        prompt.push_str(": ");
+        prompt.push_str(&content);
+        prompt.push('\n');
     }
 
-    // TODO: wire up ModelServer.complete() with the concatenated prompt.
-    // For now, return a stub response in OpenAI chat format.
+    let model = match model {
+        Some(m) => m,
+        None => {
+            return HttpResponse::json(
+                503,
+                "Service Unavailable",
+                r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
+            );
+        }
+    };
+
+    let config = GenerateConfig {
+        max_tokens,
+        temperature,
+        top_k: top_k_val,
+        top_p: top_p_val,
+        seed,
+        stop_token: None,
+    };
+
+    let result = model.complete(&prompt, &config);
+    let content_escaped = json_escape(&result.text);
+    let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
+    let total = result.prompt_tokens + result.completion_tokens;
+
     let response = format!(
         concat!(
             r#"{{"id":"chatcmpl-iara-001","object":"chat.completion","created":0,"model":"{model}","#,
-            r#""choices":[{{"index":0,"message":{{"role":"assistant","content":""}},"finish_reason":"length"}}],"#,
-            r#""usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
+            r#""choices":[{{"index":0,"message":{{"role":"assistant","content":"{content}"}},"finish_reason":"{finish}"}}],"#,
+            r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
         ),
-        model = json_escape(&_model),
+        model = json_escape(&model_name),
+        content = content_escaped,
+        finish = finish,
+        pt = result.prompt_tokens,
+        ct = result.completion_tokens,
+        tt = total,
     );
     HttpResponse::json(200, "OK", &response)
 }
@@ -414,7 +473,7 @@ fn handle_options() -> HttpResponse {
 // ── Router ──────────────────────────────────────────────────────────────────
 
 /// Route a request to the appropriate handler and return the response.
-pub fn route(req: &HttpRequest) -> HttpResponse {
+pub fn route(req: &HttpRequest, model: Option<&mut ModelServer>) -> HttpResponse {
     // CORS preflight.
     if req.method == Method::Options {
         return handle_options();
@@ -425,12 +484,12 @@ pub fn route(req: &HttpRequest) -> HttpResponse {
 
         (Method::Post, "/v1/completions") => {
             let body_str = String::from_utf8_lossy(&req.body);
-            handle_completions(&body_str)
+            handle_completions(&body_str, model)
         }
 
         (Method::Post, "/v1/chat/completions") => {
             let body_str = String::from_utf8_lossy(&req.body);
-            handle_chat_completions(&body_str)
+            handle_chat_completions(&body_str, model)
         }
 
         _ => HttpResponse::json(
@@ -461,7 +520,7 @@ impl Default for ServerConfig {
 }
 
 /// Handle a single client connection.
-fn handle_client(mut stream: TcpStream) {
+fn handle_client(mut stream: TcpStream, model: Option<&mut ModelServer>) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -471,7 +530,7 @@ fn handle_client(mut stream: TcpStream) {
         Some(req) => {
             eprintln!("[iara-serve] {} {} {} (from {})",
                       format!("{:?}", req.method), req.path, req.version, peer);
-            let resp = route(&req);
+            let resp = route(&req, model);
             if let Err(e) = stream.write_all(&resp.to_bytes()) {
                 eprintln!("[iara-serve] write error: {e}");
             }
@@ -486,14 +545,27 @@ fn handle_client(mut stream: TcpStream) {
 ///
 /// Accepts connections sequentially (one at a time). For production use,
 /// spawn threads or use an async runtime.
-pub fn serve(config: &ServerConfig) -> std::io::Result<()> {
+pub fn serve(config: &ServerConfig, model: Option<&mut ModelServer>) -> std::io::Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     eprintln!("[iara-serve] listening on {addr}");
 
+    if model.is_some() {
+        eprintln!("[iara-serve] model loaded, ready for inference");
+    } else {
+        eprintln!("[iara-serve] no model loaded, /v1/ endpoints will return 503");
+    }
+
+    // We reborrow on each iteration so the mutable ref stays alive.
+    // The server is single-threaded, so this is safe.
+    let model_ptr = model.map(|m| m as *mut ModelServer);
+
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => handle_client(s),
+            Ok(s) => {
+                let model_ref = model_ptr.map(|p| unsafe { &mut *p });
+                handle_client(s, model_ref);
+            }
             Err(e) => {
                 eprintln!("[iara-serve] accept error: {e}");
             }
@@ -569,7 +641,7 @@ mod tests {
             headers: HashMap::new(),
             body: Vec::new(),
         };
-        let resp = route(&req);
+        let resp = route(&req, None);
         assert_eq!(resp.status, 200);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("\"status\":\"ok\""));
@@ -577,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn route_completions() {
+    fn route_completions_no_model() {
         let body = r#"{"model":"iara-0.1","prompt":"Hello","max_tokens":10}"#;
         let req = HttpRequest {
             method: Method::Post,
@@ -586,15 +658,14 @@ mod tests {
             headers: HashMap::new(),
             body: body.as_bytes().to_vec(),
         };
-        let resp = route(&req);
-        assert_eq!(resp.status, 200);
+        let resp = route(&req, None);
+        assert_eq!(resp.status, 503);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("text_completion"));
-        assert!(body.contains("iara-0.1"));
+        assert!(body.contains("no model loaded"));
     }
 
     #[test]
-    fn route_chat_completions() {
+    fn route_chat_completions_no_model() {
         let body = r#"{"model":"iara-0.1","messages":[{"role":"user","content":"Hi"}]}"#;
         let req = HttpRequest {
             method: Method::Post,
@@ -603,11 +674,10 @@ mod tests {
             headers: HashMap::new(),
             body: body.as_bytes().to_vec(),
         };
-        let resp = route(&req);
-        assert_eq!(resp.status, 200);
+        let resp = route(&req, None);
+        assert_eq!(resp.status, 503);
         let body_str = String::from_utf8_lossy(&resp.body);
-        assert!(body_str.contains("chat.completion"));
-        assert!(body_str.contains("assistant"));
+        assert!(body_str.contains("no model loaded"));
     }
 
     #[test]
@@ -619,7 +689,7 @@ mod tests {
             headers: HashMap::new(),
             body: Vec::new(),
         };
-        let resp = route(&req);
+        let resp = route(&req, None);
         assert_eq!(resp.status, 404);
     }
 
@@ -632,7 +702,7 @@ mod tests {
             headers: HashMap::new(),
             body: Vec::new(),
         };
-        let resp = route(&req);
+        let resp = route(&req, None);
         assert_eq!(resp.status, 204);
         let has_cors = resp.headers.iter().any(|(k, v)| {
             *k == "Access-Control-Allow-Origin" && v == "*"
