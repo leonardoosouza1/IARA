@@ -971,30 +971,16 @@ impl TransformerModel {
                     ).expect("fused_attn_decode");
                 }
             } else {
-                // Prefill: separate score + AV (TODO: wire flash_attn_prefill here)
-                let scores_need = b * n_heads * new_len * kv_len;
-                if scores_need > self.kv_scores_cap {
-                    if !self.kv_scores_dev.is_null() {
-                        unsafe { let _ = gpu.free(self.kv_scores_dev); }
-                    }
-                    self.kv_scores_dev = gpu.alloc_f32(scores_need).expect("alloc kv_scores");
-                    self.kv_scores_cap = scores_need;
-                }
-
+                // Prefill: FlashAttention V2 — tiled online-softmax, O(n) memory,
+                // native GQA. Causal offset is implicit: kv_offset = seq_kv - seq_q.
                 unsafe {
-                    gpu.attn_scores_kv(
+                    gpu.flash_attn_prefill_f32(
                         view_gpu_ptr(ibufs.q_buf.view()),
                         k_cache_ptr,
-                        self.kv_scores_dev,
-                        b, new_len, kv_len, d_head, n_heads, n_kv_heads, scale,
-                    ).expect("attn_scores_kv");
-
-                    gpu.attn_av_kv(
-                        self.kv_scores_dev,
                         v_cache_ptr,
                         view_gpu_ptr(ibufs.attn_buf.view()),
-                        b, new_len, kv_len, d_head, n_heads, n_kv_heads,
-                    ).expect("attn_av_kv");
+                        b, n_heads, n_kv_heads, new_len, kv_len, d_head,
+                    ).expect("flash_attn_prefill");
                 }
             }
 
