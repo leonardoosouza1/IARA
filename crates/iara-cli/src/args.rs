@@ -36,12 +36,30 @@ pub struct ServeArgs {
     pub port: u16,
 }
 
+/// Benchmark configuration parsed from CLI arguments.
 #[derive(Debug)]
 pub struct BenchArgs {
-    /// Path to the model to benchmark.
+    /// Path to the model directory (must contain config.json + safetensors).
     pub model_path: String,
-    /// Number of forward-pass steps.
-    pub steps: usize,
+    /// Prompt text used for tokenizer benchmarking.
+    pub prompt: String,
+    /// Number of tokens to generate in forward-pass benchmark (default 128).
+    pub n_tokens: usize,
+    /// Number of warmup iterations before measurement (default 3).
+    pub warmup_steps: usize,
+    /// Number of measurement iterations (default 10).
+    pub bench_steps: usize,
+    /// Batch size (default 1).
+    pub batch_size: usize,
+    /// Sequence length (default 512).
+    pub seq_len: usize,
+}
+
+impl BenchArgs {
+    /// Default prompt used when none is supplied via `--prompt`.
+    pub const DEFAULT_PROMPT: &str =
+        "The quick brown fox jumps over the lazy dog. \
+         A journey of a thousand miles begins with a single step.";
 }
 
 #[derive(Debug)]
@@ -108,21 +126,28 @@ EXAMPLES:
     iara serve ./checkpoint.safetensors --port 3000";
 
 const BENCH_HELP: &str = "\
-iara bench -- benchmark forward-pass throughput
+iara bench -- benchmark model loading, tokenization, and forward-pass throughput
 
 USAGE:
-    iara bench <model_path> [--steps N]
+    iara bench <model_path> [OPTIONS]
 
 ARGUMENTS:
-    <model_path>        Path to the model checkpoint or directory
+    <model_path>        Path to the HuggingFace model directory
+                        (must contain config.json and *.safetensors)
 
 OPTIONS:
-    --steps <N>         Number of forward-pass steps to run (default: 100)
+    --prompt <TEXT>      Prompt text for tokenizer benchmark (default: built-in)
+    --n-tokens <N>      Tokens to generate in forward pass (default: 128)
+    --warmup <N>        Warmup iterations before measurement (default: 3)
+    --steps <N>         Measurement iterations (default: 10)
+    --batch-size <N>    Batch size (default: 1)
+    --seq-len <N>       Sequence length (default: 512)
     --help              Show this help message
 
 EXAMPLES:
-    iara bench /media/llm-data/models/qwen2.5-1.5b
-    iara bench ./model --steps 500";
+    iara bench /media/llm-data/models/qwen2.5-0.5b
+    iara bench /media/llm-data/models/qwen2.5-1.5b --steps 20
+    iara bench ./model --prompt 'Hello world' --seq-len 1024";
 
 const INFO_HELP: &str = "\
 iara info -- show GPU device information
@@ -307,24 +332,63 @@ fn parse_bench(args: &[String]) -> Cli {
     }
 
     let mut model_path: Option<String> = None;
-    let mut steps: usize = 100;
+    let mut prompt: Option<String> = None;
+    let mut n_tokens: usize = 128;
+    let mut warmup_steps: usize = 3;
+    let mut bench_steps: usize = 10;
+    let mut batch_size: usize = 1;
+    let mut seq_len: usize = 512;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--prompt" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --prompt requires a text argument");
+                    process::exit(1);
+                }
+                prompt = Some(args[i].clone());
+            }
+            "--n-tokens" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --n-tokens requires a number");
+                    process::exit(1);
+                }
+                n_tokens = parse_positive_usize(&args[i], "--n-tokens");
+            }
+            "--warmup" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --warmup requires a number");
+                    process::exit(1);
+                }
+                warmup_steps = parse_positive_usize(&args[i], "--warmup");
+            }
             "--steps" => {
                 i += 1;
                 if i >= args.len() {
                     eprintln!("error: --steps requires a number");
                     process::exit(1);
                 }
-                steps = match args[i].parse() {
-                    Ok(s) if s > 0 => s,
-                    _ => {
-                        eprintln!("error: --steps must be a positive integer, got '{}'", args[i]);
-                        process::exit(1);
-                    }
-                };
+                bench_steps = parse_positive_usize(&args[i], "--steps");
+            }
+            "--batch-size" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --batch-size requires a number");
+                    process::exit(1);
+                }
+                batch_size = parse_positive_usize(&args[i], "--batch-size");
+            }
+            "--seq-len" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --seq-len requires a number");
+                    process::exit(1);
+                }
+                seq_len = parse_positive_usize(&args[i], "--seq-len");
             }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for bench");
@@ -350,7 +414,26 @@ fn parse_bench(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Bench(BenchArgs { model_path, steps })
+    Cli::Bench(BenchArgs {
+        model_path,
+        prompt: prompt.unwrap_or_else(|| BenchArgs::DEFAULT_PROMPT.to_string()),
+        n_tokens,
+        warmup_steps,
+        bench_steps,
+        batch_size,
+        seq_len,
+    })
+}
+
+/// Parse a positive usize from a CLI argument string, exiting on error.
+fn parse_positive_usize(s: &str, flag: &str) -> usize {
+    match s.parse::<usize>() {
+        Ok(v) if v > 0 => v,
+        _ => {
+            eprintln!("error: {flag} must be a positive integer, got '{s}'");
+            process::exit(1);
+        }
+    }
 }
 
 fn parse_info(args: &[String]) -> Cli {
