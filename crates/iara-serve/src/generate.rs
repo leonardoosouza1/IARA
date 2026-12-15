@@ -241,8 +241,11 @@ pub fn generate_speculative(
                 sequence.push(full_token);
                 generated.push(full_token);
 
-                // Rewind KV cache to only the accepted tokens + 1 from validation.
-                model.rewind_cache(keep_len + 1);
+                // Rewind KV cache: keep only positions 0..keep_len.
+                // The full_token was sampled from validation logits but its
+                // KV entry hasn't been computed — the next forward call will
+                // process it as the new token.
+                model.rewind_cache(keep_len);
 
                 if let Some(eos) = config.stop_token {
                     if full_token == eos {

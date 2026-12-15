@@ -798,9 +798,9 @@ impl GpuContext {
     ///
     /// `probs[v] = exp(logits[v] / temperature) / sum_v exp(logits[v] / temperature)`.
     ///
-    /// Dispatches `softmax_row_f32` from `loss.hip`. Runs single-threaded
-    /// on the GPU (designed for one row at a time during autoregressive
-    /// generation, not training batches).
+    /// Dispatches `softmax_row_f32` from `loss.hip`. Uses 256 threads
+    /// cooperating on one row (block-parallel max/exp/sum/normalize).
+    /// Designed for autoregressive generation (one row at a time).
     ///
     /// # Safety
     /// `logits` and `probs` must be valid device allocations of `vocab` floats.
@@ -814,7 +814,7 @@ impl GpuContext {
         // Kernel signature: (const float* logits, float* probs, int V, float temperature)
         // Single block of 256 threads cooperating on one row.
         let block = 256u32;
-        let smem = (block / self.wave_size * 4) as usize; // scratch for block reductions
+        let smem = block / self.wave_size * 4; // scratch for block reductions (bytes)
         let mut args = Args::new()
             .ptr(logits.0 as *const f32)
             .ptr_mut(probs.0 as *mut f32)

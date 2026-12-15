@@ -68,22 +68,22 @@ extern "C" __global__ void fused_attn_decode_f32(
     }
     __syncthreads();
 
-    // Phase 2: Softmax (numerically stable)
-    __shared__ float warp_max[8];
-    __shared__ float warp_sum[8];
-    int warp_id = tid >> 5;
-    int lane = tid & 31;
+    // Phase 2: Softmax (numerically stable, wave-size portable)
+    constexpr int NUM_WARPS = 256 / WAVE;
+    __shared__ float warp_max[NUM_WARPS];
+    __shared__ float warp_sum[NUM_WARPS];
+    int warp_id = tid / WAVE;
+    int lane = tid & (WAVE - 1);
 
     float local_max = -INFINITY;
     for (int s = tid; s < kv_len; s += blockDim.x)
         local_max = fmaxf(local_max, smem[s]);
-    for (int off = 16; off >= 1; off >>= 1)
-        local_max = fmaxf(local_max, __shfl_xor(local_max, off));
+    local_max = wave_max_f32(local_max);
     if (lane == 0) warp_max[warp_id] = local_max;
     __syncthreads();
-    if (tid < 8) {
+    if (tid < NUM_WARPS) {
         float v = warp_max[tid];
-        for (int off = 4; off >= 1; off >>= 1)
+        for (int off = NUM_WARPS / 2; off >= 1; off >>= 1)
             v = fmaxf(v, __shfl_down(v, off));
         if (tid == 0) warp_max[0] = v;
     }
@@ -96,13 +96,12 @@ extern "C" __global__ void fused_attn_decode_f32(
         smem[s] = e;
         local_sum += e;
     }
-    for (int off = 16; off >= 1; off >>= 1)
-        local_sum += __shfl_xor(local_sum, off);
+    local_sum = wave_sum_f32(local_sum);
     if (lane == 0) warp_sum[warp_id] = local_sum;
     __syncthreads();
-    if (tid < 8) {
+    if (tid < NUM_WARPS) {
         float v = warp_sum[tid];
-        for (int off = 4; off >= 1; off >>= 1)
+        for (int off = NUM_WARPS / 2; off >= 1; off >>= 1)
             v += __shfl_down(v, off);
         if (tid == 0) warp_sum[0] = v;
     }

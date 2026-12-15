@@ -138,7 +138,7 @@ impl Linear {
     /// - dx = dy @ W (if `dx` is Some, OVERWRITTEN)
     pub fn backward(
         &self,
-        gpu: &GpuContext,
+        gpu: &mut GpuContext,
         x: TensorView<'_>,
         dy: TensorView<'_>,
         dx: Option<TensorView<'_>>,
@@ -155,6 +155,15 @@ impl Linear {
                 1.0, 1.0,
                 true, false,
             ).expect("Linear::backward: dW");
+        }
+
+        // db[m] += col_sum(dy[n,m])
+        if let Some(ref bias) = self.bias {
+            let bg = GpuPtr(bias.grad().ptr() as *mut c_void);
+            unsafe {
+                gpu.col_sum(vptr(dy), bg, n, m)
+                    .expect("Linear::backward: db");
+            }
         }
 
         // dx[n,k] = dy[n,m] @ W[m,k]
