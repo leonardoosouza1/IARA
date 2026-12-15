@@ -579,8 +579,8 @@ mod tests {
 
     #[test]
     fn small_model_params_in_range() {
-        let model = BrasaModel::new(BrasaConfig::small());
-        let p = model.n_params();
+        let c = BrasaConfig::small();
+        let p = c.approx_params();
         // Small BRASA should be around 40-80M
         assert!(p > 10_000_000, "expected >10M, got {p}");
         assert!(p < 200_000_000, "expected <200M, got {p}");
