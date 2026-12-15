@@ -10,12 +10,14 @@
 //! - [`trainer`] — `Trainer` struct: main training loop, resume, checkpoint.
 //! - [`metrics`] — Loss, throughput, LR tracking with formatted logging.
 //! - [`init`] — Deterministic model initialization (Kaiming uniform, N(0,1)).
+//! - [`model`] — `TransformerModel`: embeddings + block stack + head, forward/backward.
 
 pub mod config;
 pub mod hf_config;
 pub mod hf_loader;
 pub mod init;
 pub mod metrics;
+pub mod model;
 pub mod trainer;
 
 // ── Convenience re-exports ──────────────────────────────────────────────
@@ -30,4 +32,5 @@ pub use init::{
     ParamKind, ParamSpec,
 };
 pub use metrics::Metrics;
+pub use model::{ModelBuffers, TransformerModel};
 pub use trainer::{TrainError, TrainResult, Trainer};
