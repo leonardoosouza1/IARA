@@ -130,14 +130,52 @@ impl ByteDataset {
                 break;
             }
             let offset = sample_idx * window;
-            for j in 0..seq_len {
-                input.push(self.byte_at(offset + j));
-                target.push(self.byte_at(offset + j + 1));
-            }
+            let src = unsafe {
+                std::slice::from_raw_parts(self.ptr.add(offset), window)
+            };
+            input.extend_from_slice(&src[..seq_len]);
+            target.extend_from_slice(&src[1..]);
             actual += 1;
         }
 
         ByteBatch { input, target, seq_len, batch_size: actual }
+    }
+
+    /// Fill a pre-allocated batch in-place (zero allocation in hot loop).
+    ///
+    /// `batch.input` and `batch.target` must be large enough for `batch_size * seq_len`.
+    /// Returns the actual number of samples filled.
+    pub fn fill_batch(&self, batch_idx: usize, batch_size: usize, seq_len: usize, batch: &mut ByteBatch) -> usize {
+        let window = seq_len + 1;
+        let total_samples = self.num_samples(seq_len);
+        let cap = batch_size * seq_len;
+
+        if batch.input.len() < cap {
+            batch.input.resize(cap, 0);
+        }
+        if batch.target.len() < cap {
+            batch.target.resize(cap, 0);
+        }
+
+        let mut actual = 0;
+        for i in 0..batch_size {
+            let sample_idx = batch_idx * batch_size + i;
+            if sample_idx >= total_samples {
+                break;
+            }
+            let offset = sample_idx * window;
+            let dst_offset = i * seq_len;
+            let src = unsafe {
+                std::slice::from_raw_parts(self.ptr.add(offset), window)
+            };
+            batch.input[dst_offset..dst_offset + seq_len].copy_from_slice(&src[..seq_len]);
+            batch.target[dst_offset..dst_offset + seq_len].copy_from_slice(&src[1..]);
+            actual += 1;
+        }
+
+        batch.seq_len = seq_len;
+        batch.batch_size = actual;
+        actual
     }
 }
 
@@ -161,12 +199,15 @@ pub struct ByteLoader<'a> {
     current_batch: usize,
     num_batches: usize,
     epoch: usize,
+    /// Pre-allocated batch buffer — reused every step (zero alloc in hot loop).
+    reusable_batch: ByteBatch,
 }
 
 impl<'a> ByteLoader<'a> {
     /// Create a new loader over the dataset.
     pub fn new(dataset: &'a ByteDataset, batch_size: usize, seq_len: usize) -> Self {
         let num_batches = dataset.num_batches(batch_size, seq_len);
+        let cap = batch_size * seq_len;
         Self {
             dataset,
             batch_size,
@@ -174,6 +215,12 @@ impl<'a> ByteLoader<'a> {
             current_batch: 0,
             num_batches,
             epoch: 0,
+            reusable_batch: ByteBatch {
+                input: vec![0u8; cap],
+                target: vec![0u8; cap],
+                seq_len,
+                batch_size,
+            },
         }
     }
 
@@ -191,6 +238,23 @@ impl<'a> ByteLoader<'a> {
     pub fn reset(&mut self) {
         self.current_batch = 0;
         self.epoch += 1;
+    }
+
+    /// Fetch the next batch into the pre-allocated buffer (zero allocation).
+    ///
+    /// Returns a reference to the internal batch, or None if epoch is done.
+    pub fn next_batch(&mut self) -> Option<&ByteBatch> {
+        if self.current_batch >= self.num_batches {
+            return None;
+        }
+        let actual = self.dataset.fill_batch(
+            self.current_batch, self.batch_size, self.seq_len, &mut self.reusable_batch,
+        );
+        self.current_batch += 1;
+        if actual == 0 {
+            return None;
+        }
+        Some(&self.reusable_batch)
     }
 }
 

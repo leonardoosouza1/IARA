@@ -47,6 +47,8 @@ pub struct BrasaTrainConfig {
     pub max_grad_norm: f32,
     /// Gradient accumulation steps.
     pub grad_accum_steps: usize,
+    /// Print per-step GPU profiling for first 10 steps.
+    pub profile: bool,
 }
 
 impl BrasaTrainConfig {
@@ -66,6 +68,7 @@ impl BrasaTrainConfig {
             ckpt_dir: PathBuf::from("/media/llm-data/models/brasa-ckpt"),
             max_grad_norm: 1.0,
             grad_accum_steps: 1,
+            profile: false,
         }
     }
 
@@ -138,6 +141,12 @@ pub struct BrasaTrainer {
     /// Total training steps (epochs * steps_per_epoch), set at train() start.
     /// Used for cosine decay horizon instead of the warmup * 100 heuristic.
     total_steps: u64,
+    /// Pre-allocated GPU buffer for batch input bytes (avoids hipMalloc per step).
+    batch_input_dev: GpuPtr,
+    /// Pre-allocated GPU buffer for batch target bytes.
+    batch_target_dev: GpuPtr,
+    /// Capacity of the pre-allocated batch buffers (in bytes).
+    batch_buf_cap: usize,
 }
 
 impl BrasaTrainer {
@@ -162,6 +171,9 @@ impl BrasaTrainer {
             interval_bytes: 0,
             gpu_initialized: false,
             total_steps: 0,
+            batch_input_dev: GpuPtr(std::ptr::null_mut()),
+            batch_target_dev: GpuPtr(std::ptr::null_mut()),
+            batch_buf_cap: 0,
         }
     }
 
@@ -255,52 +267,80 @@ impl BrasaTrainer {
             println!("epoch {}/{}: {} batches",
                 epoch + 1, self.config.epochs, loader.batches_per_epoch());
 
-            while let Some(batch) = loader.next() {
+            while let Some(batch) = loader.next_batch() {
                 let bytes_in_batch = batch.batch_size * batch.seq_len;
+                let profiling = self.config.profile && self.global_step < 10;
 
                 // ── 1. Zero gradients ───────────────────────────────
+                let t0 = Instant::now();
                 self.model.zero_grad(gpu);
+                if profiling { gpu.synchronize().ok(); }
+                let t_zero_grad = t0.elapsed();
 
                 // ── 2. Forward + loss on GPU ────────────────────────
-                // Upload full batch bytes to GPU once, then process each sample
-                // from GPU memory — eliminates per-sample H2D round-trips.
+                let t1 = Instant::now();
                 let total_bytes = batch.batch_size * batch.seq_len;
-                let input_dev = gpu.alloc_bytes(total_bytes)
-                    .expect("alloc batch input bytes");
-                let target_dev = gpu.alloc_bytes(total_bytes)
-                    .expect("alloc batch target bytes");
+                if total_bytes > self.batch_buf_cap {
+                    if !self.batch_input_dev.is_null() {
+                        unsafe {
+                            iara_hip::ffi::hipFree(self.batch_input_dev.0);
+                            iara_hip::ffi::hipFree(self.batch_target_dev.0);
+                        }
+                    }
+                    self.batch_input_dev = gpu.alloc_bytes(total_bytes)
+                        .expect("alloc batch input bytes");
+                    self.batch_target_dev = gpu.alloc_bytes(total_bytes)
+                        .expect("alloc batch target bytes");
+                    self.batch_buf_cap = total_bytes;
+                }
                 unsafe {
-                    gpu.copy_h2d_bytes(&batch.input[..total_bytes], input_dev)
+                    gpu.copy_h2d_bytes(&batch.input[..total_bytes], self.batch_input_dev)
                         .expect("H2D batch input");
-                    gpu.copy_h2d_bytes(&batch.target[..total_bytes], target_dev)
+                    gpu.copy_h2d_bytes(&batch.target[..total_bytes], self.batch_target_dev)
                         .expect("H2D batch target");
                 }
+                if profiling { gpu.synchronize().ok(); }
+                let t_h2d = t1.elapsed();
 
-                let mut batch_loss = 0.0;
+                let loss_accum_dev = self.model.loss_accum_dev(gpu);
+                unsafe {
+                    gpu.fill_f32(loss_accum_dev, 0.0, 1)
+                        .expect("zero loss accumulator");
+                }
+
+                let t2 = Instant::now();
+                let mut t_fwd_total = std::time::Duration::ZERO;
+                let mut t_bwd_total = std::time::Duration::ZERO;
+
                 for s in 0..batch.batch_size {
                     let offset = s * batch.seq_len;
-                    let in_ptr = GpuPtr((input_dev.0 as usize + offset) as *mut c_void);
-                    let tgt_ptr = GpuPtr((target_dev.0 as usize + offset) as *mut c_void);
-                    let loss = self.model.forward_loss_gpu_dev(
-                        in_ptr, tgt_ptr, batch.seq_len, gpu,
+                    let in_ptr = GpuPtr((self.batch_input_dev.0 as usize + offset) as *mut c_void);
+                    let tgt_ptr = GpuPtr((self.batch_target_dev.0 as usize + offset) as *mut c_void);
+
+                    let tf = Instant::now();
+                    self.model.forward_loss_gpu_dev_accum(
+                        in_ptr, tgt_ptr, batch.seq_len, loss_accum_dev, gpu,
                     );
-                    batch_loss += loss;
+                    if profiling { gpu.synchronize().ok(); }
+                    t_fwd_total += tf.elapsed();
 
-                    // ── 3. Backward ─────────────────────────────────
+                    let tb = Instant::now();
                     self.model.backward_gpu(gpu);
+                    if profiling { gpu.synchronize().ok(); }
+                    t_bwd_total += tb.elapsed();
                 }
-                let mean_loss = batch_loss / batch.batch_size as f64;
+                let t_fwd_bwd = t2.elapsed();
 
-                // Free batch device buffers.
+                // Single D2H for the entire batch loss.
+                let mut batch_loss_buf = [0.0f32; 1];
                 unsafe {
-                    iara_hip::ffi::hipFree(input_dev.0);
-                    iara_hip::ffi::hipFree(target_dev.0);
+                    gpu.copy_d2h(loss_accum_dev, &mut batch_loss_buf)
+                        .expect("D2H batch loss");
                 }
+                let mean_loss = batch_loss_buf[0] as f64 / batch.batch_size as f64;
 
                 // ── 3b. Scale gradients by 1/batch_size ────────────
-                // The backward pass accumulates gradients across samples
-                // but does not divide, so effective LR would scale with
-                // batch_size without this normalization.
+                let t3 = Instant::now();
                 if batch.batch_size > 1 {
                     let scale = 1.0 / batch.batch_size as f32;
                     for p in self.model.params_mut() {
@@ -312,12 +352,33 @@ impl BrasaTrainer {
                         }
                     }
                 }
+                if profiling { gpu.synchronize().ok(); }
+                let t_grad_scale = t3.elapsed();
 
                 // ── 4. AdamW optimizer step ──────────────────────────
+                let t4 = Instant::now();
                 let lr = self.current_lr();
                 self.model.adam_step(
                     lr, 0.9, 0.999, 1e-8, self.config.weight_decay, gpu,
                 );
+                if profiling { gpu.synchronize().ok(); }
+                let t_adam = t4.elapsed();
+
+                if profiling {
+                    let t_total = t0.elapsed();
+                    eprintln!("[profile step {}] total={:.1}ms | zero_grad={:.1}ms h2d={:.1}ms fwd={:.1}ms bwd={:.1}ms grad_scale={:.1}ms adam={:.1}ms | fwd/sample={:.1}ms bwd/sample={:.1}ms",
+                        self.global_step,
+                        t_total.as_secs_f64() * 1000.0,
+                        t_zero_grad.as_secs_f64() * 1000.0,
+                        t_h2d.as_secs_f64() * 1000.0,
+                        t_fwd_total.as_secs_f64() * 1000.0,
+                        t_bwd_total.as_secs_f64() * 1000.0,
+                        t_grad_scale.as_secs_f64() * 1000.0,
+                        t_adam.as_secs_f64() * 1000.0,
+                        t_fwd_total.as_secs_f64() * 1000.0 / batch.batch_size as f64,
+                        t_bwd_total.as_secs_f64() * 1000.0 / batch.batch_size as f64,
+                    );
+                }
 
                 // Accumulate metrics.
                 self.accum_loss += mean_loss;
@@ -332,6 +393,8 @@ impl BrasaTrainer {
                 {
                     last_metrics = self.emit_metrics(epoch);
                     println!("{}", last_metrics.log_line());
+                    use std::io::Write;
+                    std::io::stdout().flush().ok();
                 }
 
                 // Checkpoint.
@@ -394,7 +457,11 @@ impl BrasaTrainer {
         m
     }
 
-    /// Save a checkpoint of the model weights.
+    /// Save a checkpoint of model weights and optimizer state.
+    ///
+    /// Writes the safetensors file for model weights, plus a companion
+    /// `.optstate` file with Adam m/v moments so training can resume
+    /// without losing momentum.
     fn save_checkpoint(&self) -> Result<(), String> {
         let dir = &self.config.ckpt_dir;
         std::fs::create_dir_all(dir)
@@ -402,6 +469,7 @@ impl BrasaTrainer {
 
         let path = dir.join(format!("brasa-step-{}.safetensors", self.global_step));
 
+        // 1. Save model weights.
         let params = self.model.params();
         let mut writer = iara_ckpt::CheckpointWriter::new(&path);
 
@@ -419,8 +487,127 @@ impl BrasaTrainer {
         writer.finish()
             .map_err(|e| format!("checkpoint write failed: {e}"))?;
 
-        println!("  checkpoint saved: {}", path.display());
+        // 2. Save optimizer state (Adam m and v moments).
+        let opt_path = path.with_extension("optstate");
+        let opt_params: Vec<iara_ckpt::OptimizerParam> = params
+            .iter()
+            .map(|p| {
+                let m = p.m().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
+                let v = p.v().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
+                iara_ckpt::OptimizerParam {
+                    name: p.name().to_string(),
+                    step: self.global_step,
+                    m,
+                    v,
+                }
+            })
+            .collect();
+        iara_ckpt::save_optimizer_state(&opt_path, &opt_params)
+            .map_err(|e| format!("optimizer state save failed: {e}"))?;
+
+        println!("  checkpoint saved: {} + {}", path.display(), opt_path.display());
         Ok(())
+    }
+
+    /// Load model weights and optimizer state from a checkpoint.
+    ///
+    /// Loads the safetensors file for model weights, and the companion
+    /// `.optstate` file for Adam m/v moments (if present). Old checkpoints
+    /// without an `.optstate` file are supported: m/v stay zero-initialized
+    /// (backward compatible).
+    ///
+    /// Returns the restored global step (0 if no optimizer state was found).
+    pub fn load_checkpoint(
+        &mut self,
+        path: &std::path::Path,
+        gpu: &mut GpuContext,
+    ) -> Result<u64, String> {
+        self.ensure_gpu_init(gpu);
+
+        let ckpt = iara_ckpt::SafetensorsFile::open(path)
+            .map_err(|e| format!("cannot open checkpoint: {e}"))?;
+
+        // 1. Load model weights.
+        let mut loaded = 0usize;
+        for p in self.model.params_mut() {
+            let name = p.name().to_string();
+            if let Ok(raw_bytes) = ckpt.tensor_data(&name) {
+                let n_floats = raw_bytes.len() / 4;
+                let data: Vec<f32> = (0..n_floats)
+                    .map(|i| {
+                        let b = [
+                            raw_bytes[i * 4],
+                            raw_bytes[i * 4 + 1],
+                            raw_bytes[i * 4 + 2],
+                            raw_bytes[i * 4 + 3],
+                        ];
+                        f32::from_le_bytes(b)
+                    })
+                    .collect();
+                unsafe {
+                    gpu.copy_h2d(
+                        &data,
+                        GpuPtr(p.weight().ptr() as *mut c_void),
+                    )
+                    .map_err(|e| format!("H2D weight '{}': {e}", name))?;
+                }
+                loaded += 1;
+            }
+        }
+        println!("  loaded {loaded} weight tensors from checkpoint");
+
+        // 2. Load optimizer state if the companion file exists.
+        let opt_path = path.with_extension("optstate");
+        let mut restored_step = 0u64;
+        if opt_path.exists() {
+            let opt_states = iara_ckpt::load_optimizer_state(&opt_path)
+                .map_err(|e| format!("cannot load optimizer state: {e}"))?;
+            if !opt_states.is_empty() {
+                restored_step = opt_states[0].step;
+                let params = self.model.params_mut();
+                for (os, p) in opt_states.iter().zip(params.into_iter()) {
+                    if os.m.len() == p.len() {
+                        unsafe {
+                            gpu.copy_h2d(
+                                &os.m,
+                                GpuPtr(p.m().ptr() as *mut c_void),
+                            )
+                            .map_err(|e| format!("H2D m '{}': {e}", os.name))?;
+                        }
+                    }
+                    if os.v.len() == p.len() {
+                        unsafe {
+                            gpu.copy_h2d(
+                                &os.v,
+                                GpuPtr(p.v().ptr() as *mut c_void),
+                            )
+                            .map_err(|e| format!("H2D v '{}': {e}", os.name))?;
+                        }
+                    }
+                }
+                println!(
+                    "  optimizer state loaded: {} params, resuming from step {}",
+                    opt_states.len(),
+                    restored_step,
+                );
+            }
+        } else {
+            println!("  no optimizer state found (old checkpoint), m/v stay zero");
+        }
+
+        self.global_step = restored_step;
+        Ok(restored_step)
+    }
+}
+
+impl Drop for BrasaTrainer {
+    fn drop(&mut self) {
+        if !self.batch_input_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.batch_input_dev.0); }
+        }
+        if !self.batch_target_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.batch_target_dev.0); }
+        }
     }
 }
 

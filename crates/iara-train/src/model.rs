@@ -1834,18 +1834,26 @@ impl TransformerModel {
     ) {
         let n_new = b * new_len;
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
-
-        // norm1
-        match &self.blocks[block_idx].norm1 {
-            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
-            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
-        }
-
-        // Save residual
         let res_ptr = gpu_ptr_of(&ibufs.residual);
-        unsafe {
-            gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
-                .expect("D2D residual save");
+
+        // norm1 + save residual (fused: 1 launch instead of 2)
+        if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm1.rms_params() {
+            unsafe {
+                gpu.fused_rmsnorm_residual(
+                    gpu_ptr_of(&ibufs.x), gpu_ptr_of(&ibufs.norm_out), res_ptr,
+                    w_ptr, gpu_ptr_of(&ibufs.norm_rstd),
+                    n_new, d, eps,
+                ).expect("fused_rmsnorm_residual norm1");
+            }
+        } else {
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(_) => unreachable!(),
+            }
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
         }
 
         // Q/K/V projections
@@ -1917,39 +1925,31 @@ impl TransformerModel {
         // Output projection
         self.blocks[block_idx].attention.out_proj.forward(gpu, ibufs.attn_buf.view(), ibufs.x.view());
 
-        // Fused residual add + norm2: saves 1 kernel launch + 1 VRAM round-trip per block.
-        // x = x + residual (in-place), then norm_out = rms_norm(x).
-        // Falls back to separate add + norm for LayerNorm.
+        // post-attn add + norm2 + save residual (fused: 1 launch instead of 3)
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
         let res_ptr = gpu_ptr_of(&ibufs.residual);
-        match &self.blocks[block_idx].norm2 {
-            NormLayer::RMS(rms) => {
-                unsafe {
-                    gpu.fused_add_rms_norm_fwd(
-                        gpu_ptr_of(&ibufs.x),
-                        res_ptr,
-                        gpu_ptr_of(&ibufs.norm_out),
-                        gpu_ptr_of(rms.weight.weight()),
-                        gpu_ptr_of(&ibufs.norm_rstd),
-                        n_new,
-                        d,
-                        rms.eps,
-                    ).expect("fused_add_rms_norm post-attn");
-                }
+        if let Some((w_ptr, _d, eps)) = self.blocks[block_idx].norm2.rms_params() {
+            unsafe {
+                gpu.fused_residual_add_rmsnorm(
+                    gpu_ptr_of(&ibufs.x), res_ptr, res_ptr,
+                    gpu_ptr_of(&ibufs.norm_out), w_ptr,
+                    gpu_ptr_of(&ibufs.norm_rstd),
+                    n_new, d, eps,
+                ).expect("fused_residual_add_rmsnorm post-attn");
             }
-            NormLayer::LN(ln) => {
-                unsafe {
-                    gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
-                        .expect("residual add post-attn");
-                }
-                ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view());
+        } else {
+            unsafe {
+                gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                    .expect("residual add post-attn");
             }
-        }
-
-        // Save residual for MLP (x now contains x + residual from fused/separate add above)
-        unsafe {
-            gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
-                .expect("D2D residual save mlp");
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+                NormLayer::RMS(_) => unreachable!(),
+            }
+            unsafe {
+                gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
         }
 
         // MLP

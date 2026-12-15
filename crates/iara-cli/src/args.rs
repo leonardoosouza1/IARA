@@ -108,6 +108,8 @@ pub struct BrasaTrainArgs {
     pub ckpt_every: Option<usize>,
     /// Maximum gradient norm for clipping (default: 1.0).
     pub max_grad_norm: Option<f32>,
+    /// Print GPU profiling for first 10 steps.
+    pub profile: Option<bool>,
 }
 
 /// Arguments for `iara brasa generate`.
@@ -710,6 +712,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
     let mut log_every: Option<usize> = None;
     let mut ckpt_every: Option<usize> = None;
     let mut max_grad_norm: Option<f32> = None;
+    let mut profile: Option<bool> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -817,6 +820,9 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                     process::exit(1);
                 }));
             }
+            "--profile" => {
+                profile = Some(true);
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for brasa train");
                 eprintln!();
@@ -842,7 +848,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
 
     Cli::Brasa(BrasaArgs::Train(BrasaTrainArgs {
         config, preset, data, output, epochs, lr, batch_size,
-        log_every, ckpt_every, max_grad_norm,
+        log_every, ckpt_every, max_grad_norm, profile,
     }))
 }
 

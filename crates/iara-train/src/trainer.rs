@@ -310,28 +310,31 @@ impl Trainer {
         }
 
         // 3. Gradient accumulation.
+        //    The backward pass accumulates gradients directly into the
+        //    parameter gradient buffers. `op.g` aliases `np.grad()` (they
+        //    share the same GPU memory via build_optim_params), so the
+        //    backward output is already in `op.g`. We skip zero_grad
+        //    between micro-batches, letting backward accumulate naturally.
+        //    When all micro-batches are done, we scale the sum by
+        //    1/grad_accum_steps to obtain the mean gradient.
         if self.config.training.grad_accum_steps > 1 {
-            if let Some(gpu) = self.gpu.as_mut() {
-                let scale = self.grad_accum.scale();
-                for (op, np) in self.optim_params.iter_mut().zip(self.nn_params.iter()) {
-                    // axpy: op.g += scale * np.grad()
-                    assert_eq!(op.g.len(), np.grad().len());
-                    let n = op.g.len();
-                    let dst = iara_hip::dispatch::GpuPtr(
-                        op.g.as_f32_ptr_mut() as *mut std::ffi::c_void,
-                    );
-                    let src = iara_hip::dispatch::GpuPtr(
-                        np.grad().as_f32_ptr() as *mut std::ffi::c_void,
-                    );
-                    unsafe {
-                        gpu.axpy_f32(src, dst, scale, n)
-                            .expect("grad accumulation axpy failed");
-                    }
-                }
-                self.grad_accum.tick();
-            }
+            self.grad_accum.tick();
             if !self.grad_accum.is_ready() {
                 return Ok(());
+            }
+            // All micro-batches accumulated. Scale to mean gradient.
+            if let Some(gpu) = self.gpu.as_mut() {
+                let scale = self.grad_accum.scale();
+                for op in &mut self.optim_params {
+                    let n = op.g.len();
+                    let g_ptr = iara_hip::dispatch::GpuPtr(
+                        op.g.as_f32_ptr_mut() as *mut std::ffi::c_void,
+                    );
+                    unsafe {
+                        gpu.scale_f32(g_ptr, g_ptr, scale, n)
+                            .expect("scale accumulated gradients");
+                    }
+                }
             }
         }
 

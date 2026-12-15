@@ -106,6 +106,22 @@ Data outputs (checkpoints, training runs, benchmarks) go to `/media/llm-data/`, 
 - Keep the crate dependency chain clean. No circular dependencies.
 - One concern per crate. If a change doesn't fit an existing crate, propose a new one.
 
+## GPU Architecture Rules (MANDATORY for all agents)
+
+The training/inference hot loop MUST NOT touch the CPU. CPU loads data and orchestrates; once data is in VRAM, everything runs on GPU until end of step. The only D2H allowed in the hot loop is 1 loss scalar (4 bytes) per step.
+
+**The 7 sins (all were real bugs in this project):**
+
+1. **hipMalloc/hipFree in hot loop** — ~100-200μs each + implicit GPU sync. Pre-allocate once, reuse with lazy grow pattern (`if new_size > cap { realloc }`).
+2. **D2H in forward/backward** — Each `copy_d2h` forces sync. Accumulate on GPU with `axpy_f32`, read ONCE at end of step.
+3. **CPU loop over GPU params** — Each iteration dispatches 1+ kernels sequentially. Fuse into single kernel when possible.
+4. **Separate kernels sharing data** — ~5-10μs launch overhead on AMD + data re-read. Fuse: `norm+save` → `fused_rmsnorm_residual`, `add+norm+save` → `fused_residual_add_rmsnorm`, etc.
+5. **Training-only work in inference path** — Don't save activations (residual, gate_pre_act) during inference. Separate paths.
+6. **Heap allocation in hot loop** — `Vec::new()`/`Vec::with_capacity()` per step. Pre-allocate buffer in struct, reuse.
+7. **Byte-by-byte data copy** — Use `copy_from_slice` / `extend_from_slice`, not `push` in a loop.
+
+**Diagnosis:** CPU >50% in htop during training = CPU bottleneck. GPU utilization low in `rocm-smi` = launch overhead or syncs. Throughput drops with batch size = D2H proportional to batch.
+
 ## What NOT to do
 
 - **Never hardcode wave size** (32 or 64) in kernels. Use `WAVE` from the build system.
@@ -114,3 +130,5 @@ Data outputs (checkpoints, training runs, benchmarks) go to `/media/llm-data/`, 
 - **Never mock GPU tests.** Real hardware or skip the test.
 - **Never write data to the system disk.** Use `/media/llm-data/`.
 - **Never introduce circular crate dependencies.** The chain flows one way: hip -> kernels/tensor -> nn/optim/data/ckpt -> train/serve/cli.
+- **Never allocate memory (GPU or heap) in the training/inference hot loop.** Pre-allocate everything.
+- **Never copy data D2H mid-forward.** Accumulate on GPU, read once at the end.

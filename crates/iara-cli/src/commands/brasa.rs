@@ -78,6 +78,7 @@ fn run_train(args: &BrasaTrainArgs) {
         ckpt_dir: std::path::PathBuf::from(&ckpt_dir),
         max_grad_norm,
         grad_accum_steps: 1,
+        profile: args.profile.unwrap_or(false),
     };
 
     let mut trainer = iara_brasa::BrasaTrainer::new(train_config);
@@ -466,7 +467,7 @@ mod tests {
         let a = BrasaTrainArgs {
             config: None, preset: Some("tiny".into()), data: None, output: None,
             epochs: None, lr: None, batch_size: None, log_every: None,
-            ckpt_every: None, max_grad_norm: None,
+            ckpt_every: None, max_grad_norm: None, profile: None,
         };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 128);
@@ -477,7 +478,7 @@ mod tests {
         let a = BrasaTrainArgs {
             config: None, preset: Some("small".into()), data: None, output: None,
             epochs: None, lr: None, batch_size: None, log_every: None,
-            ckpt_every: None, max_grad_norm: None,
+            ckpt_every: None, max_grad_norm: None, profile: None,
         };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 512);

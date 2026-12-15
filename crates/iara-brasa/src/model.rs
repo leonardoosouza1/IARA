@@ -267,8 +267,10 @@ pub struct BrasaModel {
     target_ids_cap: usize,
     /// Adam step counter on GPU: `[1]` f32.
     adam_step_dev: GpuPtr,
-    /// Scalar loss accumulator on GPU: `[1]` f32.
+    /// Scalar loss accumulator on GPU: `[1]` f32 (used inside forward_loss_gpu_dev).
     loss_scalar_dev: GpuPtr,
+    /// Batch loss accumulator on GPU: `[1]` f32 (used by trainer to avoid per-sample D2H).
+    loss_accum_dev: GpuPtr,
     /// Sequence length from the last forward pass (for backward).
     last_seq_len: usize,
 }
@@ -329,6 +331,7 @@ impl BrasaModel {
             target_ids_cap: 0,
             adam_step_dev: GpuPtr::null(),
             loss_scalar_dev: GpuPtr::null(),
+            loss_accum_dev: GpuPtr::null(),
             last_seq_len: 0,
         }
     }
@@ -652,6 +655,15 @@ impl BrasaModel {
     }
 
     /// Initialize the Adam step counter on GPU.
+    /// Get (or lazily allocate) the batch loss accumulator on GPU.
+    pub fn loss_accum_dev(&mut self, gpu: &mut GpuContext) -> GpuPtr {
+        if self.loss_accum_dev.is_null() {
+            self.loss_accum_dev = gpu.alloc_f32(1)
+                .expect("alloc loss_accum");
+        }
+        self.loss_accum_dev
+    }
+
     pub fn init_adam(&mut self, gpu: &mut GpuContext) {
         self.adam_step_dev = gpu.alloc_f32(1).expect("alloc adam step");
         unsafe {
@@ -891,6 +903,199 @@ impl BrasaModel {
         loss_scalar[0] as f64 / n as f64
     }
 
+    /// Forward + loss, accumulating loss into `accum_dev` on GPU (no D2H).
+    ///
+    /// Same as `forward_loss_gpu_dev` but adds the per-sample mean loss
+    /// to `accum_dev` on GPU. The caller reads `accum_dev` once after the
+    /// full batch, eliminating per-sample D2H sync.
+    pub fn forward_loss_gpu_dev_accum(
+        &mut self,
+        input_dev: GpuPtr,
+        target_dev: GpuPtr,
+        seq_len: usize,
+        accum_dev: GpuPtr,
+        gpu: &mut GpuContext,
+    ) {
+        let d = self.config.d_model;
+        let n = seq_len;
+        let v = BrasaConfig::VOCAB_SIZE;
+
+        self.last_seq_len = seq_len;
+
+        let need_alloc = match &self.scratch {
+            Some(s) => s.seq_len < seq_len,
+            None => true,
+        };
+        if need_alloc {
+            self.scratch = Some(BrasaScratch::alloc(&self.config, seq_len));
+        }
+        let scratch = self.scratch.as_ref().unwrap();
+
+        // ── 1. ByteEmbed ────────────────────────────────────────
+        self.embed.forward_gpu_dev(
+            &[],
+            input_dev,
+            scratch.x.view(),
+            seq_len,
+            gpu,
+        );
+
+        // ── 2. ConvNgram ────────────────────────────────────────
+        let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+        let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+        unsafe {
+            gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                .expect("D2D save embed for conv");
+        }
+        self.conv.forward_gpu(
+            scratch.residual.view(),
+            &scratch.conv_scratches,
+            scratch.conv_concat.view(),
+            scratch.x.view(),
+            seq_len,
+            gpu,
+        );
+
+        // ── 3. Transformer blocks ───────────────────────────────
+        let batch = 1usize;
+        for block_idx in 0..self.blocks.len() {
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                ),
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
+
+            self.blocks[block_idx].attention.forward(
+                scratch.norm_out.view(),
+                scratch.q_buf.view(),
+                scratch.k_buf.view(),
+                scratch.v_buf.view(),
+                scratch.k_exp.view(),
+                scratch.v_exp.view(),
+                scratch.attn_buf.view(),
+                scratch.attn_scores.view(),
+                scratch.x.view(),
+                batch, seq_len,
+                self.rope_cos_dev, self.rope_sin_dev,
+                gpu,
+            );
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-attn");
+            }
+
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu, scratch.x.view(), scratch.norm_out.view(),
+                    scratch.norm_mean.view(), scratch.norm_rstd.view(),
+                ),
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
+
+            match &self.blocks[block_idx].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.forward(
+                        gpu, scratch.norm_out.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.forward(
+                        gpu, scratch.norm_out.view(),
+                        scratch.mlp_gate.view(), scratch.mlp_up.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+            }
+
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-mlp");
+            }
+        }
+
+        // ── 4. Final norm ───────────────────────────────────────
+        self.final_norm.forward(
+            gpu, scratch.x.view(), scratch.norm_out.view(),
+            scratch.norm_rstd.view(),
+        );
+
+        // ── 5. Output head ──────────────────────────────────────
+        self.head.forward(gpu, scratch.norm_out.view(), scratch.logits.view());
+
+        // ── 6. Convert target u8→i32 on GPU and compute loss ────
+        if self.target_ids_cap < seq_len {
+            if !self.target_ids_dev.is_null() {
+                unsafe { gpu.free(self.target_ids_dev).ok(); }
+            }
+            self.target_ids_dev = gpu.alloc_i32(seq_len)
+                .expect("alloc target_ids");
+            self.target_ids_cap = seq_len;
+        }
+
+        unsafe {
+            gpu.u8_to_i32(target_dev, self.target_ids_dev, seq_len)
+                .expect("u8_to_i32 target conversion on GPU");
+        }
+
+        let logits_ptr = GpuPtr(scratch.logits.ptr() as *mut c_void);
+        let loss_ptr = GpuPtr(scratch.loss_buf.ptr() as *mut c_void);
+        let d_logits_ptr = GpuPtr(scratch.d_logits.ptr() as *mut c_void);
+        let scale = 1.0 / n as f32;
+        unsafe {
+            gpu.cross_entropy_fwd(
+                logits_ptr, self.target_ids_dev, loss_ptr, d_logits_ptr,
+                n, v, scale,
+            ).expect("cross_entropy_fwd");
+        }
+
+        // Reduce per-token loss to scalar on GPU.
+        if self.loss_scalar_dev.is_null() {
+            self.loss_scalar_dev = gpu.alloc_f32(1)
+                .expect("alloc loss_scalar");
+        }
+        unsafe {
+            gpu.reduce_sum_f32(loss_ptr, self.loss_scalar_dev, n)
+                .expect("reduce_sum loss");
+            // Add mean loss (sum/n) to accumulator on GPU: accum += loss_scalar / n
+            // We use axpy: accum = accum + (1/n) * loss_scalar
+            // But since loss is already sum (not mean), we add sum/n = mean.
+            gpu.axpy_f32(self.loss_scalar_dev, accum_dev, 1.0 / n as f32, 1)
+                .expect("accumulate loss on GPU");
+        }
+    }
+
     /// Run the backward pass through all layers.
     ///
     /// Must be called after `forward_loss_gpu`. Uses the saved activations
@@ -1114,6 +1319,9 @@ impl Drop for BrasaModel {
         }
         if !self.loss_scalar_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.loss_scalar_dev.0); }
+        }
+        if !self.loss_accum_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.loss_accum_dev.0); }
         }
     }
 }
