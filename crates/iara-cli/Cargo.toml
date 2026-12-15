@@ -1,11 +1,22 @@
 [package]
 name = "iara-cli"
-description = "CLI: `iara train`, `iara serve`, `iara bench`."
+description = "CLI: `iara train`, `iara serve`, `iara bench`, `iara info`, `iara check`."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "iara"
+path = "src/main.rs"
+
 [dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-kernels = { path = "../iara-kernels" }
+iara-tensor = { path = "../iara-tensor" }
+iara-nn = { path = "../iara-nn" }
 iara-train = { path = "../iara-train" }
 iara-serve = { path = "../iara-serve" }
+iara-ckpt = { path = "../iara-ckpt" }
+iara-data = { path = "../iara-data" }
+iara-optim = { path = "../iara-optim" }

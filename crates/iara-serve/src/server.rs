@@ -1,0 +1,652 @@
+// ============================================================================
+// server.rs — Minimal HTTP/1.1 server (pure Rust, no external crates)
+// ============================================================================
+// Hand-parsed HTTP requests, hand-built JSON responses.
+// Routes:
+//   GET  /health              -> {"status":"ok","version":"0.1.0"}
+//   POST /v1/completions      -> OpenAI-compatible completion
+//   POST /v1/chat/completions -> OpenAI-compatible chat completion
+// ============================================================================
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+/// HTTP method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Options,
+    Unknown(String),
+}
+
+impl Method {
+    fn parse(s: &str) -> Self {
+        match s {
+            "GET" => Method::Get,
+            "POST" => Method::Post,
+            "OPTIONS" => Method::Options,
+            other => Method::Unknown(other.to_string()),
+        }
+    }
+}
+
+/// Parsed HTTP request.
+#[derive(Debug)]
+pub struct HttpRequest {
+    /// HTTP method (GET, POST, etc.)
+    pub method: Method,
+    /// Request path (e.g. "/v1/completions").
+    pub path: String,
+    /// HTTP version string (e.g. "HTTP/1.1").
+    pub version: String,
+    /// Headers as lowercase key -> value.
+    pub headers: HashMap<String, String>,
+    /// Request body (if any).
+    pub body: Vec<u8>,
+}
+
+/// HTTP response to send back.
+pub struct HttpResponse {
+    /// Status code (e.g. 200, 404).
+    pub status: u16,
+    /// Reason phrase (e.g. "OK", "Not Found").
+    pub reason: &'static str,
+    /// Response headers.
+    pub headers: Vec<(&'static str, String)>,
+    /// Response body.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Create a JSON response.
+    pub fn json(status: u16, reason: &'static str, body: &str) -> Self {
+        let body_bytes = body.as_bytes().to_vec();
+        Self {
+            status,
+            reason,
+            headers: vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Content-Length", body_bytes.len().to_string()),
+                ("Access-Control-Allow-Origin", "*".to_string()),
+            ],
+            body: body_bytes,
+        }
+    }
+
+    /// Create a plain text response.
+    pub fn text(status: u16, reason: &'static str, body: &str) -> Self {
+        let body_bytes = body.as_bytes().to_vec();
+        Self {
+            status,
+            reason,
+            headers: vec![
+                ("Content-Type", "text/plain".to_string()),
+                ("Content-Length", body_bytes.len().to_string()),
+            ],
+            body: body_bytes,
+        }
+    }
+
+    /// Serialise into a raw HTTP response byte string.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256 + self.body.len());
+        // Status line.
+        buf.extend_from_slice(
+            format!("HTTP/1.1 {} {}\r\n", self.status, self.reason).as_bytes(),
+        );
+        // Headers.
+        for (key, val) in &self.headers {
+            buf.extend_from_slice(format!("{key}: {val}\r\n").as_bytes());
+        }
+        buf.extend_from_slice(b"\r\n");
+        // Body.
+        buf.extend_from_slice(&self.body);
+        buf
+    }
+}
+
+// ── Request parsing ─────────────────────────────────────────────────────────
+
+/// Parse an HTTP/1.1 request from a TCP stream.
+///
+/// Reads the request line, headers, and body (via Content-Length).
+/// Returns `None` if the connection was closed or the request is malformed.
+pub fn parse_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+
+    // 1. Request line: "METHOD /path HTTP/1.1\r\n"
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None; // connection closed
+    }
+    let request_line = request_line.trim_end();
+    let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let method = Method::parse(parts[0]);
+    let path = parts[1].to_string();
+    let version = parts[2].to_string();
+
+    // 2. Headers.
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            break; // end of headers
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            headers.insert(key.trim().to_lowercase(), val.trim().to_string());
+        }
+    }
+
+    // 3. Body (from Content-Length).
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+
+    Some(HttpRequest {
+        method,
+        path,
+        version,
+        headers,
+        body,
+    })
+}
+
+// ── JSON helpers (hand-written, no serde) ───────────────────────────────────
+
+/// Escape a string for JSON output.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < '\x20' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Extract a string value from a JSON object by key.
+/// Minimal parser — handles `"key": "value"` and `"key": number`.
+/// Does NOT handle nested objects, arrays, or escaped quotes in values.
+pub fn json_get_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = json.find(&needle)?;
+    let after_key = &json[idx + needle.len()..];
+    // Skip whitespace and colon.
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let after_colon = after_colon.trim_start();
+
+    if after_colon.starts_with('"') {
+        // String value.
+        let content = &after_colon[1..];
+        let end = content.find('"')?;
+        Some(content[..end].to_string())
+    } else {
+        // Number or literal: read until comma, brace, or bracket.
+        let end = after_colon
+            .find(|c: char| c == ',' || c == '}' || c == ']')
+            .unwrap_or(after_colon.len());
+        Some(after_colon[..end].trim().to_string())
+    }
+}
+
+/// Extract a number value from a JSON object by key.
+pub fn json_get_f32(json: &str, key: &str) -> Option<f32> {
+    json_get_string(json, key)?.parse().ok()
+}
+
+/// Extract an integer value from a JSON object by key.
+pub fn json_get_usize(json: &str, key: &str) -> Option<usize> {
+    json_get_string(json, key)?.parse().ok()
+}
+
+/// Extract a u64 value from a JSON object by key.
+pub fn json_get_u64(json: &str, key: &str) -> Option<u64> {
+    json_get_string(json, key)?.parse().ok()
+}
+
+/// Extract a JSON array of objects at the given key.
+/// Returns the raw string of the array content (between [ ]).
+pub fn json_get_array(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = json.find(&needle)?;
+    let after_key = &json[idx + needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+
+    if !after_colon.starts_with('[') {
+        return None;
+    }
+
+    // Find matching bracket (handle nesting).
+    let bytes = after_colon.as_bytes();
+    let mut depth = 0i32;
+    let mut end = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    Some(after_colon[..end].to_string())
+}
+
+/// Extract individual JSON objects from an array string.
+/// E.g. `[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]`
+/// Returns `vec![r#"{"role":"user","content":"hi"}"#, ...]`.
+pub fn json_split_array_objects(array_str: &str) -> Vec<String> {
+    let trimmed = array_str.trim();
+    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+
+    let mut objects = Vec::new();
+    let mut depth = 0i32;
+    let mut start = None;
+    let bytes = inner.as_bytes();
+
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start {
+                        objects.push(inner[s..=i].to_string());
+                    }
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
+// ── Route handlers ──────────────────────────────────────────────────────────
+
+/// Handle GET /health.
+fn handle_health() -> HttpResponse {
+    HttpResponse::json(200, "OK", r#"{"status":"ok","version":"0.1.0"}"#)
+}
+
+/// Handle POST /v1/completions (OpenAI-compatible).
+///
+/// Expected body:
+/// ```json
+/// {
+///   "model": "iara-0.1",
+///   "prompt": "Hello, world!",
+///   "max_tokens": 128,
+///   "temperature": 0.7,
+///   "top_p": 0.9,
+///   "seed": 42
+/// }
+/// ```
+fn handle_completions(body: &str) -> HttpResponse {
+    let _prompt = json_get_string(body, "prompt").unwrap_or_default();
+    let _model = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let _max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let _temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let _top_p = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let _seed = json_get_u64(body, "seed").unwrap_or(42);
+
+    // TODO: wire up ModelServer.complete() with the parsed config.
+    // For now, return a stub response in OpenAI format.
+    let prompt_escaped = json_escape(&_prompt);
+    let response = format!(
+        concat!(
+            r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
+            r#""choices":[{{"text":"","index":0,"logprobs":null,"finish_reason":"length"}}],"#,
+            r#""usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
+        ),
+        model = json_escape(&_model),
+    );
+    let _ = prompt_escaped; // used when model is wired up
+    HttpResponse::json(200, "OK", &response)
+}
+
+/// Handle POST /v1/chat/completions (OpenAI-compatible).
+///
+/// Expected body:
+/// ```json
+/// {
+///   "model": "iara-0.1",
+///   "messages": [
+///     {"role": "user", "content": "Hello!"}
+///   ],
+///   "max_tokens": 128,
+///   "temperature": 0.7
+/// }
+/// ```
+fn handle_chat_completions(body: &str) -> HttpResponse {
+    let _model = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let _max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let _temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let _top_p = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let _seed = json_get_u64(body, "seed").unwrap_or(42);
+
+    // Parse messages array.
+    let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
+    let message_objects = json_split_array_objects(&messages_raw);
+
+    // Build a concatenated prompt from messages (role: content).
+    let mut _prompt = String::new();
+    for obj in &message_objects {
+        let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
+        let content = json_get_string(obj, "content").unwrap_or_default();
+        _prompt.push_str(&role);
+        _prompt.push_str(": ");
+        _prompt.push_str(&content);
+        _prompt.push('\n');
+    }
+
+    // TODO: wire up ModelServer.complete() with the concatenated prompt.
+    // For now, return a stub response in OpenAI chat format.
+    let response = format!(
+        concat!(
+            r#"{{"id":"chatcmpl-iara-001","object":"chat.completion","created":0,"model":"{model}","#,
+            r#""choices":[{{"index":0,"message":{{"role":"assistant","content":""}},"finish_reason":"length"}}],"#,
+            r#""usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
+        ),
+        model = json_escape(&_model),
+    );
+    HttpResponse::json(200, "OK", &response)
+}
+
+/// Handle CORS preflight (OPTIONS).
+fn handle_options() -> HttpResponse {
+    HttpResponse {
+        status: 204,
+        reason: "No Content",
+        headers: vec![
+            ("Access-Control-Allow-Origin", "*".to_string()),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS".to_string()),
+            (
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization".to_string(),
+            ),
+            ("Access-Control-Max-Age", "86400".to_string()),
+            ("Content-Length", "0".to_string()),
+        ],
+        body: Vec::new(),
+    }
+}
+
+// ── Router ──────────────────────────────────────────────────────────────────
+
+/// Route a request to the appropriate handler and return the response.
+pub fn route(req: &HttpRequest) -> HttpResponse {
+    // CORS preflight.
+    if req.method == Method::Options {
+        return handle_options();
+    }
+
+    match (&req.method, req.path.as_str()) {
+        (Method::Get, "/health") => handle_health(),
+
+        (Method::Post, "/v1/completions") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            handle_completions(&body_str)
+        }
+
+        (Method::Post, "/v1/chat/completions") => {
+            let body_str = String::from_utf8_lossy(&req.body);
+            handle_chat_completions(&body_str)
+        }
+
+        _ => HttpResponse::json(
+            404,
+            "Not Found",
+            r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#,
+        ),
+    }
+}
+
+// ── Server ──────────────────────────────────────────────────────────────────
+
+/// Server configuration.
+pub struct ServerConfig {
+    /// Address to bind to (e.g. "0.0.0.0").
+    pub host: String,
+    /// Port to listen on.
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8080,
+        }
+    }
+}
+
+/// Handle a single client connection.
+fn handle_client(mut stream: TcpStream) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    match parse_request(&mut stream) {
+        Some(req) => {
+            eprintln!("[iara-serve] {} {} {} (from {})",
+                      format!("{:?}", req.method), req.path, req.version, peer);
+            let resp = route(&req);
+            if let Err(e) = stream.write_all(&resp.to_bytes()) {
+                eprintln!("[iara-serve] write error: {e}");
+            }
+        }
+        None => {
+            eprintln!("[iara-serve] malformed request from {peer}");
+        }
+    }
+}
+
+/// Start the HTTP server. Blocks the calling thread.
+///
+/// Accepts connections sequentially (one at a time). For production use,
+/// spawn threads or use an async runtime.
+pub fn serve(config: &ServerConfig) -> std::io::Result<()> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&addr)?;
+    eprintln!("[iara-serve] listening on {addr}");
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => handle_client(s),
+            Err(e) => {
+                eprintln!("[iara-serve] accept error: {e}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_basic() {
+        assert_eq!(json_escape("hello"), "hello");
+        assert_eq!(json_escape(r#"say "hi""#), r#"say \"hi\""#);
+        assert_eq!(json_escape("line\nnew"), "line\\nnew");
+        assert_eq!(json_escape("tab\there"), "tab\\there");
+    }
+
+    #[test]
+    fn json_get_string_basic() {
+        let json = r#"{"model": "gpt-4", "prompt": "hello", "temperature": 0.7}"#;
+        assert_eq!(json_get_string(json, "model"), Some("gpt-4".to_string()));
+        assert_eq!(json_get_string(json, "prompt"), Some("hello".to_string()));
+        assert_eq!(json_get_string(json, "temperature"), Some("0.7".to_string()));
+        assert_eq!(json_get_string(json, "missing"), None);
+    }
+
+    #[test]
+    fn json_get_number() {
+        let json = r#"{"max_tokens": 128, "temperature": 0.5, "seed": 42}"#;
+        assert_eq!(json_get_usize(json, "max_tokens"), Some(128));
+        assert_eq!(json_get_f32(json, "temperature"), Some(0.5));
+        assert_eq!(json_get_u64(json, "seed"), Some(42));
+    }
+
+    #[test]
+    fn json_get_array_basic() {
+        let json = r#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let arr = json_get_array(json, "messages").unwrap();
+        assert!(arr.starts_with('['));
+        assert!(arr.ends_with(']'));
+        assert!(arr.contains("user"));
+    }
+
+    #[test]
+    fn json_split_array_objects_basic() {
+        let arr = r#"[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]"#;
+        let objs = json_split_array_objects(arr);
+        assert_eq!(objs.len(), 2);
+        assert!(objs[0].contains("user"));
+        assert!(objs[1].contains("assistant"));
+    }
+
+    #[test]
+    fn json_split_array_nested() {
+        // Nested objects should not confuse the splitter.
+        let arr = r#"[{"a":{"b":1}},{"c":2}]"#;
+        let objs = json_split_array_objects(arr);
+        assert_eq!(objs.len(), 2);
+    }
+
+    #[test]
+    fn route_health() {
+        let req = HttpRequest {
+            method: Method::Get,
+            path: "/health".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let resp = route(&req);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("\"status\":\"ok\""));
+        assert!(body.contains("\"version\":\"0.1.0\""));
+    }
+
+    #[test]
+    fn route_completions() {
+        let body = r#"{"model":"iara-0.1","prompt":"Hello","max_tokens":10}"#;
+        let req = HttpRequest {
+            method: Method::Post,
+            path: "/v1/completions".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let resp = route(&req);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("text_completion"));
+        assert!(body.contains("iara-0.1"));
+    }
+
+    #[test]
+    fn route_chat_completions() {
+        let body = r#"{"model":"iara-0.1","messages":[{"role":"user","content":"Hi"}]}"#;
+        let req = HttpRequest {
+            method: Method::Post,
+            path: "/v1/chat/completions".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let resp = route(&req);
+        assert_eq!(resp.status, 200);
+        let body_str = String::from_utf8_lossy(&resp.body);
+        assert!(body_str.contains("chat.completion"));
+        assert!(body_str.contains("assistant"));
+    }
+
+    #[test]
+    fn route_not_found() {
+        let req = HttpRequest {
+            method: Method::Get,
+            path: "/nonexistent".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let resp = route(&req);
+        assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn route_options_cors() {
+        let req = HttpRequest {
+            method: Method::Options,
+            path: "/v1/completions".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let resp = route(&req);
+        assert_eq!(resp.status, 204);
+        let has_cors = resp.headers.iter().any(|(k, v)| {
+            *k == "Access-Control-Allow-Origin" && v == "*"
+        });
+        assert!(has_cors);
+    }
+
+    #[test]
+    fn http_response_serialise() {
+        let resp = HttpResponse::json(200, "OK", r#"{"ok":true}"#);
+        let bytes = resp.to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: application/json"));
+        assert!(text.contains(r#"{"ok":true}"#));
+    }
+}
