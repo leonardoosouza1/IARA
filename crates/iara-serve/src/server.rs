@@ -291,12 +291,27 @@ pub fn json_get_array(json: &str, key: &str) -> Option<String> {
         return None;
     }
 
-    // Find matching bracket (handle nesting).
+    // Find matching bracket (handle nesting, skip brackets inside strings).
     let bytes = after_colon.as_bytes();
     let mut depth = 0i32;
     let mut end = 0;
+    let mut in_string = false;
+    let mut escape = false;
     for (i, &b) in bytes.iter().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_string {
+            match b {
+                b'\\' => escape = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
         match b {
+            b'"' => in_string = true,
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -329,9 +344,24 @@ pub fn json_split_array_objects(array_str: &str) -> Vec<String> {
     let mut depth = 0i32;
     let mut start = None;
     let bytes = inner.as_bytes();
+    let mut in_string = false;
+    let mut escape = false;
 
     for (i, &b) in bytes.iter().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_string {
+            match b {
+                b'\\' => escape = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
         match b {
+            b'"' => in_string = true,
             b'{' => {
                 if depth == 0 {
                     start = Some(i);
@@ -697,29 +727,6 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
     let seed = json_get_u64(body, "seed").unwrap_or(42);
 
-    // Parse messages array.
-    let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
-    let message_objects = json_split_array_objects(&messages_raw);
-
-    // Build prompt using Qwen/ChatML template: <|im_start|>role\ncontent<|im_end|>\n
-    let mut prompt = String::new();
-    let mut has_system = false;
-    for obj in &message_objects {
-        let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
-        let content = json_get_string(obj, "content").unwrap_or_default();
-        if role == "system" { has_system = true; }
-        prompt.push_str("<|im_start|>");
-        prompt.push_str(&role);
-        prompt.push('\n');
-        prompt.push_str(&content);
-        prompt.push_str("<|im_end|>\n");
-    }
-    if !has_system {
-        let sys = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
-        prompt.insert_str(0, sys);
-    }
-    prompt.push_str("<|im_start|>assistant\n");
-
     let model = match model {
         Some(m) => m,
         None => {
@@ -730,6 +737,11 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
             );
         }
     };
+
+    // Use the same ChatTemplate dispatch as the streaming path.
+    let messages = parse_messages(body);
+    let template = ChatTemplate::from_model_type(model.model_type());
+    let prompt = template.apply(&messages);
 
     let im_end_id = model.special_token_id("<|im_end|>");
     let eos_id = model.special_token_id("<|endoftext|>");
@@ -1164,5 +1176,35 @@ mod tests {
         assert_eq!(msgs[0].1, "hi");
         assert_eq!(msgs[1].0, "assistant");
         assert_eq!(msgs[1].1, "yo");
+    }
+
+    #[test]
+    fn json_get_array_with_braces_in_strings() {
+        // Braces inside string values must not confuse bracket matching.
+        let json = r#"{"messages":[{"role":"user","content":"print {x} and [y]"}]}"#;
+        let arr = json_get_array(json, "messages").unwrap();
+        let objs = json_split_array_objects(&arr);
+        assert_eq!(objs.len(), 1);
+        let content = json_get_string(&objs[0], "content").unwrap();
+        assert_eq!(content, "print {x} and [y]");
+    }
+
+    #[test]
+    fn json_split_array_with_braces_in_strings() {
+        // Escaped quotes and braces inside strings.
+        let arr = r#"[{"a":"val with {braces}"},{"b":"and [brackets]"}]"#;
+        let objs = json_split_array_objects(arr);
+        assert_eq!(objs.len(), 2);
+        assert_eq!(json_get_string(&objs[0], "a").unwrap(), "val with {braces}");
+        assert_eq!(json_get_string(&objs[1], "b").unwrap(), "and [brackets]");
+    }
+
+    #[test]
+    fn json_split_array_with_escaped_quotes() {
+        // Escaped quotes should not prematurely end string tracking.
+        let arr = r#"[{"a":"say \"hello\" {world}"},{"b":2}]"#;
+        let objs = json_split_array_objects(arr);
+        assert_eq!(objs.len(), 2);
+        assert_eq!(json_get_string(&objs[0], "a").unwrap(), "say \"hello\" {world}");
     }
 }

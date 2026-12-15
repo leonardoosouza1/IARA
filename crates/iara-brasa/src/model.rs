@@ -627,7 +627,15 @@ impl BrasaModel {
                 }
             } else {
                 // Kaiming uniform: U(-bound, bound), bound = sqrt(3 / fan_in)
-                let fan_in = if shape.len() >= 2 { shape[shape.len() - 1] } else { n };
+                // For 3D conv weights [out_ch, in_ch, kernel_size], fan_in = in_ch * kernel_size.
+                // For 2D linear weights [out, in], fan_in = in (last dim).
+                let fan_in = if shape.len() == 3 {
+                    shape[1] * shape[2] // conv: in_channels * kernel_size
+                } else if shape.len() >= 2 {
+                    shape[shape.len() - 1]
+                } else {
+                    n
+                };
                 let bound = (3.0 / fan_in as f64).sqrt() as f32;
                 let data: Vec<f32> = (0..n).map(|_| rng.uniform(-bound, bound)).collect();
                 unsafe {

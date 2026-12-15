@@ -7,6 +7,9 @@ pub fn run(args: &ServeArgs) {
     println!("Starting IARA inference server");
     println!("  model: {}", args.model_path);
     println!("  port:  {}", args.port);
+    if args.quantize {
+        println!("  quantize: Q4_0 (runtime)");
+    }
 
     let path = std::path::Path::new(&args.model_path);
     if !path.exists() {
@@ -29,6 +32,23 @@ pub fn run(args: &ServeArgs) {
         model.layout().n_params(),
         model.vocab_size(),
     );
+
+    // Quantize weights if requested.
+    if args.quantize {
+        match model.quantize_q4() {
+            Ok((count, bytes)) => {
+                println!(
+                    "  quantized: {} layers, {:.1} MB Q4_0",
+                    count,
+                    bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
+            Err(e) => {
+                eprintln!("error: quantization failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let config = iara_serve::ServerConfig {
         host: "0.0.0.0".to_string(),

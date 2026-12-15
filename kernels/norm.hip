@@ -76,8 +76,10 @@ void ln_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
         float xh = (xr[d] - mu) * rs;
         float g  = dyr[d] * w[d];
         float v  = rs * (g - m1 - xh * m2);
+        // Write prod before dx to avoid aliasing corruption when prod == dx.
+        // norm_bwd_gb recomputes dy*xhat independently, so prod is optional.
+        if (prod != dx) pr[d] = dyr[d] * xh;
         dxr[d] = acc ? dxr[d] + v : v;
-        pr[d]  = dyr[d] * xh;
     }
 }
 
@@ -250,7 +252,7 @@ void norm_bwd_gb_f32(const float* __restrict__ dy, const float* __restrict__ x,
             sg += g * xh;
             sb += g;
         }
-        dg[c] = sg;
-        if (db) db[c] = sb;
+        dg[c] += sg;
+        if (db) db[c] += sb;
     }
 }

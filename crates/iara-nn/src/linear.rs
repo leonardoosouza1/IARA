@@ -1,5 +1,9 @@
 //! Linear (fully-connected) layer: y = x W^T + b.
 //! Dispatches GEMM via iara-hip GpuContext.
+//!
+//! Supports optional quantized weights (Q4_0 / Q8_0) for faster inference.
+//! When quantized, the N=1 GEMV decode path uses on-the-fly dequantization
+//! kernels; N>1 prefill falls back to the F32 GEMM path.
 
 use std::ffi::c_void;
 
@@ -20,6 +24,34 @@ fn gptr(p: &Param) -> GpuPtr {
     GpuPtr(p.grad().ptr() as *mut c_void)
 }
 
+// ── Quantization types ──────────────────────────────────────────────────
+
+/// Quantization type for compressed weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantType {
+    /// 4-bit quantization: 32 elements per block, 18 bytes per block.
+    Q4_0,
+    /// 8-bit quantization: 32 elements per block, 34 bytes per block.
+    Q8_0,
+}
+
+/// Quantized weight stored on GPU in packed format.
+///
+/// The raw bytes are in GGML block layout (scale + quantized values per block).
+/// Does NOT free on drop — the caller (TransformerModel) owns the lifecycle.
+pub struct QuantWeight {
+    /// GPU pointer to packed quantized bytes.
+    pub ptr: GpuPtr,
+    /// Total byte count of the allocation.
+    pub byte_count: usize,
+    /// Quantization format.
+    pub qtype: QuantType,
+    /// Number of logical float elements this represents.
+    pub n_elements: usize,
+}
+
+// ── Linear layer ────────────────────────────────────────────────────────
+
 /// Fully-connected linear layer: y = x W^T + b.
 ///
 /// Weight layout follows PyTorch convention: W is `[out_features, in_features]`.
@@ -29,6 +61,9 @@ pub struct Linear {
     pub weight: Param,
     /// Optional bias parameter b [1, out_features].
     pub bias: Option<Param>,
+    /// Optional quantized weight for fast GEMV inference.
+    /// When present, the N=1 forward path dispatches to the dequant kernel.
+    pub quant: Option<QuantWeight>,
 }
 
 impl Linear {
@@ -52,7 +87,7 @@ impl Linear {
         } else {
             None
         };
-        Self { weight: w, bias: b }
+        Self { weight: w, bias: b, quant: None }
     }
 
     /// Create a linear layer from host f32 data.
@@ -71,7 +106,7 @@ impl Linear {
         let b = bias_data.map(|bd| {
             Param::from_f32(format!("{name}.bias"), &[1, out_features], bd)
         });
-        Self { weight: w, bias: b }
+        Self { weight: w, bias: b, quant: None }
     }
 
     /// Input feature dimension.
@@ -82,6 +117,24 @@ impl Linear {
     /// Output feature dimension.
     pub fn out_features(&self) -> usize {
         self.weight.shape()[0]
+    }
+
+    /// Whether this layer has quantized weights.
+    pub fn is_quantized(&self) -> bool {
+        self.quant.is_some()
+    }
+
+    /// Set pre-quantized Q4_0 weight bytes already on the GPU.
+    ///
+    /// The caller is responsible for quantizing + uploading. This is typically
+    /// called from `TransformerModel::quantize_weights()` in `iara-train`.
+    pub fn set_quant(&mut self, ptr: GpuPtr, byte_count: usize, qtype: QuantType, n_elements: usize) {
+        self.quant = Some(QuantWeight {
+            ptr,
+            byte_count,
+            qtype,
+            n_elements,
+        });
     }
 
     /// Collect references to all trainable parameters.
@@ -104,9 +157,9 @@ impl Linear {
 
     /// Forward pass: y [N, out] = x [N, in] @ W^T + b.
     ///
-    /// When N=1 (autoregressive decode), dispatches a custom GEMV kernel with
-    /// fused bias—much faster than hipBLAS GEMM for single-row matmul.
-    /// For N>1, falls back to hipBLAS GEMM + separate bias_add.
+    /// When N=1 (autoregressive decode) and quantized weights are available,
+    /// dispatches the dequant GEMV kernel (Q4_0 or Q8_0) for ~2x throughput.
+    /// Otherwise dispatches F32 GEMV (N=1) or hipBLAS GEMM (N>1).
     pub fn forward(&self, gpu: &mut GpuContext, x: TensorView<'_>, y: TensorView<'_>) {
         let n = x.rows();
         let k = self.in_features();
@@ -115,11 +168,28 @@ impl Linear {
             let bias_ptr = self.bias.as_ref()
                 .map(|b| GpuPtr(b.weight().ptr() as *mut c_void))
                 .unwrap_or(GpuPtr(std::ptr::null_mut()));
-            unsafe {
-                gpu.gemv_f32(vptr(x), pptr(&self.weight), bias_ptr, vptr(y), m, k)
-                    .expect("Linear::forward: gemv");
+
+            if let Some(ref q) = self.quant {
+                // Quantized GEMV path: dequantize on-the-fly in registers.
+                match q.qtype {
+                    QuantType::Q4_0 => unsafe {
+                        gpu.gemv_dequant_q4(vptr(x), q.ptr, bias_ptr, vptr(y), m, k)
+                            .expect("Linear::forward: gemv_dequant_q4");
+                    },
+                    QuantType::Q8_0 => unsafe {
+                        gpu.gemv_dequant_q8(vptr(x), q.ptr, bias_ptr, vptr(y), m, k)
+                            .expect("Linear::forward: gemv_dequant_q8");
+                    },
+                }
+            } else {
+                // F32 GEMV path.
+                unsafe {
+                    gpu.gemv_f32(vptr(x), pptr(&self.weight), bias_ptr, vptr(y), m, k)
+                        .expect("Linear::forward: gemv");
+                }
             }
         } else {
+            // N>1 prefill: always use F32 GEMM (no quantized GEMM kernel yet).
             unsafe {
                 gpu.gemm_f32(
                     vptr(x), pptr(&self.weight), vptr(y),

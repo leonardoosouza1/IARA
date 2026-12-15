@@ -36,6 +36,8 @@ pub struct ServeArgs {
     pub model_path: String,
     /// TCP port for the HTTP server.
     pub port: u16,
+    /// Quantize weights to Q4_0 after loading for faster decode.
+    pub quantize: bool,
 }
 
 /// Benchmark configuration parsed from CLI arguments.
@@ -75,6 +77,8 @@ pub struct CheckArgs {
 pub enum BrasaArgs {
     /// Train a BRASA byte model.
     Train(BrasaTrainArgs),
+    /// Generate text from a trained BRASA model.
+    Generate(BrasaGenerateArgs),
     /// Benchmark byte tokenization vs BPE.
     Bench(BrasaBenchArgs),
     /// Show BRASA model info.
@@ -92,6 +96,35 @@ pub struct BrasaTrainArgs {
     pub data: Option<String>,
     /// Output directory for checkpoints.
     pub output: Option<String>,
+    /// Number of training epochs (default: 5).
+    pub epochs: Option<usize>,
+    /// Peak learning rate (default: 1e-3).
+    pub lr: Option<f32>,
+    /// Batch size (default: 1).
+    pub batch_size: Option<usize>,
+    /// Log metrics every N steps (default: 1).
+    pub log_every: Option<usize>,
+    /// Save checkpoint every N steps (0 = only at end, default: 0).
+    pub ckpt_every: Option<usize>,
+    /// Maximum gradient norm for clipping (default: 1.0).
+    pub max_grad_norm: Option<f32>,
+}
+
+/// Arguments for `iara brasa generate`.
+#[derive(Debug)]
+pub struct BrasaGenerateArgs {
+    /// Path to checkpoint file.
+    pub checkpoint: String,
+    /// Preset name ("tiny" or "small") for model config.
+    pub preset: Option<String>,
+    /// Path to a JSON config file.
+    pub config: Option<String>,
+    /// Prompt bytes (UTF-8 string).
+    pub prompt: String,
+    /// Number of bytes to generate (default: 200).
+    pub max_bytes: usize,
+    /// Sampling temperature (default: 0.8).
+    pub temperature: f32,
 }
 
 /// Arguments for `iara brasa bench`.
@@ -155,17 +188,19 @@ const SERVE_HELP: &str = "\
 iara serve -- start the HTTP inference server
 
 USAGE:
-    iara serve <model_path> [--port PORT]
+    iara serve <model_path> [--port PORT] [--quantize]
 
 ARGUMENTS:
     <model_path>        Path to the model checkpoint or directory
 
 OPTIONS:
     --port <PORT>       TCP port to listen on (default: 8080)
+    --quantize          Quantize weights to Q4_0 after loading (~2x decode speed)
     --help              Show this help message
 
 EXAMPLES:
     iara serve /media/llm-data/models/qwen2.5-1.5b
+    iara serve /media/llm-data/models/qwen2.5-0.5b --quantize
     iara serve ./checkpoint.safetensors --port 3000";
 
 const BENCH_HELP: &str = "\
@@ -239,9 +274,10 @@ USAGE:
     iara brasa <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    train   Train a BRASA byte model
-    bench   Benchmark byte tokenization vs BPE
-    info    Show BRASA model configuration and parameter counts
+    train      Train a BRASA byte model
+    generate   Generate text from a trained checkpoint
+    bench      Benchmark byte tokenization vs BPE
+    info       Show BRASA model configuration and parameter counts
 
 Run `iara brasa <subcommand> --help` for details.";
 
@@ -257,11 +293,36 @@ OPTIONS:
     --config <PATH>     Path to a JSON config file (overrides --preset)
     --data <PATH>       Path to raw byte training data (text file)
     --output <DIR>      Checkpoint output directory
+    --epochs <N>        Number of training epochs (default: 5)
+    --lr <RATE>         Peak learning rate (default: 1e-3)
+    --batch-size <N>    Batch size (default: 1)
+    --log-every <N>     Log metrics every N steps (default: 1)
+    --ckpt-every <N>    Save checkpoint every N steps (0 = end only)
+    --max-grad-norm <V> Max gradient norm for clipping (default: 1.0)
     --help              Show this help message
 
 EXAMPLES:
     iara brasa train --preset tiny --data corpus.txt
-    iara brasa train --preset small --data /media/llm-data/datasets/wiki_pt.txt";
+    iara brasa train --preset small --data data.txt --epochs 10 --lr 3e-4 --batch-size 4";
+
+const BRASA_GENERATE_HELP: &str = "\
+iara brasa generate -- generate text from a trained BRASA checkpoint
+
+USAGE:
+    iara brasa generate --checkpoint <path> --preset <name> [OPTIONS]
+
+OPTIONS:
+    --checkpoint <PATH> Path to a .safetensors checkpoint file
+    --preset <NAME>     Model preset (tiny or small)
+    --config <PATH>     JSON config file (overrides --preset)
+    --prompt <TEXT>     Prompt text (default: empty)
+    --max-bytes <N>     Bytes to generate (default: 200)
+    --temperature <V>   Sampling temperature (default: 0.8)
+    --help              Show this help message
+
+EXAMPLES:
+    iara brasa generate --checkpoint /media/llm-data/models/brasa-ckpt/brasa-step-100.safetensors --preset small
+    iara brasa generate --checkpoint ckpt.safetensors --preset tiny --prompt 'O que' --max-bytes 500";
 
 const BRASA_BENCH_HELP: &str = "\
 iara brasa bench -- benchmark byte tokenization vs BPE
@@ -390,6 +451,7 @@ fn parse_serve(args: &[String]) -> Cli {
 
     let mut model_path: Option<String> = None;
     let mut port: u16 = 8080;
+    let mut quantize = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -407,6 +469,9 @@ fn parse_serve(args: &[String]) -> Cli {
                         process::exit(1);
                     }
                 };
+            }
+            "--quantize" => {
+                quantize = true;
             }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for serve");
@@ -432,7 +497,7 @@ fn parse_serve(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Serve(ServeArgs { model_path, port })
+    Cli::Serve(ServeArgs { model_path, port, quantize })
 }
 
 fn parse_bench(args: &[String]) -> Cli {
@@ -617,6 +682,7 @@ fn parse_brasa(args: &[String]) -> Cli {
     let sub = args[0].as_str();
     match sub {
         "train" => parse_brasa_train(&args[1..]),
+        "generate" => parse_brasa_generate(&args[1..]),
         "bench" => parse_brasa_bench(&args[1..]),
         "info" => parse_brasa_info(&args[1..]),
         other => {
@@ -638,6 +704,12 @@ fn parse_brasa_train(args: &[String]) -> Cli {
     let mut preset: Option<String> = None;
     let mut data: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut epochs: Option<usize> = None;
+    let mut lr: Option<f32> = None;
+    let mut batch_size: Option<usize> = None;
+    let mut log_every: Option<usize> = None;
+    let mut ckpt_every: Option<usize> = None;
+    let mut max_grad_norm: Option<f32> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -679,6 +751,72 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                 }
                 output = Some(args[i].clone());
             }
+            "--epochs" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --epochs requires a number");
+                    process::exit(1);
+                }
+                epochs = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --epochs must be a positive integer");
+                    process::exit(1);
+                }));
+            }
+            "--lr" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --lr requires a number");
+                    process::exit(1);
+                }
+                lr = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --lr must be a floating point number");
+                    process::exit(1);
+                }));
+            }
+            "--batch-size" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --batch-size requires a number");
+                    process::exit(1);
+                }
+                batch_size = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --batch-size must be a positive integer");
+                    process::exit(1);
+                }));
+            }
+            "--log-every" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --log-every requires a number");
+                    process::exit(1);
+                }
+                log_every = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --log-every must be a positive integer");
+                    process::exit(1);
+                }));
+            }
+            "--ckpt-every" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --ckpt-every requires a number");
+                    process::exit(1);
+                }
+                ckpt_every = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --ckpt-every must be a positive integer");
+                    process::exit(1);
+                }));
+            }
+            "--max-grad-norm" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --max-grad-norm requires a number");
+                    process::exit(1);
+                }
+                max_grad_norm = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --max-grad-norm must be a floating point number");
+                    process::exit(1);
+                }));
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for brasa train");
                 eprintln!();
@@ -702,7 +840,104 @@ fn parse_brasa_train(args: &[String]) -> Cli {
         process::exit(1);
     }
 
-    Cli::Brasa(BrasaArgs::Train(BrasaTrainArgs { config, preset, data, output }))
+    Cli::Brasa(BrasaArgs::Train(BrasaTrainArgs {
+        config, preset, data, output, epochs, lr, batch_size,
+        log_every, ckpt_every, max_grad_norm,
+    }))
+}
+
+fn parse_brasa_generate(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_GENERATE_HELP}");
+        process::exit(0);
+    }
+
+    let mut checkpoint: Option<String> = None;
+    let mut preset: Option<String> = None;
+    let mut config: Option<String> = None;
+    let mut prompt = String::new();
+    let mut max_bytes: usize = 200;
+    let mut temperature: f32 = 0.8;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--checkpoint" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --checkpoint requires a path");
+                    process::exit(1);
+                }
+                checkpoint = Some(args[i].clone());
+            }
+            "--preset" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --preset requires a name");
+                    process::exit(1);
+                }
+                preset = Some(args[i].clone());
+            }
+            "--config" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --config requires a path");
+                    process::exit(1);
+                }
+                config = Some(args[i].clone());
+            }
+            "--prompt" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --prompt requires text");
+                    process::exit(1);
+                }
+                prompt = args[i].clone();
+            }
+            "--max-bytes" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --max-bytes requires a number");
+                    process::exit(1);
+                }
+                max_bytes = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --max-bytes must be a positive integer");
+                    process::exit(1);
+                });
+            }
+            "--temperature" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --temperature requires a number");
+                    process::exit(1);
+                }
+                temperature = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --temperature must be a floating point number");
+                    process::exit(1);
+                });
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option '{arg}' for brasa generate");
+                eprintln!();
+                eprintln!("{BRASA_GENERATE_HELP}");
+                process::exit(1);
+            }
+            _ => {
+                eprintln!("error: unexpected argument '{}'", args[i]);
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let checkpoint = checkpoint.unwrap_or_else(|| {
+        eprintln!("error: --checkpoint is required");
+        process::exit(1);
+    });
+
+    Cli::Brasa(BrasaArgs::Generate(BrasaGenerateArgs {
+        checkpoint, preset, config, prompt, max_bytes, temperature,
+    }))
 }
 
 fn parse_brasa_bench(args: &[String]) -> Cli {

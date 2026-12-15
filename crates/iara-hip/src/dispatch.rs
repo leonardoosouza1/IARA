@@ -913,12 +913,35 @@ impl GpuContext {
         max_pos: usize,
         d: usize,
     ) -> Result<()> {
+        // Convenience wrapper: pos_offset = 0 (training, full sequence).
+        unsafe { self.embed_fwd_offset(ids, table, pos_table, out, n, max_pos, d, 0) }
+    }
+
+    /// Embedding forward with explicit positional offset.
+    ///
+    /// `pos_offset` is the starting position for positional embeddings.
+    /// For KV cache inference, pass `cache_len` so that positions are
+    /// `cache_len + 0, cache_len + 1, ...` instead of `0, 1, ...`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    pub unsafe fn embed_fwd_offset(
+        &mut self,
+        ids: GpuPtr,
+        table: GpuPtr,
+        pos_table: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+        max_pos: usize,
+        d: usize,
+        pos_offset: usize,
+    ) -> Result<()> {
         let total = n.checked_mul(d).ok_or_else(|| HipError::Hip {
             code: -1,
             msg: "embed_fwd: n * d overflows".into(),
         })?;
         // Kernel signature: (const int* ids, const float* E, const float* P,
-        //                     float* h, int N, int T, int D)
+        //                     float* h, int N, int T, int D, int pos_offset)
         let mut args = Args::new()
             .ptr(ids.0 as *const i32)
             .ptr(table.0 as *const f32)
@@ -926,7 +949,8 @@ impl GpuContext {
             .ptr_mut(out.0 as *mut f32)
             .dim(n)
             .dim(max_pos)
-            .dim(d);
+            .dim(d)
+            .i32(pos_offset as i32);
         unsafe {
             self.launch_1d_kernel("embed", "embed_fwd_f32", total, BLOCK, 0, &mut args)
         }

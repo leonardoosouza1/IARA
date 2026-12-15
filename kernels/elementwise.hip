@@ -55,7 +55,7 @@ extern "C" __global__ void col_sum_f32(const float* __restrict__ x, float* __res
     GS_LOOP(c, cols) {
         float s = 0.f;
         for (int r = 0; r < rows; r++) s += x[(size_t)r * cols + c];
-        out[c] = s;
+        out[c] += s;
     }
 }
 

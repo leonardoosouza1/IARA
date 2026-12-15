@@ -5,16 +5,19 @@
 #include "common.h"
 
 // ---- Embedding forward ----
-// h[row, c] = E[ids[row], c] + P[row % T, c] (when P != NULL).
+// h[row, c] = E[ids[row], c] + P[pos, c] (when P != NULL).
+// pos = (pos_offset + row) % T — pos_offset handles KV cache continuation.
+// For training (full sequence) pass pos_offset = 0.
 extern "C" __global__ void embed_fwd_f32(const int* __restrict__ ids,
                                          const float* __restrict__ E,
                                          const float* __restrict__ P,
                                          float* __restrict__ h,
-                                         int N, int T, int D) {
+                                         int N, int T, int D,
+                                         int pos_offset) {
     GS_LOOP(i, N * D) {
         int row = i / D, c = i % D;
         float v = E[(size_t)ids[row] * D + c];
-        if (P) v += P[(size_t)(row % T) * D + c];
+        if (P) v += P[(size_t)((pos_offset + row) % T) * D + c];
         h[i] = v;
     }
 }

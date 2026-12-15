@@ -936,14 +936,15 @@ impl TransformerModel {
             gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
         }
 
-        // Token embedding (only new tokens).
+        // Token embedding (only new tokens) — pos_offset = cache_len so
+        // positions are cache_len, cache_len+1, ... instead of 0, 1, ...
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
         let x_ptr = gpu_ptr_of(&ibufs.x);
         let tok_w = gpu_ptr_of(self.tok_embed.weight());
         let pos_w = gpu_ptr_of(self.pos_embed.weight());
         let max_pos = self.layout.max_seq_len;
         unsafe {
-            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+            gpu.embed_fwd_offset(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d, cache_len)
                 .expect("embed_fwd");
         }
 
@@ -1511,7 +1512,7 @@ impl TransformerModel {
         let pos_w = gpu_ptr_of(self.pos_embed.weight());
         let max_pos = self.layout.max_seq_len;
         unsafe {
-            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+            gpu.embed_fwd_offset(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d, cache_len)
                 .expect("embed_fwd");
         }
 
@@ -1592,7 +1593,7 @@ impl TransformerModel {
         let pos_w = gpu_ptr_of(self.pos_embed.weight());
         let max_pos = self.layout.max_seq_len;
         unsafe {
-            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+            gpu.embed_fwd_offset(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d, cache_len)
                 .expect("embed_fwd");
         }
 
@@ -1924,6 +1925,94 @@ impl TransformerModel {
         }
         loaded
     }
+
+    /// Quantize all Linear weight matrices to Q4_0 for faster decode GEMV.
+    ///
+    /// For each Linear layer (attention projections + MLP), downloads the F32
+    /// weight from GPU, quantizes to Q4_0, and uploads the packed bytes back.
+    /// The F32 weight is kept for N>1 prefill GEMM; the Q4_0 is used for N=1
+    /// decode GEMV (~2x throughput on memory-bandwidth-bound operations).
+    ///
+    /// Embedding and head layers are NOT quantized (they use gather/scatter, not GEMV).
+    ///
+    /// Returns (layers_quantized, total_q4_bytes).
+    pub fn quantize_weights(&mut self, gpu: &GpuContext) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+
+        for block in &mut self.blocks {
+            // Attention projections: q, k, v, out.
+            let attn_linears = [
+                &mut block.attention.q_proj,
+                &mut block.attention.k_proj,
+                &mut block.attention.v_proj,
+                &mut block.attention.out_proj,
+            ];
+            for linear in attn_linears {
+                if let Some(bytes) = Self::quantize_linear_q4(linear, gpu) {
+                    total_bytes += bytes;
+                    count += 1;
+                }
+            }
+
+            // MLP projections.
+            match &mut block.mlp {
+                MlpBlock::Standard(mlp) => {
+                    for linear in [&mut mlp.fc1, &mut mlp.fc2] {
+                        if let Some(bytes) = Self::quantize_linear_q4(linear, gpu) {
+                            total_bytes += bytes;
+                            count += 1;
+                        }
+                    }
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    for linear in [&mut mlp.gate_proj, &mut mlp.up_proj, &mut mlp.down_proj] {
+                        if let Some(bytes) = Self::quantize_linear_q4(linear, gpu) {
+                            total_bytes += bytes;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[quantize] quantized {count} linear layers, {:.1} MB Q4_0 on GPU",
+            total_bytes as f64 / (1024.0 * 1024.0),
+        );
+        (count, total_bytes)
+    }
+
+    /// Quantize a single Linear layer to Q4_0. Returns byte count or None if skipped.
+    fn quantize_linear_q4(linear: &mut Linear, gpu: &GpuContext) -> Option<usize> {
+        let k = linear.in_features();
+        // Q4_0 requires in_features to be a multiple of 32.
+        if k % 32 != 0 {
+            return None;
+        }
+        let m = linear.out_features();
+        let n_elements = m * k;
+
+        // Download f32 weight from GPU.
+        let f32_data = linear.weight.weight().to_host_f32()
+            .expect("quantize_linear_q4: download failed");
+        assert_eq!(f32_data.len(), n_elements);
+
+        // Quantize.
+        let q4_bytes = iara_ckpt::quantize_f32_to_q4_0(&f32_data);
+        let byte_count = q4_bytes.len();
+
+        // Upload to GPU.
+        let dev_ptr = gpu.alloc_bytes(byte_count)
+            .expect("quantize_linear_q4: GPU alloc failed");
+        unsafe {
+            gpu.copy_h2d_bytes(&q4_bytes, dev_ptr)
+                .expect("quantize_linear_q4: copy failed");
+        }
+
+        linear.set_quant(dev_ptr, byte_count, iara_nn::QuantType::Q4_0, n_elements);
+        Some(byte_count)
+    }
 }
 
 /// Free GPU resources owned by the model that are not covered by RAII
@@ -1948,6 +2037,33 @@ impl Drop for TransformerModel {
         if !self.kv_scores_dev.is_null() {
             unsafe { hip_ffi::hipFree(self.kv_scores_dev.0); }
         }
+        // Quantized weight buffers on GPU (not managed by Tensor RAII).
+        fn free_linear_quant(linear: &mut Linear) {
+            if let Some(ref q) = linear.quant {
+                if !q.ptr.is_null() {
+                    unsafe { hip_ffi::hipFree(q.ptr.0); }
+                }
+            }
+            linear.quant = None;
+        }
+        for block in &mut self.blocks {
+            free_linear_quant(&mut block.attention.q_proj);
+            free_linear_quant(&mut block.attention.k_proj);
+            free_linear_quant(&mut block.attention.v_proj);
+            free_linear_quant(&mut block.attention.out_proj);
+            match &mut block.mlp {
+                MlpBlock::Standard(m) => {
+                    free_linear_quant(&mut m.fc1);
+                    free_linear_quant(&mut m.fc2);
+                }
+                MlpBlock::Swiglu(m) => {
+                    free_linear_quant(&mut m.gate_proj);
+                    free_linear_quant(&mut m.up_proj);
+                    free_linear_quant(&mut m.down_proj);
+                }
+            }
+        }
+        free_linear_quant(&mut self.head);
         // KvCache is freed by its own Drop impl.
     }
 }

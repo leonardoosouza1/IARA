@@ -878,6 +878,94 @@ pub fn load_gguf(path: &str) -> CkptResult<HashMap<String, Vec<f32>>> {
     Ok(weights)
 }
 
+// ── Quantization (F32 → Q4_0) ───────────────────────────────────────────
+
+/// Convert an f32 value to its f16 bit pattern.
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x7F_FFFF;
+
+    if exp == 255 {
+        // Inf or NaN.
+        if frac == 0 {
+            return sign | 0x7C00;
+        } else {
+            return sign | 0x7C00 | ((frac >> 13) as u16).max(1);
+        }
+    }
+
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        // Overflow → Inf.
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        // Underflow → zero (we don't need subnormals for quantization scales).
+        return sign;
+    }
+    sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+/// Quantize a contiguous f32 slice to Q4_0 format.
+///
+/// Returns the packed Q4_0 bytes. Input length must be a multiple of 32.
+/// Each block of 32 elements becomes 18 bytes: 2 bytes (f16 scale) + 16 bytes
+/// (packed nibbles, zero-point 8).
+pub fn quantize_f32_to_q4_0(data: &[f32]) -> Vec<u8> {
+    assert!(
+        data.len() % 32 == 0,
+        "quantize_f32_to_q4_0: length {} is not a multiple of 32",
+        data.len()
+    );
+    let n_blocks = data.len() / 32;
+    let mut out = Vec::with_capacity(n_blocks * 18);
+
+    for b in 0..n_blocks {
+        let block = &data[b * 32..(b + 1) * 32];
+
+        // Find absmax to compute scale.
+        let mut amax = 0.0f32;
+        for &v in block {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+
+        // scale = amax / 7.0 (Q4_0 range is -8..+7, so max positive is 7).
+        let scale = if amax == 0.0 { 0.0 } else { amax / 7.0 };
+        let inv_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+
+        // Write f16 scale.
+        let scale_bits = f32_to_f16(scale);
+        out.push(scale_bits as u8);
+        out.push((scale_bits >> 8) as u8);
+
+        // Pack 32 values into 16 bytes of nibbles.
+        for i in 0..16 {
+            let v0 = block[i * 2];
+            let v1 = block[i * 2 + 1];
+
+            // Quantize: round to nearest int, clamp to [0, 15], add zero-point 8.
+            let q0 = ((v0 * inv_scale).round() as i32 + 8).clamp(0, 15) as u8;
+            let q1 = ((v1 * inv_scale).round() as i32 + 8).clamp(0, 15) as u8;
+
+            out.push(q0 | (q1 << 4));
+        }
+    }
+    out
+}
+
+/// Return the Q4_0 byte count for a tensor with `n_elements` f32 values.
+///
+/// `n_elements` must be a multiple of 32.
+pub fn q4_0_byte_count(n_elements: usize) -> usize {
+    assert!(n_elements % 32 == 0);
+    (n_elements / 32) * 18
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1200,5 +1288,51 @@ mod tests {
         }
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn quantize_roundtrip_q4_0() {
+        // 32 values: quantize then dequantize, check roundtrip error.
+        let data: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.1).collect();
+        let q4 = quantize_f32_to_q4_0(&data);
+        assert_eq!(q4.len(), 18); // 1 block = 18 bytes
+        let recovered = dequantize_to_f32(&q4, GgmlType::Q4_0, 32).unwrap();
+        assert_eq!(recovered.len(), 32);
+        // Q4_0 error should be bounded: max error ~ scale/2 where scale=absmax/7.
+        let max_err: f32 = data.iter().zip(recovered.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.15, "roundtrip error too large: {max_err}");
+    }
+
+    #[test]
+    fn quantize_zeros() {
+        let data = vec![0.0f32; 64];
+        let q4 = quantize_f32_to_q4_0(&data);
+        assert_eq!(q4.len(), 36); // 2 blocks
+        let recovered = dequantize_to_f32(&q4, GgmlType::Q4_0, 64).unwrap();
+        for &v in &recovered {
+            assert_eq!(v, 0.0);
+        }
+    }
+
+    #[test]
+    fn q4_0_byte_count_correct() {
+        assert_eq!(q4_0_byte_count(32), 18);
+        assert_eq!(q4_0_byte_count(1024), 1024 / 32 * 18);
+    }
+
+    #[test]
+    fn f32_to_f16_roundtrip() {
+        // Test a few known values.
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(-1.0), 0xBC00);
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        // Verify roundtrip for f16→f32.
+        let val = 3.14f32;
+        let bits = f32_to_f16(val);
+        let recovered = f16_to_f32(bits);
+        assert!((val - recovered).abs() < 0.01, "f16 roundtrip: {val} -> {recovered}");
     }
 }

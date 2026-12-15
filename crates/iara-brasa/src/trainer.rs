@@ -6,10 +6,11 @@
 //! The key metric is **bits-per-byte** (`bpb = loss / ln(2)`), the
 //! standard measure for byte-level language models.
 
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use iara_hip::dispatch::GpuContext;
+use iara_hip::dispatch::{GpuContext, GpuPtr};
 
 use crate::config::BrasaConfig;
 use crate::data::{ByteDataset, ByteLoader};
@@ -134,6 +135,9 @@ pub struct BrasaTrainer {
     interval_bytes: usize,
     /// Whether the model has been initialized for GPU training.
     gpu_initialized: bool,
+    /// Total training steps (epochs * steps_per_epoch), set at train() start.
+    /// Used for cosine decay horizon instead of the warmup * 100 heuristic.
+    total_steps: u64,
 }
 
 impl BrasaTrainer {
@@ -157,6 +161,7 @@ impl BrasaTrainer {
             interval_start: Instant::now(),
             interval_bytes: 0,
             gpu_initialized: false,
+            total_steps: 0,
         }
     }
 
@@ -195,9 +200,14 @@ impl BrasaTrainer {
             let t = step / warmup;
             self.config.lr_min + t * (self.config.lr - self.config.lr_min)
         } else {
-            // Cosine decay: we don't know total steps upfront, so use
-            // a fixed horizon of warmup * 100 as a reasonable default.
-            let decay_steps = warmup * 100.0;
+            // Cosine decay over the remaining steps after warmup.
+            // total_steps is set at the start of train() from the actual
+            // dataset size. Fall back to warmup * 100 if not yet known.
+            let decay_steps = if self.total_steps > self.config.warmup_steps {
+                (self.total_steps - self.config.warmup_steps) as f32
+            } else {
+                warmup * 100.0
+            };
             let t = ((step - warmup) / decay_steps).min(1.0);
             let cos_decay = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
             self.config.lr_min + cos_decay * (self.config.lr - self.config.lr_min)
@@ -219,6 +229,14 @@ impl BrasaTrainer {
 
         let n_params = self.model.n_params();
         let seq_len = self.config.model.max_seq_len;
+
+        // Compute total training steps for cosine decay horizon.
+        {
+            let probe_loader = ByteLoader::new(&dataset, self.config.batch_size, seq_len);
+            let steps_per_epoch = probe_loader.batches_per_epoch() as u64;
+            self.total_steps = steps_per_epoch * self.config.epochs as u64;
+            println!("  total_steps={} (cosine decay horizon)", self.total_steps);
+        }
         let mut last_metrics = BrasaMetrics {
             step: 0,
             epoch: 0,
@@ -261,6 +279,22 @@ impl BrasaTrainer {
                     self.model.backward_gpu(gpu);
                 }
                 let mean_loss = batch_loss / batch.batch_size as f64;
+
+                // ── 3b. Scale gradients by 1/batch_size ────────────
+                // The backward pass accumulates gradients across samples
+                // but does not divide, so effective LR would scale with
+                // batch_size without this normalization.
+                if batch.batch_size > 1 {
+                    let scale = 1.0 / batch.batch_size as f32;
+                    for p in self.model.params_mut() {
+                        let n = p.len();
+                        let g_ptr = GpuPtr(p.grad().ptr() as *mut c_void);
+                        unsafe {
+                            gpu.scale_f32(g_ptr, g_ptr, scale, n)
+                                .expect("scale gradients by 1/batch_size");
+                        }
+                    }
+                }
 
                 // ── 4. AdamW optimizer step ──────────────────────────
                 let lr = self.current_lr();

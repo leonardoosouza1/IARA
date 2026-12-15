@@ -264,14 +264,26 @@ impl ModelServer {
 
         let tokenizer = &self.tokenizer;
 
+        // Accumulate token IDs and decode in bulk to handle multi-byte UTF-8
+        // sequences that span token boundaries (e.g. byte-level BPE tokens
+        // where a single character like 'e' is split across two tokens).
         let generated_ids = if let Some(ref mut gpu_state) = self.gpu_fwd {
             let mut fwd = GpuForwardPass {
                 model: &mut gpu_state.model,
                 gpu: &mut gpu_state.gpu,
             };
+            let mut all_ids: Vec<u32> = Vec::new();
+            let mut prev_len = 0usize;
             generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
-                let piece = tokenizer.decode(&[token_id]);
-                on_token(&piece)
+                all_ids.push(token_id);
+                let decoded = tokenizer.decode(&all_ids);
+                if decoded.len() > prev_len {
+                    let new_text = decoded[prev_len..].to_string();
+                    prev_len = decoded.len();
+                    on_token(&new_text)
+                } else {
+                    true // partial UTF-8 sequence, keep accumulating
+                }
             })
         } else {
             let mut fwd = HostForwardPass {
@@ -279,9 +291,18 @@ impl ModelServer {
                 layout: &self.layout,
                 hf_config: &self.hf_config,
             };
+            let mut all_ids: Vec<u32> = Vec::new();
+            let mut prev_len = 0usize;
             generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
-                let piece = tokenizer.decode(&[token_id]);
-                on_token(&piece)
+                all_ids.push(token_id);
+                let decoded = tokenizer.decode(&all_ids);
+                if decoded.len() > prev_len {
+                    let new_text = decoded[prev_len..].to_string();
+                    prev_len = decoded.len();
+                    on_token(&new_text)
+                } else {
+                    true // partial UTF-8 sequence, keep accumulating
+                }
             })
         };
 
@@ -373,6 +394,82 @@ impl ModelServer {
             total_accepted: spec_result.total_accepted,
             used_speculative,
         }
+    }
+
+    /// Load a GGUF model file directly.
+    ///
+    /// Uses the GGUF parser to load tensor data, mapping GGUF names to IARA
+    /// convention. Requires a separate tokenizer path (tokenizer.json) since
+    /// GGUF files may not contain tokenizer data compatible with our BPE loader.
+    pub fn load_gguf(gguf_path: &Path, tokenizer_path: &Path) -> Result<Self, String> {
+        let path_str = gguf_path.to_string_lossy();
+        eprintln!("[iara-serve] loading GGUF: {path_str}");
+
+        let weights = iara_ckpt::load_gguf(path_str.as_ref())
+            .map_err(|e| format!("GGUF load failed: {e}"))?;
+
+        let total_params: usize = weights.values().map(|v| v.len()).sum();
+        eprintln!(
+            "[iara-serve] GGUF: {} tensors, {} parameters",
+            weights.len(), total_params,
+        );
+
+        // We need a config — infer from the weights.
+        // For now, require a config.json alongside or use defaults.
+        let dir = gguf_path.parent().unwrap_or(Path::new("."));
+        let config_path = dir.join("config.json");
+        let hf_config = if config_path.exists() {
+            let loader = HfLoader::new(&dir.to_string_lossy())
+                .map_err(|e| format!("config load: {e}"))?;
+            loader.config().clone()
+        } else {
+            return Err("GGUF loading requires config.json in the same directory".into());
+        };
+
+        let layout = Layout {
+            n_layers: hf_config.num_hidden_layers,
+            d_model: hf_config.hidden_size,
+            n_heads: hf_config.num_attention_heads,
+            n_kv_heads: hf_config.num_key_value_heads,
+            d_ff: hf_config.intermediate_size,
+            vocab_size: hf_config.vocab_size,
+            max_seq_len: hf_config.max_position_embeddings,
+        };
+
+        let tok_str = tokenizer_path.to_string_lossy();
+        let tokenizer = BpeTokenizer::from_file(&tok_str)
+            .map_err(|e| format!("tokenizer: {e}"))?;
+
+        let gpu_fwd = match Self::init_gpu(&layout, &hf_config, &weights) {
+            Ok(state) => {
+                eprintln!("[iara-serve] GPU ready (GGUF, {} params)", state.model.n_params());
+                Some(state)
+            }
+            Err(e) => {
+                eprintln!("[iara-serve] GPU init failed: {e}");
+                None
+            }
+        };
+
+        Ok(Self {
+            layout,
+            checkpoint_path: path_str.to_string(),
+            tokenizer,
+            weights,
+            hf_config,
+            gpu_fwd,
+        })
+    }
+
+    /// Quantize all linear layers to Q4_0 for faster decode throughput.
+    ///
+    /// Must be called after loading and GPU initialization.
+    /// Returns (layers_quantized, total_q4_bytes).
+    pub fn quantize_q4(&mut self) -> Result<(usize, usize), String> {
+        let state = self.gpu_fwd.as_mut()
+            .ok_or("cannot quantize: no GPU model loaded")?;
+        let result = state.model.quantize_weights(&state.gpu);
+        Ok(result)
     }
 
     /// Whether the GPU forward pass is active.

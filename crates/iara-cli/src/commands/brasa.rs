@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crate::args::{BrasaArgs, BrasaTrainArgs, BrasaBenchArgs, BrasaInfoArgs};
+use crate::args::{BrasaArgs, BrasaTrainArgs, BrasaGenerateArgs, BrasaBenchArgs, BrasaInfoArgs};
 use iara_brasa::config::BrasaConfig;
 use iara_brasa::model::BrasaModel;
 
@@ -10,6 +10,7 @@ use iara_brasa::model::BrasaModel;
 pub fn run(args: &BrasaArgs) {
     match args {
         BrasaArgs::Train(a) => run_train(a),
+        BrasaArgs::Generate(a) => run_generate(a),
         BrasaArgs::Bench(a) => run_bench(a),
         BrasaArgs::Info(a) => run_info(a),
     }
@@ -47,19 +48,35 @@ fn run_train(args: &BrasaTrainArgs) {
     let ckpt_dir = args.output.clone()
         .unwrap_or_else(|| "/media/llm-data/models/brasa-ckpt".to_string());
 
+    let epochs = args.epochs.unwrap_or(5);
+    let lr = args.lr.unwrap_or(1e-3);
+    let batch_size = args.batch_size.unwrap_or(1);
+    let log_every = args.log_every.unwrap_or(1);
+    let ckpt_every = args.ckpt_every.unwrap_or(0);
+    let max_grad_norm = args.max_grad_norm.unwrap_or(1.0);
+
+    // Warmup proportional to expected steps.
+    let data_len = std::fs::metadata(&data_path).map(|m| m.len() as usize).unwrap_or(0);
+    let seq_len = model_config.max_seq_len;
+    let window = seq_len + 1;
+    let samples = if window > 0 { data_len / window } else { 0 };
+    let batches = if batch_size > 0 { (samples + batch_size - 1) / batch_size } else { 0 };
+    let total_steps = batches * epochs;
+    let warmup_steps = (total_steps / 20).max(10).min(200) as u64;
+
     let train_config = iara_brasa::BrasaTrainConfig {
         model: model_config,
         data_path: std::path::PathBuf::from(&data_path),
-        batch_size: 1,
-        epochs: 5,
-        lr: 1e-3,
-        lr_min: 1e-5,
-        warmup_steps: 10,
+        batch_size,
+        epochs,
+        lr,
+        lr_min: lr * 0.01, // 1% of peak
+        warmup_steps,
         weight_decay: 0.01,
-        log_every: 1,
-        ckpt_every: 0,
+        log_every,
+        ckpt_every,
         ckpt_dir: std::path::PathBuf::from(&ckpt_dir),
-        max_grad_norm: 1.0,
+        max_grad_norm,
         grad_accum_steps: 1,
     };
 
@@ -152,6 +169,165 @@ fn parse_brasa_json(json: &str) -> Result<BrasaConfig, String> {
         return Err(format!("n_heads ({}) not divisible by n_kv_heads ({})", c.n_heads, c.n_kv_heads));
     }
     Ok(c)
+}
+
+// ── Generate ─────────────────────────────────────────────────────────────────
+
+fn run_generate(args: &BrasaGenerateArgs) {
+    println!("╔═══════════════════════════════════════════════════╗");
+    println!("║          BRASA — Byte Generation                   ║");
+    println!("╚═══════════════════════════════════════════════════╝");
+    println!();
+
+    // Resolve model config.
+    let model_config = if let Some(ref path) = args.config {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("error: cannot read config '{path}': {e}");
+            std::process::exit(1);
+        });
+        parse_brasa_json(&text).unwrap_or_else(|e| {
+            eprintln!("error: invalid BRASA config: {e}");
+            std::process::exit(1);
+        })
+    } else if let Some(ref preset) = args.preset {
+        match preset.as_str() {
+            "tiny" => BrasaConfig::tiny(),
+            "small" => BrasaConfig::small(),
+            _ => { eprintln!("error: unknown preset '{preset}'"); std::process::exit(1); }
+        }
+    } else {
+        BrasaConfig::tiny()
+    };
+
+    let mut model = BrasaModel::new(model_config.clone());
+    println!("{}", model.summary());
+    println!();
+
+    // Initialize GPU.
+    let mut gpu = iara_hip::dispatch::GpuContext::new(
+        0,
+        iara_kernels::MODULES,
+        iara_kernels::WAVE_SIZE,
+    ).unwrap_or_else(|e| {
+        eprintln!("error: cannot initialize GPU: {e}");
+        std::process::exit(1);
+    });
+
+    // Initialize model.
+    model.init_weights(42, &mut gpu);
+    model.init_rope_cache(10000.0, &mut gpu);
+    gpu.synchronize().expect("GPU sync after init");
+
+    // Load checkpoint weights.
+    println!("loading checkpoint: {}", args.checkpoint);
+    let ckpt = iara_ckpt::SafetensorsFile::open(std::path::Path::new(&args.checkpoint))
+        .unwrap_or_else(|e| {
+            eprintln!("error: cannot open checkpoint '{}': {e}", args.checkpoint);
+            std::process::exit(1);
+        });
+
+    let mut loaded = 0usize;
+    for p in model.params_mut() {
+        let name = p.name().to_string();
+        match ckpt.tensor_data(&name) {
+            Ok(raw_bytes) => {
+                // Convert raw bytes to f32 slice.
+                let n_floats = raw_bytes.len() / 4;
+                let data: Vec<f32> = (0..n_floats)
+                    .map(|i| {
+                        let b = [raw_bytes[i*4], raw_bytes[i*4+1], raw_bytes[i*4+2], raw_bytes[i*4+3]];
+                        f32::from_le_bytes(b)
+                    })
+                    .collect();
+                unsafe {
+                    gpu.copy_h2d(
+                        &data,
+                        iara_hip::dispatch::GpuPtr(p.weight().ptr() as *mut std::ffi::c_void),
+                    ).expect("H2D checkpoint weight");
+                }
+                loaded += 1;
+            }
+            Err(_) => {
+                // Tensor not in checkpoint, keep initialized weights.
+            }
+        }
+    }
+    println!("loaded {loaded} tensors from checkpoint");
+    println!();
+
+    // Build prompt bytes.
+    let mut context: Vec<u8> = args.prompt.as_bytes().to_vec();
+    let max_seq = model_config.max_seq_len;
+    let temp = args.temperature;
+
+    println!("prompt: {:?} ({} bytes)", args.prompt, context.len());
+    println!("generating {} bytes at temperature {:.2}...", args.max_bytes, temp);
+    println!();
+    print!("{}", args.prompt);
+
+    // Simple RNG for sampling.
+    let mut rng_state: u64 = 0xdeadbeef12345678;
+    let rng_next = |state: &mut u64| -> f32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*state >> 33) as f32) / (u32::MAX as f32)
+    };
+
+    // Autoregressive generation loop.
+    let start = Instant::now();
+    for _ in 0..args.max_bytes {
+        // Use at most the last max_seq bytes as context.
+        let ctx_start = if context.len() > max_seq { context.len() - max_seq } else { 0 };
+        let ctx = &context[ctx_start..];
+
+        // Forward pass: get logits for the last position.
+        let logits = model.forward_gpu(ctx, &mut gpu);
+        let last_pos = ctx.len() - 1;
+        let logit_offset = last_pos * 256;
+        let last_logits = &logits[logit_offset..logit_offset + 256];
+
+        // Apply temperature and softmax.
+        let max_logit = last_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = last_logits.iter()
+            .map(|&x| ((x - max_logit) / temp).exp())
+            .collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+
+        // Sample from the distribution.
+        let r = rng_next(&mut rng_state);
+        let mut cumsum = 0.0f32;
+        let mut sampled_byte = 0u8;
+        for (i, &p) in probs.iter().enumerate() {
+            cumsum += p;
+            if cumsum >= r {
+                sampled_byte = i as u8;
+                break;
+            }
+        }
+
+        // Output the byte.
+        if sampled_byte.is_ascii() && !sampled_byte.is_ascii_control() {
+            print!("{}", sampled_byte as char);
+        } else if sampled_byte == b'\n' || sampled_byte == b'\t' {
+            print!("{}", sampled_byte as char);
+        } else {
+            // Multi-byte UTF-8 or non-printable: output raw.
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&[sampled_byte]);
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        context.push(sampled_byte);
+    }
+
+    let elapsed = start.elapsed();
+    println!();
+    println!();
+    println!("generated {} bytes in {:.2}s ({:.1} bytes/s)",
+        args.max_bytes, elapsed.as_secs_f64(),
+        args.max_bytes as f64 / elapsed.as_secs_f64());
 }
 
 // ── Bench ────────────────────────────────────────────────────────────────────
@@ -287,14 +463,22 @@ mod tests {
 
     #[test]
     fn resolve_tiny() {
-        let a = BrasaTrainArgs { config: None, preset: Some("tiny".into()), data: None, output: None };
+        let a = BrasaTrainArgs {
+            config: None, preset: Some("tiny".into()), data: None, output: None,
+            epochs: None, lr: None, batch_size: None, log_every: None,
+            ckpt_every: None, max_grad_norm: None,
+        };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 128);
     }
 
     #[test]
     fn resolve_small() {
-        let a = BrasaTrainArgs { config: None, preset: Some("small".into()), data: None, output: None };
+        let a = BrasaTrainArgs {
+            config: None, preset: Some("small".into()), data: None, output: None,
+            epochs: None, lr: None, batch_size: None, log_every: None,
+            ckpt_every: None, max_grad_norm: None,
+        };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 512);
     }

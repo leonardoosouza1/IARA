@@ -31,7 +31,7 @@ pub mod reference;
 // ── Convenience re-exports ──────────────────────────────────────────────────
 
 pub use param::Param;
-pub use linear::Linear;
+pub use linear::{Linear, QuantType, QuantWeight};
 pub use norm::{LayerNorm, RmsNorm};
 pub use rope::RoPE;
 pub use activation::Activation;
