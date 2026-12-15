@@ -1,0 +1,495 @@
+//! Owned GPU tensor with shape, strides, and dtype.
+//!
+//! A [`Tensor`] holds a contiguous device allocation (via `iara-hip`),
+//! a shape (up to 4D in practice), row-major strides, and a [`DType`].
+//! It frees the device memory on [`Drop`].
+//!
+//! For non-owning references into a tensor's memory, see
+//! [`TensorView`](crate::TensorView).
+
+use crate::dtype::{self, DType};
+use crate::view::TensorView;
+
+/// Errors from tensor operations.
+#[derive(Debug)]
+pub enum TensorError {
+    /// Shape does not match the data length.
+    ShapeMismatch {
+        expected: usize,
+        got: usize,
+    },
+    /// The new shape has a different total element count.
+    ReshapeInvalid {
+        old_len: usize,
+        new_len: usize,
+    },
+    /// Slice or view is out of bounds.
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        total: usize,
+    },
+    /// A HIP runtime call failed (wraps the error string until iara-hip
+    /// exposes a proper error type).
+    Hip(String),
+    /// dtype mismatch for an operation.
+    DTypeMismatch {
+        expected: DType,
+        got: DType,
+    },
+}
+
+impl std::fmt::Display for TensorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TensorError::ShapeMismatch { expected, got } => {
+                write!(f, "shape expects {expected} elements, got {got}")
+            }
+            TensorError::ReshapeInvalid { old_len, new_len } => {
+                write!(f, "cannot reshape {old_len} elements into {new_len}")
+            }
+            TensorError::OutOfBounds { offset, len, total } => {
+                write!(f, "slice [{offset}..{}] out of bounds (len={total})", offset + len)
+            }
+            TensorError::Hip(msg) => write!(f, "HIP error: {msg}"),
+            TensorError::DTypeMismatch { expected, got } => {
+                write!(f, "dtype mismatch: expected {expected}, got {got}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TensorError {}
+
+/// Compute row-major (C-contiguous) strides from a shape.
+///
+/// For shape `[a, b, c]` the strides are `[b*c, c, 1]`.
+fn compute_strides(shape: &[usize]) -> Vec<usize> {
+    let ndim = shape.len();
+    if ndim == 0 {
+        return vec![];
+    }
+    let mut strides = vec![0usize; ndim];
+    strides[ndim - 1] = 1;
+    for i in (0..ndim - 1).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    strides
+}
+
+/// Owned contiguous tensor on the GPU device.
+///
+/// Memory is allocated through `iara-hip` and freed on drop. The tensor
+/// stores its shape (arbitrary dimensionality, typically 1D-4D) and
+/// row-major strides.
+///
+/// # BF16 storage
+///
+/// BF16 tensors store data as raw `u16` bits on the device.
+/// Use [`to_host_f32`](Tensor::to_host_f32) to download and convert, or
+/// [`from_host_bf16`](Tensor::from_host_bf16) to upload pre-converted data.
+pub struct Tensor {
+    /// Raw device pointer. Layout depends on `dtype`:
+    /// - F32: `len * 4` bytes, interpret as `*mut f32`
+    /// - BF16: `len * 2` bytes, interpret as `*mut u16`
+    ptr: *mut u8,
+    /// Shape dimensions, e.g. `[batch, seq_len, hidden]`.
+    shape: Vec<usize>,
+    /// Row-major strides (in elements, not bytes).
+    strides: Vec<usize>,
+    /// Element type.
+    dtype: DType,
+    /// Total number of elements (`shape.iter().product()`).
+    len: usize,
+}
+
+// SAFETY: device pointers are opaque handles; all device access is
+// stream-ordered through HIP. Tensor is the sole owner of its allocation.
+unsafe impl Send for Tensor {}
+unsafe impl Sync for Tensor {}
+
+impl Tensor {
+    // ---- constructors -----------------------------------------------------
+
+    /// Allocate a zero-filled tensor on the device.
+    ///
+    /// Requires `iara-hip` device memory allocation + a memset kernel.
+    pub fn zeros(shape: &[usize], dtype: DType) -> Result<Self, TensorError> {
+        let len = shape.iter().product::<usize>().max(1);
+        let _size_bytes = len * dtype.size_of();
+        // TODO(iara-hip): allocate device memory and zero it
+        //   let ptr = iara_hip::device_alloc(size_bytes)?;
+        //   iara_hip::memset(ptr, 0, size_bytes)?;
+        todo!("Tensor::zeros requires iara-hip device allocation")
+    }
+
+    /// Upload f32 host data to an F32 tensor on the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::ShapeMismatch`] if `data.len()` does not equal
+    /// the product of `shape`.
+    pub fn from_host_f32(data: &[f32], shape: &[usize]) -> Result<Self, TensorError> {
+        let len = shape.iter().product::<usize>();
+        if data.len() != len {
+            return Err(TensorError::ShapeMismatch {
+                expected: len,
+                got: data.len(),
+            });
+        }
+        let _size_bytes = len * DType::F32.size_of();
+        // TODO(iara-hip): allocate + H2D copy
+        //   let ptr = iara_hip::device_alloc(size_bytes)?;
+        //   iara_hip::h2d(ptr, data.as_ptr() as *const u8, size_bytes)?;
+        todo!("Tensor::from_host_f32 requires iara-hip H2D transfer")
+    }
+
+    /// Upload bf16 data (as raw `u16` bit patterns) to a BF16 tensor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::ShapeMismatch`] if `bits.len()` does not equal
+    /// the product of `shape`.
+    pub fn from_host_bf16(bits: &[u16], shape: &[usize]) -> Result<Self, TensorError> {
+        let len = shape.iter().product::<usize>();
+        if bits.len() != len {
+            return Err(TensorError::ShapeMismatch {
+                expected: len,
+                got: bits.len(),
+            });
+        }
+        let _size_bytes = len * DType::BF16.size_of();
+        // TODO(iara-hip): allocate + H2D copy
+        todo!("Tensor::from_host_bf16 requires iara-hip H2D transfer")
+    }
+
+    /// Upload f32 host data to a BF16 tensor, converting on the host.
+    ///
+    /// Each f32 value is truncated to bf16 before upload. This halves VRAM
+    /// usage compared to [`from_host_f32`](Tensor::from_host_f32).
+    pub fn from_host_f32_as_bf16(data: &[f32], shape: &[usize]) -> Result<Self, TensorError> {
+        let bf16_bits = dtype::f32_to_bf16_vec(data);
+        Self::from_host_bf16(&bf16_bits, shape)
+    }
+
+    /// Create a tensor from a raw device pointer. The tensor takes ownership
+    /// and will free the pointer on drop.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must have been allocated via `iara-hip` with at least
+    ///   `len * dtype.size_of()` bytes.
+    /// - Caller transfers ownership: no other code may free this pointer.
+    /// - The allocation must be on the current device.
+    pub unsafe fn from_raw_parts(
+        ptr: *mut u8,
+        shape: Vec<usize>,
+        dtype: DType,
+    ) -> Self {
+        let len = shape.iter().product::<usize>().max(1);
+        let strides = compute_strides(&shape);
+        Self {
+            ptr,
+            shape,
+            strides,
+            dtype,
+            len,
+        }
+    }
+
+    // ---- download ---------------------------------------------------------
+
+    /// Download tensor data to host as `Vec<f32>`.
+    ///
+    /// For BF16 tensors the device data is downloaded as `u16` and converted
+    /// to f32 on the host. For F32 tensors the data is copied directly.
+    pub fn to_host_f32(&self) -> Result<Vec<f32>, TensorError> {
+        // TODO(iara-hip): D2H copy + bf16 conversion for BF16 dtype
+        //   match self.dtype {
+        //       DType::F32 => { /* D2H into Vec<f32> */ }
+        //       DType::BF16 => { /* D2H into Vec<u16>, then bf16_to_f32_vec */ }
+        //   }
+        todo!("Tensor::to_host_f32 requires iara-hip D2H transfer")
+    }
+
+    /// Download raw bytes to host. For BF16 tensors, returns the `u16` bit
+    /// patterns reinterpreted as a byte slice.
+    pub fn to_host_raw(&self) -> Result<Vec<u8>, TensorError> {
+        // TODO(iara-hip): D2H copy of raw bytes
+        todo!("Tensor::to_host_raw requires iara-hip D2H transfer")
+    }
+
+    // ---- shape manipulation -----------------------------------------------
+
+    /// Reshape in place. The total number of elements must remain the same.
+    ///
+    /// This is a metadata-only operation: no device memory is moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::ReshapeInvalid`] if the new shape has a
+    /// different element count.
+    pub fn reshape(&mut self, new_shape: &[usize]) -> Result<(), TensorError> {
+        let new_len: usize = new_shape.iter().product();
+        if new_len != self.len {
+            return Err(TensorError::ReshapeInvalid {
+                old_len: self.len,
+                new_len,
+            });
+        }
+        self.shape = new_shape.to_vec();
+        self.strides = compute_strides(new_shape);
+        Ok(())
+    }
+
+    // ---- views ------------------------------------------------------------
+
+    /// Full contiguous view of this tensor.
+    pub fn view(&self) -> TensorView<'_> {
+        let (rows, cols) = self.shape_2d_hint();
+        // SAFETY: self.ptr is a valid device allocation for self.len elements
+        // of self.dtype, and the view borrows self so it cannot outlive us.
+        unsafe { TensorView::new_2d(self.ptr, rows, cols, self.dtype) }
+    }
+
+    /// 1D contiguous sub-view: elements `[offset .. offset + len)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is out of bounds.
+    pub fn slice(&self, offset: usize, len: usize) -> TensorView<'_> {
+        assert!(
+            offset + len <= self.len,
+            "slice({offset}, {len}) out of bounds (tensor len={})",
+            self.len
+        );
+        // SAFETY: bounds checked above; self is borrowed.
+        let full = unsafe { TensorView::new(self.ptr, self.len, self.dtype) };
+        full.sub(offset, len)
+    }
+
+    /// View rows `[r0 .. r0 + n)` as a 2D sub-tensor.
+    ///
+    /// The tensor must be at least 2D. `cols` is taken from the last
+    /// dimension.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tensor has fewer than 2 dimensions or if the row
+    /// range is out of bounds.
+    pub fn rows_view(&self, r0: usize, n: usize) -> TensorView<'_> {
+        self.view().rows_view(r0, n)
+    }
+
+    // ---- accessors --------------------------------------------------------
+
+    /// Total number of elements.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the tensor has zero elements.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total size in bytes on the device.
+    #[inline]
+    pub fn size_bytes(&self) -> usize {
+        self.len * self.dtype.size_of()
+    }
+
+    /// Raw device pointer (untyped).
+    #[inline]
+    pub fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Device pointer as `*const f32`. Panics if dtype != F32.
+    #[inline]
+    pub fn as_f32_ptr(&self) -> *const f32 {
+        assert_eq!(self.dtype, DType::F32, "as_f32_ptr on non-F32 tensor");
+        self.ptr as *const f32
+    }
+
+    /// Device pointer as `*mut f32`. Panics if dtype != F32.
+    #[inline]
+    pub fn as_f32_ptr_mut(&mut self) -> *mut f32 {
+        assert_eq!(self.dtype, DType::F32, "as_f32_ptr_mut on non-F32 tensor");
+        self.ptr as *mut f32
+    }
+
+    /// Device pointer as `*const u16` (BF16 bits). Panics if dtype != BF16.
+    #[inline]
+    pub fn as_bf16_ptr(&self) -> *const u16 {
+        assert_eq!(self.dtype, DType::BF16, "as_bf16_ptr on non-BF16 tensor");
+        self.ptr as *const u16
+    }
+
+    /// Device pointer as `*mut u16` (BF16 bits). Panics if dtype != BF16.
+    #[inline]
+    pub fn as_bf16_ptr_mut(&mut self) -> *mut u16 {
+        assert_eq!(self.dtype, DType::BF16, "as_bf16_ptr_mut on non-BF16 tensor");
+        self.ptr as *mut u16
+    }
+
+    /// Shape slice, e.g. `&[2, 768]`.
+    #[inline]
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    /// Strides slice (row-major, in elements).
+    #[inline]
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    /// Element type.
+    #[inline]
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Number of dimensions.
+    #[inline]
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Number of rows (second-to-last dimension).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tensor has fewer than 2 dimensions.
+    #[inline]
+    pub fn rows(&self) -> usize {
+        assert!(
+            self.ndim() >= 2,
+            "rows() requires >= 2 dims, got {}",
+            self.ndim()
+        );
+        self.shape[self.ndim() - 2]
+    }
+
+    /// Number of columns (last dimension).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tensor has 0 dimensions.
+    #[inline]
+    pub fn cols(&self) -> usize {
+        assert!(
+            !self.shape.is_empty(),
+            "cols() on 0-dim tensor"
+        );
+        self.shape[self.ndim() - 1]
+    }
+
+    // ---- internal helpers -------------------------------------------------
+
+    /// Return a `(rows, cols)` tuple for the view:
+    /// - 0D/1D -> `(1, len)`
+    /// - 2D+  -> `(product of all dims except last, last dim)`
+    fn shape_2d_hint(&self) -> (usize, usize) {
+        match self.ndim() {
+            0 => (1, self.len.max(1)),
+            1 => (1, self.shape[0]),
+            _ => {
+                let cols = self.shape[self.ndim() - 1];
+                let rows = self.len / cols.max(1);
+                (rows, cols)
+            }
+        }
+    }
+}
+
+impl Drop for Tensor {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // TODO(iara-hip): free device memory
+            //   let _ = iara_hip::device_free(self.ptr);
+            //
+            // Cannot `todo!()` here — that would panic on every drop in tests.
+            // Instead, leave as a no-op until iara-hip provides `device_free`.
+            // In the real implementation this MUST free to avoid VRAM leaks.
+        }
+    }
+}
+
+impl std::fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tensor")
+            .field("shape", &self.shape)
+            .field("dtype", &self.dtype)
+            .field("len", &self.len)
+            .field("size_bytes", &self.size_bytes())
+            .field("ptr", &self.ptr)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strides_1d() {
+        assert_eq!(compute_strides(&[10]), vec![1]);
+    }
+
+    #[test]
+    fn strides_2d() {
+        assert_eq!(compute_strides(&[3, 4]), vec![4, 1]);
+    }
+
+    #[test]
+    fn strides_3d() {
+        assert_eq!(compute_strides(&[2, 3, 4]), vec![12, 4, 1]);
+    }
+
+    #[test]
+    fn strides_4d() {
+        assert_eq!(compute_strides(&[2, 3, 4, 5]), vec![60, 20, 5, 1]);
+    }
+
+    #[test]
+    fn strides_empty() {
+        assert_eq!(compute_strides(&[]), vec![]);
+    }
+
+    #[test]
+    fn shape_2d_hint_cases() {
+        // Build a tensor from raw parts to test the helper without HIP.
+        let t = unsafe {
+            Tensor::from_raw_parts(std::ptr::null_mut(), vec![3, 4], DType::F32)
+        };
+        assert_eq!(t.shape_2d_hint(), (3, 4));
+        assert_eq!(t.rows(), 3);
+        assert_eq!(t.cols(), 4);
+        assert_eq!(t.len(), 12);
+        assert_eq!(t.size_bytes(), 48);
+        assert_eq!(t.ndim(), 2);
+    }
+
+    #[test]
+    fn reshape_valid() {
+        let mut t = unsafe {
+            Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 6], DType::BF16)
+        };
+        assert!(t.reshape(&[3, 4]).is_ok());
+        assert_eq!(t.shape(), &[3, 4]);
+        assert_eq!(t.strides(), &[4, 1]);
+        assert_eq!(t.size_bytes(), 24); // 12 * 2
+    }
+
+    #[test]
+    fn reshape_invalid() {
+        let mut t = unsafe {
+            Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 3], DType::F32)
+        };
+        assert!(t.reshape(&[2, 4]).is_err());
+    }
+}
