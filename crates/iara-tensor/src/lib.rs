@@ -13,9 +13,14 @@
 //! implemented, constructors that allocate use `todo!()`.
 
 pub mod dtype;
+pub mod quantize;
 pub mod tensor;
 pub mod view;
 
 pub use dtype::DType;
-pub use tensor::{Tensor, TensorError};
+pub use quantize::{
+    dequantize_q4, dequantize_q8, dot_q4_f32, dot_q8_f32, quantize_q4, quantize_q8,
+    BLOCK_SIZE as QUANT_BLOCK_SIZE, Q4_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
+};
+pub use tensor::{Tensor, TensorBacking, TensorError};
 pub use view::TensorView;

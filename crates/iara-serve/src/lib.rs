@@ -23,6 +23,6 @@ pub mod model_server;
 // ── Convenience re-exports ──────────────────────────────────────────────────
 
 pub use sampling::{Rng, temperature_scale, softmax, top_k, top_p, sample_multinomial, sample_token};
-pub use generate::{GenerateConfig, ForwardPass, generate};
+pub use generate::{GenerateConfig, ForwardPass, SpeculativeForwardPass, SpeculativeResult, generate, generate_speculative, generate_streaming};
 pub use server::{ServerConfig, serve};
-pub use model_server::{ModelServer, CompletionResult};
+pub use model_server::{ModelServer, CompletionResult, SpeculativeCompletionResult};

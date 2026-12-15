@@ -95,25 +95,37 @@ impl Linear {
 
     /// Forward pass: y [N, out] = x [N, in] @ W^T + b.
     ///
-    /// Uses hipBLAS GEMM. `y` must be pre-allocated with shape `[N, out_features]`.
+    /// When N=1 (autoregressive decode), dispatches a custom GEMV kernel with
+    /// fused bias—much faster than hipBLAS GEMM for single-row matmul.
+    /// For N>1, falls back to hipBLAS GEMM + separate bias_add.
     pub fn forward(&self, gpu: &mut GpuContext, x: TensorView<'_>, y: TensorView<'_>) {
         let n = x.rows();
         let k = self.in_features();
         let m = self.out_features();
-        unsafe {
-            gpu.gemm_f32(
-                vptr(x), pptr(&self.weight), vptr(y),
-                n, m, k,
-                1.0, 0.0,
-                false, true, // x @ W^T
-            ).expect("Linear::forward: gemm");
-        }
-        if let Some(ref bias) = self.bias {
+        if n == 1 {
+            let bias_ptr = self.bias.as_ref()
+                .map(|b| GpuPtr(b.weight().ptr() as *mut c_void))
+                .unwrap_or(GpuPtr(std::ptr::null_mut()));
             unsafe {
-                gpu.bias_add(
-                    vptr(y), GpuPtr(bias.weight().ptr() as *mut c_void),
-                    n, m,
-                ).expect("Linear::forward: bias_add");
+                gpu.gemv_f32(vptr(x), pptr(&self.weight), bias_ptr, vptr(y), m, k)
+                    .expect("Linear::forward: gemv");
+            }
+        } else {
+            unsafe {
+                gpu.gemm_f32(
+                    vptr(x), pptr(&self.weight), vptr(y),
+                    n, m, k,
+                    1.0, 0.0,
+                    false, true,
+                ).expect("Linear::forward: gemm");
+            }
+            if let Some(ref bias) = self.bias {
+                unsafe {
+                    gpu.bias_add(
+                        vptr(y), GpuPtr(bias.weight().ptr() as *mut c_void),
+                        n, m,
+                    ).expect("Linear::forward: bias_add");
+                }
             }
         }
     }

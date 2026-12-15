@@ -47,3 +47,46 @@ extern "C" __global__ void gemm_f32(int ta, int tb, int M, int N, int K,
 }
 
 #undef TILE
+
+// ── GEMV: y[j] = dot(x, W[j,:]) + bias[j] ──────────────────────────────
+// For M=1 decode steps. One warp per output element, float4 vectorized.
+// x: [K], W: [N, K] row-major, bias: [N] or nullptr, y: [N].
+// Block = 256 threads = 256/WAVE warps. Grid-stride over N.
+extern "C" __global__ void gemv_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ W,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int N, int K)
+{
+    const int warps_per_block = blockDim.x / WAVE;
+    const int warp_id = threadIdx.x / WAVE;
+    const int lane    = threadIdx.x & (WAVE - 1);
+
+    // Grid-stride: each warp handles one output row at a time.
+    for (int row = blockIdx.x * warps_per_block + warp_id;
+         row < N;
+         row += gridDim.x * warps_per_block)
+    {
+        const float* __restrict__ w_row = W + (size_t)row * K;
+        float acc = 0.f;
+
+        // Vectorized float4 loop: 4 elements per lane per iteration.
+        int k4 = (K / 4) * 4;
+        for (int k = lane * 4; k < k4; k += WAVE * 4) {
+            float4 xv = load_float4(x + k);
+            float4 wv = load_float4(w_row + k);
+            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+
+        // Scalar tail.
+        for (int k = k4 + lane; k < K; k += WAVE) {
+            acc += x[k] * w_row[k];
+        }
+
+        acc = wave_sum_f32(acc);
+        if (lane == 0) {
+            y[row] = bias ? acc + bias[row] : acc;
+        }
+    }
+}

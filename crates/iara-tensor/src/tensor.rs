@@ -82,11 +82,24 @@ fn compute_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
+/// How a tensor's device memory is managed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorBacking {
+    /// Tensor owns the allocation (hipMalloc on new, hipFree on drop).
+    Owned,
+    /// Tensor borrows from a pool — does NOT free on drop.
+    Pooled,
+}
+
 /// Owned contiguous tensor on the GPU device.
 ///
-/// Memory is allocated through `iara-hip` and freed on drop. The tensor
-/// stores its shape (arbitrary dimensionality, typically 1D-4D) and
-/// row-major strides.
+/// Memory is allocated through `iara-hip` and freed on drop (when
+/// [`backing`](TensorBacking) is [`Owned`](TensorBacking::Owned)).
+/// Pool-backed tensors ([`Pooled`](TensorBacking::Pooled)) never free
+/// on drop — the pool manages the memory.
+///
+/// The tensor stores its shape (arbitrary dimensionality, typically 1D-4D)
+/// and row-major strides.
 ///
 /// # BF16 storage
 ///
@@ -106,6 +119,8 @@ pub struct Tensor {
     dtype: DType,
     /// Total number of elements (`shape.iter().product()`).
     len: usize,
+    /// Memory management mode.
+    backing: TensorBacking,
 }
 
 // SAFETY: device pointers are opaque handles; all device access is
@@ -136,6 +151,7 @@ impl Tensor {
             strides,
             dtype,
             len,
+            backing: TensorBacking::Owned,
         })
     }
 
@@ -166,6 +182,7 @@ impl Tensor {
             strides,
             dtype: DType::F32,
             len,
+            backing: TensorBacking::Owned,
         })
     }
 
@@ -196,6 +213,7 @@ impl Tensor {
             strides,
             dtype: DType::BF16,
             len,
+            backing: TensorBacking::Owned,
         })
     }
 
@@ -230,7 +248,41 @@ impl Tensor {
             strides,
             dtype,
             len,
+            backing: TensorBacking::Owned,
         }
+    }
+
+    /// Create a tensor backed by a pool allocation.
+    ///
+    /// The tensor does **not** free the memory on drop — the pool owns it.
+    /// The caller must ensure the pointer remains valid for the tensor's lifetime.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must point to at least `shape.product() * dtype.size_of()` bytes
+    ///   of valid GPU memory from a [`VramPool`](iara_hip::pool::VramPool).
+    /// - The pool must outlive this tensor.
+    pub unsafe fn from_pool_ptr(
+        ptr: *mut u8,
+        shape: Vec<usize>,
+        dtype: DType,
+    ) -> Self {
+        let len = shape.iter().product::<usize>().max(1);
+        let strides = compute_strides(&shape);
+        Self {
+            ptr,
+            shape,
+            strides,
+            dtype,
+            len,
+            backing: TensorBacking::Pooled,
+        }
+    }
+
+    /// The memory management mode of this tensor.
+    #[inline]
+    pub fn backing(&self) -> TensorBacking {
+        self.backing
     }
 
     // ---- download ---------------------------------------------------------
@@ -511,7 +563,7 @@ impl Tensor {
 
 impl Drop for Tensor {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if self.backing == TensorBacking::Owned && !self.ptr.is_null() {
             unsafe {
                 let _ = iara_hip::hip_free(self.ptr);
             }
@@ -526,6 +578,7 @@ impl std::fmt::Debug for Tensor {
             .field("dtype", &self.dtype)
             .field("len", &self.len)
             .field("size_bytes", &self.size_bytes())
+            .field("backing", &self.backing)
             .field("ptr", &self.ptr)
             .finish()
     }
@@ -591,5 +644,25 @@ mod tests {
             Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 3], DType::F32)
         };
         assert!(t.reshape(&[2, 4]).is_err());
+    }
+
+    #[test]
+    fn pool_ptr_does_not_free() {
+        let t = unsafe {
+            Tensor::from_pool_ptr(std::ptr::null_mut(), vec![4, 8], DType::F32)
+        };
+        assert_eq!(t.backing(), TensorBacking::Pooled);
+        assert_eq!(t.shape(), &[4, 8]);
+        assert_eq!(t.len(), 32);
+        assert_eq!(t.size_bytes(), 128);
+        // Drop should NOT call hipFree (would crash on null for Owned).
+    }
+
+    #[test]
+    fn owned_backing_default() {
+        let t = unsafe {
+            Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 3], DType::F32)
+        };
+        assert_eq!(t.backing(), TensorBacking::Owned);
     }
 }

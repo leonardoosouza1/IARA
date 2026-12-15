@@ -225,6 +225,16 @@ pub fn json_get_usize(json: &str, key: &str) -> Option<usize> {
     json_get_string(json, key)?.parse().ok()
 }
 
+/// Extract a boolean value from a JSON object by key.
+pub fn json_get_bool(json: &str, key: &str) -> Option<bool> {
+    let val = json_get_string(json, key)?;
+    match val.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// Extract a u64 value from a JSON object by key.
 pub fn json_get_u64(json: &str, key: &str) -> Option<u64> {
     json_get_string(json, key)?.parse().ok()
@@ -332,6 +342,7 @@ fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpRespon
     let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
     let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
     let seed = json_get_u64(body, "seed").unwrap_or(42);
+    let n_draft = json_get_usize(body, "n_draft");
 
     let model = match model {
         Some(m) => m,
@@ -353,25 +364,55 @@ fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpRespon
         stop_token: None,
     };
 
-    let result = model.complete(&prompt, &config);
-    let text_escaped = json_escape(&result.text);
-    let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
-    let total = result.prompt_tokens + result.completion_tokens;
+    if let Some(nd) = n_draft {
+        let draft_layers = json_get_usize(body, "draft_layers");
+        let result = model.complete_speculative(&prompt, &config, nd, draft_layers);
+        let text_escaped = json_escape(&result.text);
+        let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
+        let total = result.prompt_tokens + result.completion_tokens;
+        let accept_rate = if result.total_drafted > 0 {
+            result.total_accepted as f64 / result.total_drafted as f64
+        } else { 0.0 };
 
-    let response = format!(
-        concat!(
-            r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
-            r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
-            r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
-        ),
-        model = json_escape(&model_name),
-        text = text_escaped,
-        finish = finish,
-        pt = result.prompt_tokens,
-        ct = result.completion_tokens,
-        tt = total,
-    );
-    HttpResponse::json(200, "OK", &response)
+        let response = format!(
+            concat!(
+                r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
+                r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
+                r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}},"#,
+                r#""speculative":{{"drafted":{drafted},"accepted":{accepted},"accept_rate":{rate:.2}}}}}"#,
+            ),
+            model = json_escape(&model_name),
+            text = text_escaped,
+            finish = finish,
+            pt = result.prompt_tokens,
+            ct = result.completion_tokens,
+            tt = total,
+            drafted = result.total_drafted,
+            accepted = result.total_accepted,
+            rate = accept_rate,
+        );
+        HttpResponse::json(200, "OK", &response)
+    } else {
+        let result = model.complete(&prompt, &config);
+        let text_escaped = json_escape(&result.text);
+        let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
+        let total = result.prompt_tokens + result.completion_tokens;
+
+        let response = format!(
+            concat!(
+                r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
+                r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
+                r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
+            ),
+            model = json_escape(&model_name),
+            text = text_escaped,
+            finish = finish,
+            pt = result.prompt_tokens,
+            ct = result.completion_tokens,
+            tt = total,
+        );
+        HttpResponse::json(200, "OK", &response)
+    }
 }
 
 /// Handle POST /v1/chat/completions (OpenAI-compatible).

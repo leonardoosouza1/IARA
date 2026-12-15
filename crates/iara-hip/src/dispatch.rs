@@ -355,6 +355,42 @@ impl GpuContext {
         }
     }
 
+    /// GEMV: `y[j] = dot(x, W[j,:]) + bias[j]` for single-row (M=1) decode.
+    ///
+    /// Much faster than hipBLAS GEMM for M=1: custom kernel with one warp
+    /// per output element, float4 vectorized loads, fused bias add.
+    ///
+    /// Dispatches `gemv_f32` from `gemm.hip`.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` input vector.
+    /// - `w`: `[n, k]` weight matrix, row-major.
+    /// - `bias`: `[n]` bias vector, or null pointer to skip.
+    /// - `y`: `[n]` output vector.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_f32(
+        &mut self,
+        x: GpuPtr,
+        w: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w.0 as *const f32)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n)
+            .dim(k);
+        unsafe {
+            self.launch_kernel("gemm", "gemv_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Kernel dispatch — Normalization
     // ═══════════════════════════════════════════════════════════════════
@@ -1410,6 +1446,65 @@ impl GpuContext {
         }
     }
 
+    /// FlashAttention V2 forward: fused Q·K softmax V with O(n) memory.
+    ///
+    /// Tiled algorithm with online softmax — never materializes the full
+    /// `[B, H, T, T]` attention matrix. Supports GQA natively.
+    ///
+    /// Q: `[B, seq_q, n_heads * d_head]`.
+    /// K: `[B, seq_kv, n_kv_heads * d_head]`.
+    /// V: `[B, seq_kv, n_kv_heads * d_head]`.
+    /// O: `[B, seq_q, n_heads * d_head]`.
+    ///
+    /// Causal mask: position q attends to K positions 0..(seq_kv - seq_q + q).
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn flash_attn_fwd_f32(
+        &mut self,
+        q: GpuPtr,
+        k: GpuPtr,
+        v: GpuPtr,
+        out: GpuPtr,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        seq_q: usize,
+        seq_kv: usize,
+        d_head: usize,
+    ) -> Result<()> {
+        let br = 32u32; // must match FA_BR in flash_attn.hip
+        let blocks_per_head = ((seq_q as u32) + br - 1) / br;
+        let grid_x = blocks_per_head * (n_heads as u32) * (batch as u32);
+        let block_x = br; // one thread per Q row in tile
+        // LDS: O_tile[BR*d] + K_tile[BC*d] + V_tile[BC*d]
+        let bc = 32u32; // must match FA_BC in flash_attn.hip
+        let shared_bytes = (br * (d_head as u32) + 2 * bc * (d_head as u32)) * 4;
+
+        let mut args = Args::new()
+            .ptr(q.0 as *const f32)
+            .ptr(k.0 as *const f32)
+            .ptr(v.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_q)
+            .dim(seq_kv)
+            .dim(d_head)
+            .dim(n_heads)
+            .dim(n_kv_heads);
+        unsafe {
+            self.launch_kernel(
+                "flash_attn",
+                "flash_attn_fwd_f32",
+                (grid_x, 1, 1),
+                (block_x, 1, 1),
+                shared_bytes,
+                &mut args,
+            )
+        }
+    }
+
     /// Attention backward: dS (pre-softmax score gradient).
     ///
     /// `dS[b,h,i,j] = scale * A_ij * (dA_ij - sum_k dA_ik * A_ik)`
@@ -1512,6 +1607,54 @@ impl GpuContext {
             .dim(n_heads);
         unsafe {
             self.launch_1d_kernel("attention", "attn_bwd_dq_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Causal 1D convolution (BRASA)
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Causal 1D convolution forward.
+    ///
+    /// For each output element `(t, c_out)`:
+    /// `y[t, c_out] = bias[c_out] + sum_{j=0}^{K-1} sum_{c_in} W[c_out, c_in, j] * x[t-j, c_in]`
+    ///
+    /// Positions `t-j < 0` are zero-padded (causal: only looks backward).
+    /// Dispatches `causal_conv1d_f32` from `conv1d.hip`. Grid-stride loop
+    /// over `T * C` output elements.
+    ///
+    /// # Safety
+    /// - `x`: `[T, C]` input tensor.
+    /// - `weight`: `[C, C, K]` convolution weights.
+    /// - `bias`: `[C]` bias vector.
+    /// - `y`: `[T, C]` output tensor.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn causal_conv1d_f32(
+        &mut self,
+        x: GpuPtr,
+        weight: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        t: usize,
+        c: usize,
+        k: usize,
+    ) -> Result<()> {
+        let total = t.checked_mul(c).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "causal_conv1d_f32: T * C overflows".into(),
+        })?;
+        // Kernel signature: (const float* x, const float* weight, const float* bias,
+        //                     float* y, int T, int C, int K)
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(weight.0 as *const f32)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(t)
+            .dim(c)
+            .dim(k);
+        unsafe {
+            self.launch_1d_kernel("conv1d", "causal_conv1d_f32", total, BLOCK, 0, &mut args)
         }
     }
 

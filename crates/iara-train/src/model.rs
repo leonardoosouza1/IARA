@@ -171,6 +171,127 @@ impl ModelBuffers {
             d_logits:       z(n, v),
         }
     }
+
+    /// Allocate all scratch tensors from a [`VramPool`] (temporary region).
+    ///
+    /// Each tensor is backed by a pool slice — zero individual `hipMalloc`
+    /// calls. The pool's temp region should be [`reset`](VramPool::reset)
+    /// between forward passes to reclaim scratch space.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool runs out of space.
+    pub fn alloc_from_pool(
+        pool: &iara_hip::pool::VramPool,
+        batch: usize,
+        seq_len: usize,
+        layout: &Layout,
+        dtype: DType,
+    ) -> Self {
+        let n = batch * seq_len;
+        let d = layout.d_model;
+        let d_head = layout.d_head();
+        let kv_dim = layout.n_kv_heads * d_head;
+        let q_dim = layout.n_heads * d_head;
+        let ff = layout.d_ff;
+        let v = layout.vocab_size;
+        let scores_rows = batch * layout.n_heads * seq_len;
+
+        let z = |rows: usize, cols: usize| -> Tensor {
+            let count = rows * cols;
+            match dtype {
+                DType::F32 => {
+                    let slice = pool.alloc::<f32>(count)
+                        .unwrap_or_else(|e| panic!("ModelBuffers::alloc_from_pool [{rows},{cols}]: {e}"));
+                    unsafe { Tensor::from_pool_ptr(slice.as_ptr() as *mut u8, vec![rows, cols], dtype) }
+                }
+                DType::BF16 => {
+                    let slice = pool.alloc::<u16>(count)
+                        .unwrap_or_else(|e| panic!("ModelBuffers::alloc_from_pool [{rows},{cols}]: {e}"));
+                    unsafe { Tensor::from_pool_ptr(slice.as_ptr() as *mut u8, vec![rows, cols], dtype) }
+                }
+            }
+        };
+        let z1 = |len: usize| -> Tensor {
+            match dtype {
+                DType::F32 => {
+                    let slice = pool.alloc::<f32>(len)
+                        .unwrap_or_else(|e| panic!("ModelBuffers::alloc_from_pool [{len}]: {e}"));
+                    unsafe { Tensor::from_pool_ptr(slice.as_ptr() as *mut u8, vec![len], dtype) }
+                }
+                DType::BF16 => {
+                    let slice = pool.alloc::<u16>(len)
+                        .unwrap_or_else(|e| panic!("ModelBuffers::alloc_from_pool [{len}]: {e}"));
+                    unsafe { Tensor::from_pool_ptr(slice.as_ptr() as *mut u8, vec![len], dtype) }
+                }
+            }
+        };
+
+        Self {
+            // Forward
+            x:              z(n, d),
+            residual:       z(n, d),
+            norm_out:       z(n, d),
+            norm_mean:      z1(n),
+            norm_rstd:      z1(n),
+            q_buf:          z(n, q_dim),
+            k_buf:          z(n, kv_dim),
+            v_buf:          z(n, kv_dim),
+            k_exp:          z(n, q_dim),
+            v_exp:          z(n, q_dim),
+            attn_buf:       z(n, q_dim),
+            attn_scores:    z(scores_rows, seq_len),
+            mlp_hidden:     z(n, ff),
+            mlp_pre_act:    z(n, ff),
+            mlp_gate:       z(n, ff),
+            mlp_up:         z(n, ff),
+            mlp_gate_pre_act: z(n, ff),
+            logits:         z(n, v),
+            loss_buf:       z1(n),
+            // Backward
+            dx:             z(n, d),
+            d_residual:     z(n, d),
+            d_norm:         z(n, d),
+            d_q:            z(n, q_dim),
+            d_k:            z(n, q_dim),
+            d_v:            z(n, q_dim),
+            d_attn:         z(n, q_dim),
+            d_scores:       z(scores_rows, seq_len),
+            d_mlp_hidden:   z(n, ff),
+            d_mlp_gate:     z(n, ff),
+            d_mlp_up:       z(n, ff),
+            d_logits:       z(n, v),
+        }
+    }
+
+    /// Total VRAM bytes needed by all scratch buffers for the given dimensions.
+    ///
+    /// Useful for pre-checking pool capacity before calling `alloc_from_pool`.
+    pub fn estimate_bytes(
+        batch: usize,
+        seq_len: usize,
+        layout: &Layout,
+        dtype: DType,
+    ) -> usize {
+        let n = batch * seq_len;
+        let d = layout.d_model;
+        let d_head = layout.d_head();
+        let kv_dim = layout.n_kv_heads * d_head;
+        let q_dim = layout.n_heads * d_head;
+        let ff = layout.d_ff;
+        let v = layout.vocab_size;
+        let scores_rows = batch * layout.n_heads * seq_len;
+        let el = dtype.size_of();
+
+        // Forward: 3×(n*d) + 2×n + 3×(n*kv_dim) + 4×(n*q_dim) + (scores_rows*seq) + 5×(n*ff) + (n*v) + n
+        // Backward: 3×(n*d) + 4×(n*q_dim) + (scores_rows*seq) + 3×(n*ff) + (n*v)
+        let forward_2d = 3 * (n * d) + 3 * (n * kv_dim) + 4 * (n * q_dim)
+            + (scores_rows * seq_len) + 5 * (n * ff) + (n * v);
+        let forward_1d = 2 * n + n; // mean, rstd, loss_buf
+        let backward_2d = 3 * (n * d) + 4 * (n * q_dim)
+            + (scores_rows * seq_len) + 3 * (n * ff) + (n * v);
+        (forward_2d + forward_1d + backward_2d) * el
+    }
 }
 
 // ── KV cache ───────────────────────────────────────────────────────────
@@ -648,14 +769,16 @@ impl TransformerModel {
         // Output projection: logits = norm_out @ head.weight^T.
         self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
 
-        // D2H the last token's logits.
+        // D2H only the last token's logits (not the full n * vocab buffer).
         let last_offset = (n - 1) * v;
-        let mut logits_host = vec![0.0f32; n * v];
         let logits_ptr = gpu_ptr_of(&ibufs.logits);
-        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
-        let logits_slice = &logits_host[last_offset..last_offset + v];
+        let logits_dev_last = GpuPtr(unsafe {
+            (logits_ptr.0 as *mut f32).add(last_offset) as *mut c_void
+        });
+        let mut logits_host = vec![0.0f32; v];
+        unsafe { gpu.copy_d2h(logits_dev_last, &mut logits_host).expect("D2H logits"); }
 
-        logits_slice.to_vec()
+        logits_host
     }
 
     /// Initialize KV cache for autoregressive decoding.
@@ -678,6 +801,30 @@ impl TransformerModel {
             cache.vram_bytes() as f64 / (1024.0 * 1024.0),
         );
         self.kv_cache = Some(cache);
+    }
+
+    /// Pre-allocate inference scratch buffers from a [`VramPool`].
+    ///
+    /// When set, `forward_inference` and `forward_inference_cached` skip
+    /// their lazy per-call `Tensor::zeros` allocation and use these
+    /// pool-backed buffers instead. The pool must outlive the model.
+    ///
+    /// `max_new_tokens` is the largest number of *new* tokens per call
+    /// (for prefill this equals the prompt length; for decode it is 1).
+    pub fn init_infer_bufs_from_pool(
+        &mut self,
+        pool: &iara_hip::pool::VramPool,
+        max_new_tokens: usize,
+    ) {
+        let bufs = ModelBuffers::alloc_from_pool(
+            pool, 1, max_new_tokens, &self.layout, DType::F32,
+        );
+        let bytes = ModelBuffers::estimate_bytes(1, max_new_tokens, &self.layout, DType::F32);
+        eprintln!(
+            "[iara-train] inference buffers from pool: seq={}, {:.1} MB",
+            max_new_tokens, bytes as f64 / (1024.0 * 1024.0),
+        );
+        self.infer_bufs = Some((bufs, max_new_tokens));
     }
 
     /// Reset KV cache for a new generation sequence.
@@ -890,15 +1037,17 @@ impl TransformerModel {
         // Output projection: logits for all new tokens.
         self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
 
-        // D2H only the last new token's logits.
+        // D2H only the last new token's logits (not the full n_new * v buffer).
         let n_new = b * new_len;
         let last_offset = (n_new - 1) * v;
-        let mut logits_host = vec![0.0f32; n_new * v];
         let logits_ptr = gpu_ptr_of(&ibufs.logits);
-        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
-        let logits_slice = &logits_host[last_offset..last_offset + v];
+        let logits_dev_last = GpuPtr(unsafe {
+            (logits_ptr.0 as *mut f32).add(last_offset) as *mut c_void
+        });
+        let mut logits_host = vec![0.0f32; v];
+        unsafe { gpu.copy_d2h(logits_dev_last, &mut logits_host).expect("D2H logits"); }
 
-        logits_slice.to_vec()
+        logits_host
     }
 
     /// Forward one transformer block (norm1 -> attn -> residual -> norm2 -> mlp -> residual).
@@ -1188,6 +1337,333 @@ impl TransformerModel {
         }
     }
 
+
+    // ── Speculative decoding: early-exit forward ─────────────────────
+
+    /// Forward inference through only the first `n_layers` transformer blocks,
+    /// then apply final norm + head to get logits. Uses the KV cache.
+    ///
+    /// This produces approximate logits at ~(n_layers/total_layers) of the cost.
+    /// Used as the "draft model" in self-speculative decoding.
+    ///
+    /// Returns logits for the **last** new token only.
+    pub fn forward_inference_early_exit(
+        &mut self,
+        all_tokens: &[u32],
+        n_layers: usize,
+        gpu: &mut GpuContext,
+    ) -> Vec<f32> {
+        let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
+        let cache_len = cache.current_len;
+        let total_len = all_tokens.len();
+        let new_len = total_len - cache_len;
+        assert!(new_len >= 1, "no new tokens");
+        assert!(total_len <= cache.max_seq, "sequence exceeds KV cache max_seq");
+        let n_layers = n_layers.min(self.blocks.len());
+
+        let new_tokens = &all_tokens[cache_len..];
+
+        let b = 1usize;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+        let d_head = self.layout.d_head();
+        let n_heads = self.layout.n_heads;
+        let n_kv_heads = self.layout.n_kv_heads;
+        let kv_dim = n_kv_heads * d_head;
+        let kv_len = total_len;
+
+        let need_realloc = match &self.infer_bufs {
+            Some((_, alloc_t)) => new_len > *alloc_t,
+            None => true,
+        };
+        if need_realloc {
+            let new_bufs = ModelBuffers::alloc(b, new_len, &self.layout, DType::F32);
+            self.infer_bufs = Some((new_bufs, new_len));
+        }
+
+        self.ensure_id_buffers(new_len, gpu);
+        let ids_i32: Vec<i32> = new_tokens.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+        }
+
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let x_ptr = gpu_ptr_of(&ibufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+                .expect("embed_fwd");
+        }
+
+        // Run only the first n_layers blocks (with KV cache).
+        for block_idx in 0..n_layers {
+            self.forward_cached_block(block_idx, b, new_len, d, d_head, n_heads,
+                                       n_kv_heads, kv_dim, kv_len, cache_len, gpu);
+        }
+
+        // Fill KV cache for remaining layers with zeros/skip — but we DON'T
+        // update kv_cache.current_len here. The caller must handle cache state.
+        // The draft tokens' KV entries will be overwritten during validation.
+
+        // Final norm + head on the early-exit hidden states.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        match &self.ln_f {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+        self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
+
+        let n_new = b * new_len;
+        let last_offset = (n_new - 1) * v;
+        let mut logits_host = vec![0.0f32; n_new * v];
+        let logits_ptr = gpu_ptr_of(&ibufs.logits);
+        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
+        logits_host[last_offset..last_offset + v].to_vec()
+    }
+
+    /// Forward inference for validation: process multiple new tokens at once,
+    /// returning logits for ALL new tokens (not just the last).
+    ///
+    /// Used by speculative decoding to validate N draft tokens in one pass.
+    /// Returns `Vec<Vec<f32>>` where `[i]` is the logits after processing
+    /// tokens[0..=cache_len+i], i.e. what the model predicts for position
+    /// cache_len+i+1.
+    pub fn forward_inference_validate(
+        &mut self,
+        all_tokens: &[u32],
+        gpu: &mut GpuContext,
+    ) -> Vec<Vec<f32>> {
+        let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
+        let cache_len = cache.current_len;
+        let total_len = all_tokens.len();
+        let new_len = total_len - cache_len;
+        assert!(new_len >= 1, "no new tokens");
+        assert!(total_len <= cache.max_seq, "sequence exceeds KV cache max_seq");
+
+        let new_tokens = &all_tokens[cache_len..];
+
+        let b = 1usize;
+        let d = self.layout.d_model;
+        let v = self.layout.vocab_size;
+        let d_head = self.layout.d_head();
+        let n_heads = self.layout.n_heads;
+        let n_kv_heads = self.layout.n_kv_heads;
+        let kv_dim = n_kv_heads * d_head;
+        let kv_len = total_len;
+
+        let need_realloc = match &self.infer_bufs {
+            Some((_, alloc_t)) => new_len > *alloc_t,
+            None => true,
+        };
+        if need_realloc {
+            let new_bufs = ModelBuffers::alloc(b, new_len, &self.layout, DType::F32);
+            self.infer_bufs = Some((new_bufs, new_len));
+        }
+
+        self.ensure_id_buffers(new_len, gpu);
+        let ids_i32: Vec<i32> = new_tokens.iter().map(|&x| x as i32).collect();
+        unsafe {
+            gpu.copy_h2d_i32(&ids_i32, self.input_ids_dev).expect("H2D input_ids");
+        }
+
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let x_ptr = gpu_ptr_of(&ibufs.x);
+        let tok_w = gpu_ptr_of(self.tok_embed.weight());
+        let pos_w = gpu_ptr_of(self.pos_embed.weight());
+        let max_pos = self.layout.max_seq_len;
+        unsafe {
+            gpu.embed_fwd(self.input_ids_dev, tok_w, pos_w, x_ptr, new_len, max_pos, d)
+                .expect("embed_fwd");
+        }
+
+        // All layers with KV cache.
+        for block_idx in 0..self.blocks.len() {
+            self.forward_cached_block(block_idx, b, new_len, d, d_head, n_heads,
+                                       n_kv_heads, kv_dim, kv_len, cache_len, gpu);
+        }
+
+        // Update cache length.
+        self.kv_cache.as_mut().unwrap().current_len = total_len;
+
+        // Final norm + head on ALL new tokens.
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        match &self.ln_f {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+        self.head.forward(gpu, ibufs.norm_out.view(), ibufs.logits.view());
+
+        // D2H all new tokens' logits and split into per-token vecs.
+        let n_new = b * new_len;
+        let mut logits_host = vec![0.0f32; n_new * v];
+        let logits_ptr = gpu_ptr_of(&ibufs.logits);
+        unsafe { gpu.copy_d2h(logits_ptr, &mut logits_host).expect("D2H logits"); }
+
+        (0..new_len)
+            .map(|i| logits_host[i * v..(i + 1) * v].to_vec())
+            .collect()
+    }
+
+    /// Rewind the KV cache to a given length (discard entries after `len`).
+    ///
+    /// Used by speculative decoding when draft tokens are rejected.
+    pub fn rewind_kv_cache(&mut self, len: usize) {
+        if let Some(ref mut cache) = self.kv_cache {
+            assert!(len <= cache.current_len, "cannot rewind forward");
+            cache.current_len = len;
+        }
+    }
+
+    /// Get the current KV cache length.
+    pub fn kv_cache_len(&self) -> usize {
+        self.kv_cache.as_ref().map_or(0, |c| c.current_len)
+    }
+
+    /// Forward one cached block: norm → attn(Q/K/V + RoPE + KV cache) → residual → norm → MLP → residual.
+    ///
+    /// Extracted from `forward_inference_cached` to share between full and early-exit paths.
+    fn forward_cached_block(
+        &mut self,
+        block_idx: usize,
+        b: usize,
+        new_len: usize,
+        d: usize,
+        d_head: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        kv_dim: usize,
+        kv_len: usize,
+        cache_len: usize,
+        gpu: &mut GpuContext,
+    ) {
+        let n_new = b * new_len;
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+
+        // norm1
+        match &self.blocks[block_idx].norm1 {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+
+        // Save residual
+        let res_ptr = gpu_ptr_of(&ibufs.residual);
+        unsafe {
+            gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                .expect("D2D residual save");
+        }
+
+        // Q/K/V projections
+        self.blocks[block_idx].attention.q_proj.forward(gpu, ibufs.norm_out.view(), ibufs.q_buf.view());
+        self.blocks[block_idx].attention.k_proj.forward(gpu, ibufs.norm_out.view(), ibufs.k_buf.view());
+        self.blocks[block_idx].attention.v_proj.forward(gpu, ibufs.norm_out.view(), ibufs.v_buf.view());
+
+        // RoPE with position offset
+        let cos_offset = GpuPtr(unsafe {
+            (self.rope_cos_dev.0 as *mut f32).add(cache_len * d_head / 2) as *mut c_void
+        });
+        let sin_offset = GpuPtr(unsafe {
+            (self.rope_sin_dev.0 as *mut f32).add(cache_len * d_head / 2) as *mut c_void
+        });
+        unsafe {
+            gpu.rope_fwd(view_gpu_ptr(ibufs.q_buf.view()), cos_offset, sin_offset,
+                         b, new_len, n_heads, d_head).expect("Q RoPE");
+            gpu.rope_fwd(view_gpu_ptr(ibufs.k_buf.view()), cos_offset, sin_offset,
+                         b, new_len, n_kv_heads, d_head).expect("K RoPE");
+        }
+
+        // Append K/V to cache
+        let cache = self.kv_cache.as_ref().unwrap();
+        let k_cache_ptr = cache.k[block_idx];
+        let v_cache_ptr = cache.v[block_idx];
+        let append_offset = cache_len * kv_dim * size_of::<f32>();
+        let append_bytes = new_len * kv_dim * size_of::<f32>();
+        unsafe {
+            gpu.copy_d2d(
+                view_gpu_ptr(ibufs.k_buf.view()),
+                GpuPtr((k_cache_ptr.0 as *mut u8).add(append_offset) as *mut c_void),
+                append_bytes,
+            ).expect("append K to cache");
+            gpu.copy_d2d(
+                view_gpu_ptr(ibufs.v_buf.view()),
+                GpuPtr((v_cache_ptr.0 as *mut u8).add(append_offset) as *mut c_void),
+                append_bytes,
+            ).expect("append V to cache");
+        }
+
+        // KV-cached attention
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let scores_need = b * n_heads * new_len * kv_len;
+        if scores_need > self.kv_scores_cap {
+            if !self.kv_scores_dev.is_null() {
+                unsafe { let _ = gpu.free(self.kv_scores_dev); }
+            }
+            self.kv_scores_dev = gpu.alloc_f32(scores_need).expect("alloc kv_scores");
+            self.kv_scores_cap = scores_need;
+        }
+
+        unsafe {
+            gpu.attn_scores_kv(
+                view_gpu_ptr(ibufs.q_buf.view()),
+                k_cache_ptr,
+                self.kv_scores_dev,
+                b, new_len, kv_len, d_head, n_heads, n_kv_heads, scale,
+            ).expect("attn_scores_kv");
+
+            gpu.attn_av_kv(
+                self.kv_scores_dev,
+                v_cache_ptr,
+                view_gpu_ptr(ibufs.attn_buf.view()),
+                b, new_len, kv_len, d_head, n_heads, n_kv_heads,
+            ).expect("attn_av_kv");
+        }
+
+        // Output projection
+        self.blocks[block_idx].attention.out_proj.forward(gpu, ibufs.attn_buf.view(), ibufs.x.view());
+
+        // Residual add post-attn
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let res_ptr = gpu_ptr_of(&ibufs.residual);
+        unsafe {
+            gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                .expect("residual add post-attn");
+        }
+
+        // norm2
+        match &self.blocks[block_idx].norm2 {
+            NormLayer::LN(ln) => ln.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_mean.view(), ibufs.norm_rstd.view()),
+            NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.view(), ibufs.norm_out.view(), ibufs.norm_rstd.view()),
+        }
+
+        // Save residual for MLP
+        unsafe {
+            gpu.copy_d2d(gpu_ptr_of(&ibufs.x), res_ptr, n_new * d * size_of::<f32>())
+                .expect("D2D residual save mlp");
+        }
+
+        // MLP
+        match &self.blocks[block_idx].mlp {
+            MlpBlock::Standard(mlp) => {
+                mlp.forward(gpu, ibufs.norm_out.view(), ibufs.mlp_hidden.view(),
+                            ibufs.mlp_pre_act.view(), ibufs.x.view());
+            }
+            MlpBlock::Swiglu(mlp) => {
+                mlp.forward(gpu, ibufs.norm_out.view(), ibufs.mlp_gate.view(),
+                            ibufs.mlp_up.view(), ibufs.mlp_hidden.view(),
+                            ibufs.mlp_gate_pre_act.view(), ibufs.x.view());
+            }
+        }
+
+        // Residual add post-mlp
+        let ibufs = &self.infer_bufs.as_ref().unwrap().0;
+        let res_ptr = gpu_ptr_of(&ibufs.residual);
+        unsafe {
+            gpu.add_f32(gpu_ptr_of(&ibufs.x), res_ptr, gpu_ptr_of(&ibufs.x), n_new * d)
+                .expect("residual add post-mlp");
+        }
+    }
 
     // ── Parameter access ─────────────────────────────────────────────
 

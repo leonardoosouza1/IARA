@@ -16,7 +16,7 @@ use iara_nn::{Layout, NormType};
 use iara_tensor::DType;
 use iara_train::{create_blocks_inference, HfLoader, HfModelConfig, TransformerModel};
 
-use crate::generate::{self, ForwardPass, GenerateConfig};
+use crate::generate::{self, ForwardPass, GenerateConfig, SpeculativeForwardPass, SpeculativeResult};
 
 /// Loaded model state for serving inference requests.
 pub struct ModelServer {
@@ -38,6 +38,10 @@ pub struct ModelServer {
 struct GpuInferenceState {
     model: TransformerModel,
     gpu: GpuContext,
+    /// Arena allocator — scratch buffers and KV cache live here.
+    /// Must outlive model (dropped after model since struct fields drop in order,
+    /// and model is declared before _pool).
+    _pool: Option<iara_hip::pool::VramPool>,
 }
 
 impl ModelServer {
@@ -163,7 +167,23 @@ impl ModelServer {
         let kv_max_seq = 2048.min(layout.max_seq_len);
         model.init_kv_cache(kv_max_seq, &mut gpu);
 
-        Ok(GpuInferenceState { model, gpu })
+        // Try to create a VramPool for scratch buffers (inference activation buffers).
+        // Uses up to 80% of remaining free VRAM. Falls back to per-tensor alloc if
+        // pool creation fails (not enough free VRAM).
+        let pool = match iara_hip::pool::VramPool::auto(0.8) {
+            Ok(pool) => {
+                let cap_mb = pool.capacity() as f64 / (1024.0 * 1024.0);
+                eprintln!("[iara-serve] VramPool created: {cap_mb:.1} MB");
+                model.init_infer_bufs_from_pool(&pool, kv_max_seq);
+                Some(pool)
+            }
+            Err(e) => {
+                eprintln!("[iara-serve] VramPool unavailable ({e}), using per-tensor alloc");
+                None
+            }
+        };
+
+        Ok(GpuInferenceState { model, gpu, _pool: pool })
     }
 
     /// Run a completion: tokenize prompt, generate tokens, decode to string.
@@ -212,6 +232,137 @@ impl ModelServer {
         }
     }
 
+    /// Run a streaming completion: tokenize, generate token-by-token with callback.
+    ///
+    /// Calls `on_token` for each generated token with the decoded text piece.
+    /// Returns the final CompletionResult.
+    pub fn complete_streaming<F>(
+        &mut self,
+        prompt: &str,
+        config: &GenerateConfig,
+        mut on_token: F,
+    ) -> CompletionResult
+    where
+        F: FnMut(&str) -> bool, // return false to abort
+    {
+        let t0 = std::time::Instant::now();
+
+        let prompt_ids = self.tokenizer.encode(prompt);
+        let prompt_tokens = prompt_ids.len();
+
+        let tokenizer = &self.tokenizer;
+
+        let generated_ids = if let Some(ref mut gpu_state) = self.gpu_fwd {
+            let mut fwd = GpuForwardPass {
+                model: &mut gpu_state.model,
+                gpu: &mut gpu_state.gpu,
+            };
+            generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
+                let piece = tokenizer.decode(&[token_id]);
+                on_token(&piece)
+            })
+        } else {
+            let mut fwd = HostForwardPass {
+                weights: &self.weights,
+                layout: &self.layout,
+                hf_config: &self.hf_config,
+            };
+            generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
+                let piece = tokenizer.decode(&[token_id]);
+                on_token(&piece)
+            })
+        };
+
+        let completion_tokens = generated_ids.len();
+        let elapsed = t0.elapsed();
+        let gen_tok_s = if completion_tokens > 0 && elapsed.as_secs_f64() > 0.0 {
+            completion_tokens as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[perf] prompt={} gen={} elapsed={:.1}ms  {:.1} tok/s (streaming)",
+            prompt_tokens, completion_tokens, elapsed.as_secs_f64() * 1000.0, gen_tok_s
+        );
+
+        let text = self.tokenizer.decode(&generated_ids);
+
+        CompletionResult {
+            text,
+            prompt_tokens,
+            completion_tokens,
+        }
+    }
+
+    /// Run a speculative completion: tokenize, generate with MTP, decode.
+    ///
+    /// `n_draft` is how many tokens to draft per step (default: 4).
+    /// `draft_layers` is how many layers to use for drafting (default: n_layers/4).
+    pub fn complete_speculative(
+        &mut self,
+        prompt: &str,
+        config: &GenerateConfig,
+        n_draft: usize,
+        draft_layers: Option<usize>,
+    ) -> SpeculativeCompletionResult {
+        let t0 = std::time::Instant::now();
+
+        let prompt_ids = self.tokenizer.encode(prompt);
+        let prompt_tokens = prompt_ids.len();
+
+        let (spec_result, used_speculative) = if let Some(ref mut gpu_state) = self.gpu_fwd {
+            let n_layers = gpu_state.model.layout().n_layers;
+            let dl = draft_layers.unwrap_or(n_layers / 4);
+            let mut fwd = GpuForwardPass {
+                model: &mut gpu_state.model,
+                gpu: &mut gpu_state.gpu,
+            };
+            let result = generate::generate_speculative(
+                &mut fwd, &prompt_ids, config, n_draft, dl,
+            );
+            (result, true)
+        } else {
+            // Fallback: no speculative on host, use normal generation.
+            let mut fwd = HostForwardPass {
+                weights: &self.weights,
+                layout: &self.layout,
+                hf_config: &self.hf_config,
+            };
+            let tokens = generate::generate(&mut fwd, &prompt_ids, config);
+            let result = SpeculativeResult { tokens, total_drafted: 0, total_accepted: 0 };
+            (result, false)
+        };
+
+        let completion_tokens = spec_result.tokens.len();
+        let elapsed = t0.elapsed();
+        let gen_tok_s = if completion_tokens > 0 && elapsed.as_secs_f64() > 0.0 {
+            completion_tokens as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let accept_rate = if spec_result.total_drafted > 0 {
+            spec_result.total_accepted as f64 / spec_result.total_drafted as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[perf:spec] prompt={} gen={} elapsed={:.1}ms  {:.1} tok/s  drafted={} accepted={} rate={:.1}%",
+            prompt_tokens, completion_tokens, elapsed.as_secs_f64() * 1000.0, gen_tok_s,
+            spec_result.total_drafted, spec_result.total_accepted, accept_rate * 100.0,
+        );
+
+        let text = self.tokenizer.decode(&spec_result.tokens);
+
+        SpeculativeCompletionResult {
+            text,
+            prompt_tokens,
+            completion_tokens,
+            total_drafted: spec_result.total_drafted,
+            total_accepted: spec_result.total_accepted,
+            used_speculative,
+        }
+    }
+
     /// Whether the GPU forward pass is active.
     pub fn has_gpu(&self) -> bool {
         self.gpu_fwd.is_some()
@@ -253,6 +404,22 @@ pub struct CompletionResult {
     pub completion_tokens: usize,
 }
 
+/// Result of a speculative completion request, with MTP statistics.
+pub struct SpeculativeCompletionResult {
+    /// Generated text.
+    pub text: String,
+    /// Number of prompt tokens.
+    pub prompt_tokens: usize,
+    /// Number of generated tokens.
+    pub completion_tokens: usize,
+    /// Total draft tokens proposed by the early-exit model.
+    pub total_drafted: usize,
+    /// Total draft tokens accepted (matched the full model).
+    pub total_accepted: usize,
+    /// Whether speculative decoding was actually used.
+    pub used_speculative: bool,
+}
+
 /// GPU forward pass using the full TransformerModel.
 struct GpuForwardPass<'a> {
     model: &'a mut TransformerModel,
@@ -270,6 +437,28 @@ impl ForwardPass for GpuForwardPass<'_> {
 
     fn reset(&mut self) {
         self.model.reset_kv_cache();
+    }
+}
+
+impl SpeculativeForwardPass for GpuForwardPass<'_> {
+    fn forward_early_exit(&mut self, tokens: &[u32], n_layers: usize) -> Vec<f32> {
+        self.model.forward_inference_early_exit(tokens, n_layers, self.gpu)
+    }
+
+    fn forward_validate(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
+        self.model.forward_inference_validate(tokens, self.gpu)
+    }
+
+    fn rewind_cache(&mut self, len: usize) {
+        self.model.rewind_kv_cache(len);
+    }
+
+    fn cache_len(&self) -> usize {
+        self.model.kv_cache_len()
+    }
+
+    fn n_layers(&self) -> usize {
+        self.model.layout().n_layers
     }
 }
 
