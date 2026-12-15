@@ -23,6 +23,159 @@ use crate::byte_embed::ByteEmbed;
 use crate::conv_ngram::ConvNgram;
 use crate::config::BrasaConfig;
 
+// ── Scratch buffers ─────────────────────────────────────────────────
+
+/// Pre-allocated GPU scratch tensors for BRASA forward pass.
+///
+/// All shapes are for a single sequence (batch=1) of length `seq_len`.
+/// Reused across forward calls when `seq_len` does not grow.
+pub struct BrasaScratch {
+    /// Maximum sequence length these buffers support.
+    pub seq_len: usize,
+
+    // ── ByteEmbed scratch ──────────────────────────────────────────
+    /// Raw embedding (lookup + bits): `[seq_len, raw_dim]`.
+    pub raw_embed: Tensor,
+    /// Projection output: `[seq_len, d_model]`.
+    pub proj_scratch: Tensor,
+
+    // ── Hidden state ───────────────────────────────────────────────
+    /// Current hidden state: `[seq_len, d_model]`.
+    pub x: Tensor,
+    /// Residual stream copy: `[seq_len, d_model]`.
+    pub residual: Tensor,
+
+    // ── Norm scratch ───────────────────────────────────────────────
+    /// Norm output: `[seq_len, d_model]`.
+    pub norm_out: Tensor,
+    /// Per-row inverse RMS/std: `[seq_len]`.
+    pub norm_rstd: Tensor,
+    /// Per-row mean (for LayerNorm; unused by RMSNorm): `[seq_len]`.
+    pub norm_mean: Tensor,
+
+    // ── Conv n-gram scratch ────────────────────────────────────────
+    /// Per-conv output: one `[seq_len, d_model]` per conv kernel.
+    pub conv_scratches: Vec<Tensor>,
+    /// Concatenated conv outputs: `[seq_len, n_kernels * d_model]`.
+    pub conv_concat: Tensor,
+
+    // ── Attention scratch ──────────────────────────────────────────
+    /// Q projection: `[seq_len, n_heads * d_head]`.
+    pub q_buf: Tensor,
+    /// K projection (original KV dim): `[seq_len, n_kv_heads * d_head]`.
+    pub k_buf: Tensor,
+    /// V projection (original KV dim): `[seq_len, n_kv_heads * d_head]`.
+    pub v_buf: Tensor,
+    /// K expanded for GQA: `[seq_len, n_heads * d_head]`.
+    pub k_exp: Tensor,
+    /// V expanded for GQA: `[seq_len, n_heads * d_head]`.
+    pub v_exp: Tensor,
+    /// Attention output (before out_proj): `[seq_len, n_heads * d_head]`.
+    pub attn_buf: Tensor,
+    /// Attention score matrix: `[n_heads * seq_len, seq_len]`.
+    pub attn_scores: Tensor,
+
+    // ── MLP scratch ────────────────────────────────────────────────
+    /// SwiGLU gate projection: `[seq_len, d_ff]`.
+    pub mlp_gate: Tensor,
+    /// SwiGLU up projection: `[seq_len, d_ff]`.
+    pub mlp_up: Tensor,
+    /// SwiGLU hidden (after activation): `[seq_len, d_ff]`.
+    pub mlp_hidden: Tensor,
+    /// SwiGLU gate pre-activation (saved for backward): `[seq_len, d_ff]`.
+    pub mlp_gate_pre_act: Tensor,
+
+    // ── Output ─────────────────────────────────────────────────────
+    /// Logits: `[seq_len, 256]`.
+    pub logits: Tensor,
+}
+
+impl BrasaScratch {
+    /// Allocate all scratch tensors for a given config and sequence length.
+    pub fn alloc(config: &BrasaConfig, seq_len: usize) -> Self {
+        let d = config.d_model;
+        let d_head = d / config.n_heads;
+        let kv_dim = config.n_kv_heads * d_head;
+        let q_dim = config.n_heads * d_head; // == d_model
+        let ff = config.d_ff;
+        let raw_dim = config.raw_embed_dim();
+        let n_k = config.conv_kernels.len();
+        let v = BrasaConfig::VOCAB_SIZE;
+        let batch = 1usize;
+        let scores_rows = batch * config.n_heads * seq_len;
+
+        let z = |rows: usize, cols: usize| -> Tensor {
+            Tensor::zeros(&[rows, cols], DType::F32)
+                .unwrap_or_else(|e| panic!("BrasaScratch::alloc [{rows}, {cols}]: {e}"))
+        };
+        let z1 = |len: usize| -> Tensor {
+            Tensor::zeros(&[len], DType::F32)
+                .unwrap_or_else(|e| panic!("BrasaScratch::alloc [{len}]: {e}"))
+        };
+
+        let conv_scratches: Vec<Tensor> = (0..n_k)
+            .map(|_| z(seq_len, d))
+            .collect();
+
+        Self {
+            seq_len,
+            raw_embed: z(seq_len, raw_dim),
+            proj_scratch: z(seq_len, d),
+            x: z(seq_len, d),
+            residual: z(seq_len, d),
+            norm_out: z(seq_len, d),
+            norm_rstd: z1(seq_len),
+            norm_mean: z1(seq_len),
+            conv_scratches,
+            conv_concat: z(seq_len, n_k * d),
+            q_buf: z(seq_len, q_dim),
+            k_buf: z(seq_len, kv_dim),
+            v_buf: z(seq_len, kv_dim),
+            k_exp: z(seq_len, q_dim),
+            v_exp: z(seq_len, q_dim),
+            attn_buf: z(seq_len, q_dim),
+            attn_scores: z(scores_rows, seq_len),
+            mlp_gate: z(seq_len, ff),
+            mlp_up: z(seq_len, ff),
+            mlp_hidden: z(seq_len, ff),
+            mlp_gate_pre_act: z(seq_len, ff),
+            logits: z(seq_len, v),
+        }
+    }
+
+    /// Approximate VRAM usage in bytes.
+    pub fn vram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        // Helper: add size of each tensor
+        total += self.raw_embed.size_bytes();
+        total += self.proj_scratch.size_bytes();
+        total += self.x.size_bytes();
+        total += self.residual.size_bytes();
+        total += self.norm_out.size_bytes();
+        total += self.norm_rstd.size_bytes();
+        total += self.norm_mean.size_bytes();
+        for s in &self.conv_scratches {
+            total += s.size_bytes();
+        }
+        total += self.conv_concat.size_bytes();
+        total += self.q_buf.size_bytes();
+        total += self.k_buf.size_bytes();
+        total += self.v_buf.size_bytes();
+        total += self.k_exp.size_bytes();
+        total += self.v_exp.size_bytes();
+        total += self.attn_buf.size_bytes();
+        total += self.attn_scores.size_bytes();
+        total += self.mlp_gate.size_bytes();
+        total += self.mlp_up.size_bytes();
+        total += self.mlp_hidden.size_bytes();
+        total += self.mlp_gate_pre_act.size_bytes();
+        total += self.logits.size_bytes();
+        total
+    }
+}
+
+// ── BRASA Model ─────────────────────────────────────────────────────
+
 /// BRASA F0 model.
 ///
 /// A byte-level transformer with:
@@ -41,8 +194,14 @@ pub struct BrasaModel {
     pub blocks: Vec<TransformerBlock>,
     /// Final RMSNorm before the output head.
     pub final_norm: RmsNorm,
-    /// Output projection: d_model → 256 (byte logits).
+    /// Output projection: d_model -> 256 (byte logits).
     pub head: Linear,
+    /// Pre-allocated GPU scratch buffers (lazily initialized).
+    scratch: Option<BrasaScratch>,
+    /// RoPE cosine cache on GPU: `[max_seq_len, d_head/2]`.
+    rope_cos_dev: GpuPtr,
+    /// RoPE sine cache on GPU: `[max_seq_len, d_head/2]`.
+    rope_sin_dev: GpuPtr,
 }
 
 impl BrasaModel {
@@ -87,7 +246,17 @@ impl BrasaModel {
             dtype,
         );
 
-        Self { config, embed, conv, blocks, final_norm, head }
+        Self {
+            config,
+            embed,
+            conv,
+            blocks,
+            final_norm,
+            head,
+            scratch: None,
+            rope_cos_dev: GpuPtr::null(),
+            rope_sin_dev: GpuPtr::null(),
+        }
     }
 
     /// Total number of trainable parameters.
@@ -122,6 +291,231 @@ impl BrasaModel {
         p.extend(self.head.params());
 
         p
+    }
+
+    /// Initialize RoPE cos/sin caches and upload to GPU.
+    ///
+    /// Must be called before `forward_gpu`.
+    /// `rope_base` is the RoPE frequency base (10000 for LLaMA-style).
+    pub fn init_rope_cache(&mut self, rope_base: f32, gpu: &mut GpuContext) {
+        let d_head = self.config.d_model / self.config.n_heads;
+        let half_d = d_head / 2;
+        let max_seq = self.config.max_seq_len;
+        let total = max_seq * half_d;
+
+        let mut cos_cache = vec![0.0f32; total];
+        let mut sin_cache = vec![0.0f32; total];
+
+        for p in 0..max_seq {
+            for i in 0..half_d {
+                let freq = (-(rope_base.ln()) * (2.0 * i as f32 / d_head as f32)).exp();
+                let angle = p as f32 * freq;
+                let idx = p * half_d + i;
+                cos_cache[idx] = angle.cos();
+                sin_cache[idx] = angle.sin();
+            }
+        }
+
+        self.rope_cos_dev = gpu.alloc_f32(total).expect("BrasaModel: alloc rope cos");
+        unsafe { gpu.copy_h2d(&cos_cache, self.rope_cos_dev).expect("H2D rope cos"); }
+        self.rope_sin_dev = gpu.alloc_f32(total).expect("BrasaModel: alloc rope sin");
+        unsafe { gpu.copy_h2d(&sin_cache, self.rope_sin_dev).expect("H2D rope sin"); }
+    }
+
+    /// Run the full GPU forward pass: bytes -> logits.
+    ///
+    /// Returns the logits as a flat `Vec<f32>` of shape `[seq_len, 256]`.
+    ///
+    /// # Steps
+    ///
+    /// 1. ByteEmbed: build raw embed on host, upload, project + pos add on GPU.
+    /// 2. ConvNgram: causal conv front-end on GPU.
+    /// 3. N x TransformerBlock: RMSNorm -> GQA attention -> residual -> RMSNorm -> SwiGLU -> residual.
+    /// 4. Final RMSNorm -> head linear -> logits over 256 bytes.
+    /// 5. D2H and return.
+    ///
+    /// Scratch buffers are allocated lazily and cached for reuse.
+    pub fn forward_gpu(
+        &mut self,
+        input_bytes: &[u8],
+        gpu: &mut GpuContext,
+    ) -> Vec<f32> {
+        let seq_len = input_bytes.len();
+        let d = self.config.d_model;
+        let n = seq_len; // batch=1
+
+        // Lazily allocate scratch buffers.
+        let need_alloc = match &self.scratch {
+            Some(s) => s.seq_len < seq_len,
+            None => true,
+        };
+        if need_alloc {
+            self.scratch = Some(BrasaScratch::alloc(&self.config, seq_len));
+        }
+        let scratch = self.scratch.as_ref().unwrap();
+
+        // ── 1. ByteEmbed: bytes -> d_model hidden state ─────────────
+        self.embed.forward_gpu(
+            input_bytes,
+            scratch.raw_embed.view(),
+            scratch.proj_scratch.view(),
+            scratch.x.view(),
+            seq_len,
+            gpu,
+        );
+
+        // ── 2. ConvNgram: local byte patterns ───────────────────────
+        // Save x into conv_input (the conv reads from x, writes to conv output,
+        // then we overwrite x with the gated result).
+        let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+        let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+        unsafe {
+            gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                .expect("BrasaModel::forward_gpu: D2D save embed for conv");
+        }
+
+        self.conv.forward_gpu(
+            scratch.residual.view(), // conv reads from saved embed
+            &scratch.conv_scratches,
+            scratch.conv_concat.view(),
+            scratch.x.view(),       // conv gated output overwrites x
+            seq_len,
+            gpu,
+        );
+
+        // ── 3. Transformer block stack ──────────────────────────────
+        let batch = 1usize;
+        for block_idx in 0..self.blocks.len() {
+            // norm1
+            match &self.blocks[block_idx].norm1 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu,
+                    scratch.x.view(),
+                    scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu,
+                    scratch.x.view(),
+                    scratch.norm_out.view(),
+                    scratch.norm_mean.view(),
+                    scratch.norm_rstd.view(),
+                ),
+            }
+
+            // Save residual.
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save");
+            }
+
+            // Attention.
+            self.blocks[block_idx].attention.forward(
+                scratch.norm_out.view(),
+                scratch.q_buf.view(),
+                scratch.k_buf.view(),
+                scratch.v_buf.view(),
+                scratch.k_exp.view(),
+                scratch.v_exp.view(),
+                scratch.attn_buf.view(),
+                scratch.attn_scores.view(),
+                scratch.x.view(),
+                batch,
+                seq_len,
+                self.rope_cos_dev,
+                self.rope_sin_dev,
+                gpu,
+            );
+
+            // Residual add: x = attn_out + residual.
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-attn");
+            }
+
+            // norm2
+            match &self.blocks[block_idx].norm2 {
+                NormLayer::RMS(rms) => rms.forward(
+                    gpu,
+                    scratch.x.view(),
+                    scratch.norm_out.view(),
+                    scratch.norm_rstd.view(),
+                ),
+                NormLayer::LN(ln) => ln.forward(
+                    gpu,
+                    scratch.x.view(),
+                    scratch.norm_out.view(),
+                    scratch.norm_mean.view(),
+                    scratch.norm_rstd.view(),
+                ),
+            }
+
+            // Save residual for MLP.
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.copy_d2d(x_ptr, res_ptr, n * d * size_of::<f32>())
+                    .expect("D2D residual save mlp");
+            }
+
+            // MLP.
+            match &self.blocks[block_idx].mlp {
+                MlpBlock::Standard(mlp) => {
+                    mlp.forward(
+                        gpu,
+                        scratch.norm_out.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+                MlpBlock::Swiglu(mlp) => {
+                    mlp.forward(
+                        gpu,
+                        scratch.norm_out.view(),
+                        scratch.mlp_gate.view(),
+                        scratch.mlp_up.view(),
+                        scratch.mlp_hidden.view(),
+                        scratch.mlp_gate_pre_act.view(),
+                        scratch.x.view(),
+                    );
+                }
+            }
+
+            // Residual add: x = mlp_out + residual.
+            let x_ptr = GpuPtr(scratch.x.ptr() as *mut c_void);
+            let res_ptr = GpuPtr(scratch.residual.ptr() as *mut c_void);
+            unsafe {
+                gpu.add_f32(x_ptr, res_ptr, x_ptr, n * d)
+                    .expect("residual add post-mlp");
+            }
+        }
+
+        // ── 4. Final norm ───────────────────────────────────────────
+        self.final_norm.forward(
+            gpu,
+            scratch.x.view(),
+            scratch.norm_out.view(),
+            scratch.norm_rstd.view(),
+        );
+
+        // ── 5. Output head: [seq_len, d_model] -> [seq_len, 256] ───
+        self.head.forward(gpu, scratch.norm_out.view(), scratch.logits.view());
+
+        // ── 6. D2H logits ───────────────────────────────────────────
+        let logits_ptr = GpuPtr(scratch.logits.ptr() as *mut c_void);
+        let total_logits = seq_len * BrasaConfig::VOCAB_SIZE;
+        let mut logits_host = vec![0.0f32; total_logits];
+        unsafe {
+            gpu.copy_d2h(logits_ptr, &mut logits_host)
+                .expect("BrasaModel::forward_gpu: D2H logits failed");
+        }
+
+        logits_host
     }
 
     /// Human-readable model summary.

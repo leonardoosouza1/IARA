@@ -816,15 +816,21 @@ impl TransformerModel {
         pool: &iara_hip::pool::VramPool,
         max_new_tokens: usize,
     ) {
+        // During autoregressive decoding, forward_inference_cached only
+        // processes 1 token at a time (except the initial prefill, which
+        // falls back to per-tensor alloc). Cap scratch at a small seq_len
+        // to avoid allocating a [max_seq, vocab_size] logits buffer (~1 GB)
+        // that would exhaust the pool.
+        let scratch_seq = max_new_tokens.min(64);
         let bufs = ModelBuffers::alloc_from_pool(
-            pool, 1, max_new_tokens, &self.layout, DType::F32,
+            pool, 1, scratch_seq, &self.layout, DType::F32,
         );
-        let bytes = ModelBuffers::estimate_bytes(1, max_new_tokens, &self.layout, DType::F32);
+        let bytes = ModelBuffers::estimate_bytes(1, scratch_seq, &self.layout, DType::F32);
         eprintln!(
-            "[iara-train] inference buffers from pool: seq={}, {:.1} MB",
-            max_new_tokens, bytes as f64 / (1024.0 * 1024.0),
+            "[iara-train] inference buffers from pool: scratch_seq={}, {:.1} MB",
+            scratch_seq, bytes as f64 / (1024.0 * 1024.0),
         );
-        self.infer_bufs = Some((bufs, max_new_tokens));
+        self.infer_bufs = Some((bufs, scratch_seq));
     }
 
     /// Reset KV cache for a new generation sequence.
@@ -953,30 +959,43 @@ impl TransformerModel {
             let scale = 1.0 / (d_head as f32).sqrt();
             let ibufs = &self.infer_bufs.as_ref().unwrap().0;
 
-            // Ensure kv_scores_dev is large enough for [B * n_heads * new_len, kv_len]
-            let scores_need = b * n_heads * new_len * kv_len;
-            if scores_need > self.kv_scores_cap {
-                if !self.kv_scores_dev.is_null() {
-                    unsafe { let _ = gpu.free(self.kv_scores_dev); }
+            if new_len == 1 {
+                // Fused decode: Q·K→softmax→·V in one kernel, no score matrix.
+                unsafe {
+                    gpu.fused_attn_decode_f32(
+                        view_gpu_ptr(ibufs.q_buf.view()),
+                        k_cache_ptr,
+                        v_cache_ptr,
+                        view_gpu_ptr(ibufs.attn_buf.view()),
+                        b, kv_len, d_head, n_heads, n_kv_heads, scale,
+                    ).expect("fused_attn_decode");
                 }
-                self.kv_scores_dev = gpu.alloc_f32(scores_need).expect("alloc kv_scores");
-                self.kv_scores_cap = scores_need;
-            }
+            } else {
+                // Prefill: separate score + AV (TODO: wire flash_attn_prefill here)
+                let scores_need = b * n_heads * new_len * kv_len;
+                if scores_need > self.kv_scores_cap {
+                    if !self.kv_scores_dev.is_null() {
+                        unsafe { let _ = gpu.free(self.kv_scores_dev); }
+                    }
+                    self.kv_scores_dev = gpu.alloc_f32(scores_need).expect("alloc kv_scores");
+                    self.kv_scores_cap = scores_need;
+                }
 
-            unsafe {
-                gpu.attn_scores_kv(
-                    view_gpu_ptr(ibufs.q_buf.view()),
-                    k_cache_ptr,
-                    self.kv_scores_dev,
-                    b, new_len, kv_len, d_head, n_heads, n_kv_heads, scale,
-                ).expect("attn_scores_kv");
+                unsafe {
+                    gpu.attn_scores_kv(
+                        view_gpu_ptr(ibufs.q_buf.view()),
+                        k_cache_ptr,
+                        self.kv_scores_dev,
+                        b, new_len, kv_len, d_head, n_heads, n_kv_heads, scale,
+                    ).expect("attn_scores_kv");
 
-                gpu.attn_av_kv(
-                    self.kv_scores_dev,
-                    v_cache_ptr,
-                    view_gpu_ptr(ibufs.attn_buf.view()),
-                    b, new_len, kv_len, d_head, n_heads, n_kv_heads,
-                ).expect("attn_av_kv");
+                    gpu.attn_av_kv(
+                        self.kv_scores_dev,
+                        v_cache_ptr,
+                        view_gpu_ptr(ibufs.attn_buf.view()),
+                        b, new_len, kv_len, d_head, n_heads, n_kv_heads,
+                    ).expect("attn_av_kv");
+                }
             }
 
             // Output projection

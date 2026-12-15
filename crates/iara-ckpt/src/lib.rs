@@ -63,6 +63,7 @@ pub type CkptResult<T> = Result<T, CkptError>;
 
 // ── Re-exports ─────────────────────────────────────────────────────────────
 
+pub use gguf::{dequantize_to_f32, load_gguf, map_gguf_name, GgmlType, GgufFile, GgufTensorInfo, GgufValue};
 pub use hash::{fnv1a_64, fnv1a_f32, verify_checkpoint};
 pub use optimizer_state::{load_optimizer_state, save_optimizer_state, OptimizerParam};
 pub use safetensors::{SafetensorsFile, SfDType, TensorInfo};

@@ -14,7 +14,7 @@ use iara_data::BpeTokenizer;
 use iara_hip::dispatch::GpuContext;
 use iara_nn::{Layout, NormType};
 use iara_tensor::DType;
-use iara_train::{create_blocks_inference, HfLoader, HfModelConfig, TransformerModel};
+use iara_train::{create_blocks_inference, HfLoader, HfModelConfig, ModelBuffers, TransformerModel};
 
 use crate::generate::{self, ForwardPass, GenerateConfig, SpeculativeForwardPass, SpeculativeResult};
 
@@ -174,7 +174,19 @@ impl ModelServer {
             Ok(pool) => {
                 let cap_mb = pool.capacity() as f64 / (1024.0 * 1024.0);
                 eprintln!("[iara-serve] VramPool created: {cap_mb:.1} MB");
-                model.init_infer_bufs_from_pool(&pool, kv_max_seq);
+                let pool_buf_seq = 128.min(kv_max_seq);
+                let needed = iara_train::ModelBuffers::estimate_bytes(
+                    1, pool_buf_seq, layout, DType::F32,
+                );
+                if needed <= pool.capacity() {
+                    model.init_infer_bufs_from_pool(&pool, pool_buf_seq);
+                } else {
+                    eprintln!(
+                        "[iara-serve] pool too small for buffers ({:.1} MB needed, {:.1} MB available), using per-tensor alloc",
+                        needed as f64 / (1024.0 * 1024.0),
+                        cap_mb,
+                    );
+                }
                 Some(pool)
             }
             Err(e) => {

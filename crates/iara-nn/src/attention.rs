@@ -877,4 +877,209 @@ mod tests {
         assert!(names.iter().any(|n| n.contains("v_proj")));
         assert!(names.iter().any(|n| n.contains("out_proj")));
     }
+
+    // ── CPU reference: naive attention vs flash attention ───────────────
+
+    /// CPU reference naive causal attention for testing.
+    /// Q: [batch, seq_q, n_heads * d_head]
+    /// K: [batch, seq_kv, n_kv_heads * d_head]
+    /// V: [batch, seq_kv, n_kv_heads * d_head]
+    /// Returns O: [batch, seq_q, n_heads * d_head]
+    fn naive_causal_attention(
+        q: &[f32], k: &[f32], v: &[f32],
+        batch: usize, seq_q: usize, seq_kv: usize,
+        n_heads: usize, n_kv_heads: usize, d_head: usize,
+    ) -> Vec<f32> {
+        let d_q = n_heads * d_head;
+        let d_kv = n_kv_heads * d_head;
+        let kv_offset = seq_kv as isize - seq_q as isize;
+        let scale = 1.0 / (d_head as f64).sqrt();
+        let mut out = vec![0.0f32; batch * seq_q * d_q];
+
+        for b in 0..batch {
+            for h in 0..n_heads {
+                let h_kv = h * n_kv_heads / n_heads;
+                for qi in 0..seq_q {
+                    let full_pos = kv_offset + qi as isize;
+                    // Q·K scores
+                    let mut scores = vec![-f64::INFINITY; seq_kv];
+                    for kj in 0..seq_kv {
+                        if kj as isize <= full_pos {
+                            let mut dot = 0.0f64;
+                            for d in 0..d_head {
+                                let qv = q[(b * seq_q + qi) * d_q + h * d_head + d] as f64;
+                                let kv_val = k[(b * seq_kv + kj) * d_kv + h_kv * d_head + d] as f64;
+                                dot += qv * kv_val;
+                            }
+                            scores[kj] = dot * scale;
+                        }
+                    }
+                    // Softmax
+                    let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let exp_sum: f64 = scores.iter().map(|s| (s - mx).exp()).sum();
+                    let probs: Vec<f64> = scores.iter().map(|s| (s - mx).exp() / exp_sum).collect();
+                    // O = probs · V
+                    for d in 0..d_head {
+                        let mut acc = 0.0f64;
+                        for kj in 0..seq_kv {
+                            acc += probs[kj] * v[(b * seq_kv + kj) * d_kv + h_kv * d_head + d] as f64;
+                        }
+                        out[(b * seq_q + qi) * d_q + h * d_head + d] = acc as f32;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// CPU reference of the FlashAttention online-softmax algorithm.
+    /// Must produce identical results to naive_causal_attention.
+    fn flash_causal_attention(
+        q: &[f32], k: &[f32], v: &[f32],
+        batch: usize, seq_q: usize, seq_kv: usize,
+        n_heads: usize, n_kv_heads: usize, d_head: usize,
+    ) -> Vec<f32> {
+        let d_q = n_heads * d_head;
+        let d_kv = n_kv_heads * d_head;
+        let kv_offset = seq_kv as isize - seq_q as isize;
+        let scale = 1.0 / (d_head as f64).sqrt();
+        let bc = 4usize; // small tile for testing
+        let mut out = vec![0.0f32; batch * seq_q * d_q];
+
+        for b in 0..batch {
+            for h in 0..n_heads {
+                let h_kv = h * n_kv_heads / n_heads;
+                for qi in 0..seq_q {
+                    let full_pos = kv_offset + qi as isize;
+                    let mut m = f64::NEG_INFINITY;
+                    let mut l = 0.0f64;
+                    let mut o_acc = vec![0.0f64; d_head];
+
+                    let n_tiles = (seq_kv + bc - 1) / bc;
+                    for tile in 0..n_tiles {
+                        let kv_start = tile * bc;
+                        let kv_end = (kv_start + bc).min(seq_kv);
+
+                        let mut m_new = m;
+                        let mut scores = Vec::with_capacity(kv_end - kv_start);
+                        for kj in kv_start..kv_end {
+                            if kj as isize <= full_pos {
+                                let mut dot = 0.0f64;
+                                for d in 0..d_head {
+                                    let qv = q[(b * seq_q + qi) * d_q + h * d_head + d] as f64;
+                                    let kv_val = k[(b * seq_kv + kj) * d_kv + h_kv * d_head + d] as f64;
+                                    dot += qv * kv_val;
+                                }
+                                let s = dot * scale;
+                                scores.push(s);
+                                m_new = m_new.max(s);
+                            } else {
+                                scores.push(f64::NEG_INFINITY);
+                            }
+                        }
+
+                        let correction = (m - m_new).exp();
+                        let mut l_new = l * correction;
+                        for d in 0..d_head {
+                            o_acc[d] *= correction;
+                        }
+
+                        for (j_local, &s) in scores.iter().enumerate() {
+                            let p = (s - m_new).exp();
+                            l_new += p;
+                            let kj = kv_start + j_local;
+                            for d in 0..d_head {
+                                o_acc[d] += p * v[(b * seq_kv + kj) * d_kv + h_kv * d_head + d] as f64;
+                            }
+                        }
+                        m = m_new;
+                        l = l_new;
+                    }
+
+                    if l > 0.0 {
+                        for d in 0..d_head {
+                            out[(b * seq_q + qi) * d_q + h * d_head + d] = (o_acc[d] / l) as f32;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn flash_vs_naive_mha() {
+        let batch = 1;
+        let seq = 8;
+        let n_heads = 4;
+        let d_head = 8;
+        let d_q = n_heads * d_head;
+        let n = batch * seq * d_q;
+
+        let q: Vec<f32> = (0..n).map(|i| ((i * 7 + 3) % 97) as f32 / 97.0 - 0.5).collect();
+        let k: Vec<f32> = (0..n).map(|i| ((i * 11 + 5) % 89) as f32 / 89.0 - 0.5).collect();
+        let v: Vec<f32> = (0..n).map(|i| ((i * 13 + 7) % 83) as f32 / 83.0 - 0.5).collect();
+
+        let naive = naive_causal_attention(&q, &k, &v, batch, seq, seq, n_heads, n_heads, d_head);
+        let flash = flash_causal_attention(&q, &k, &v, batch, seq, seq, n_heads, n_heads, d_head);
+
+        for (i, (&a, &b)) in naive.iter().zip(flash.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "MHA mismatch at index {i}: naive={a}, flash={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn flash_vs_naive_gqa() {
+        let batch = 2;
+        let seq_q = 6;
+        let seq_kv = 10;
+        let n_heads = 8;
+        let n_kv_heads = 2;
+        let d_head = 4;
+        let d_q = n_heads * d_head;
+        let d_kv = n_kv_heads * d_head;
+
+        let q: Vec<f32> = (0..batch * seq_q * d_q).map(|i| ((i * 7 + 3) % 97) as f32 / 97.0 - 0.5).collect();
+        let k: Vec<f32> = (0..batch * seq_kv * d_kv).map(|i| ((i * 11 + 5) % 89) as f32 / 89.0 - 0.5).collect();
+        let v: Vec<f32> = (0..batch * seq_kv * d_kv).map(|i| ((i * 13 + 7) % 83) as f32 / 83.0 - 0.5).collect();
+
+        let naive = naive_causal_attention(&q, &k, &v, batch, seq_q, seq_kv, n_heads, n_kv_heads, d_head);
+        let flash = flash_causal_attention(&q, &k, &v, batch, seq_q, seq_kv, n_heads, n_kv_heads, d_head);
+
+        for (i, (&a, &b)) in naive.iter().zip(flash.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "GQA mismatch at index {i}: naive={a}, flash={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn flash_vs_naive_decode_single_token() {
+        let batch = 1;
+        let seq_q = 1;
+        let seq_kv = 16;
+        let n_heads = 4;
+        let n_kv_heads = 2;
+        let d_head = 8;
+        let d_q = n_heads * d_head;
+        let d_kv = n_kv_heads * d_head;
+
+        let q: Vec<f32> = (0..batch * seq_q * d_q).map(|i| ((i * 7 + 3) % 97) as f32 / 97.0 - 0.5).collect();
+        let k: Vec<f32> = (0..batch * seq_kv * d_kv).map(|i| ((i * 11 + 5) % 89) as f32 / 89.0 - 0.5).collect();
+        let v: Vec<f32> = (0..batch * seq_kv * d_kv).map(|i| ((i * 13 + 7) % 83) as f32 / 83.0 - 0.5).collect();
+
+        let naive = naive_causal_attention(&q, &k, &v, batch, seq_q, seq_kv, n_heads, n_kv_heads, d_head);
+        let flash = flash_causal_attention(&q, &k, &v, batch, seq_q, seq_kv, n_heads, n_kv_heads, d_head);
+
+        for (i, (&a, &b)) in naive.iter().zip(flash.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "Decode mismatch at index {i}: naive={a}, flash={b}"
+            );
+        }
+    }
 }

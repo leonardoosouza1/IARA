@@ -272,10 +272,6 @@ impl<'a> BinReader<'a> {
         Self { data, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
     fn read_bytes(&mut self, n: usize) -> CkptResult<&'a [u8]> {
         if self.pos + n > self.data.len() {
             return Err(CkptError::InvalidFormat(format!(
