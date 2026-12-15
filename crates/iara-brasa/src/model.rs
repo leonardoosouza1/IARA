@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
-use iara_tensor::{DType, Tensor, TensorView};
+use iara_tensor::{DType, Tensor};
 use iara_nn::param::Param;
 use iara_nn::linear::Linear;
 use iara_nn::norm::RmsNorm;

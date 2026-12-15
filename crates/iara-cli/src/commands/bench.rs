@@ -9,7 +9,6 @@
 //! 6. **Memory** — VRAM breakdown (weights, KV cache, buffers, peak, free).
 //! 7. **Report** — formatted output + JSON persistence + delta comparison.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -541,7 +540,7 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
 
 fn bench_kernels(hf_config: &HfModelConfig) -> Result<KernelResults, String> {
     let wave_size = iara_kernels::WAVE_SIZE;
-    let gpu = GpuContext::new(0, iara_kernels::MODULES, wave_size)
+    let mut gpu = GpuContext::new(0, iara_kernels::MODULES, wave_size)
         .map_err(|e| format!("GpuContext init failed: {e}"))?;
 
     let d = hf_config.hidden_size;
@@ -570,16 +569,16 @@ fn bench_kernels(hf_config: &HfModelConfig) -> Result<KernelResults, String> {
     let gemv = bench_gemv_sizes(&gpu, &gemv_sizes, 3, 10)?;
 
     // ── Softmax ──
-    let softmax = bench_softmax_sizes(&gpu, d, hf_config, 3, 10)?;
+    let softmax = bench_softmax_sizes(&mut gpu, d, hf_config, 3, 10)?;
 
     // ── RMSNorm ──
-    let rms_norm = bench_rmsnorm_sizes(&gpu, d, 3, 10)?;
+    let rms_norm = bench_rmsnorm_sizes(&mut gpu, d, 3, 10)?;
 
     // ── RoPE ──
-    let rope = bench_rope_sizes(&gpu, hf_config, 3, 10)?;
+    let rope = bench_rope_sizes(&mut gpu, hf_config, 3, 10)?;
 
     // ── Embed ──
-    let embed = bench_embed_sizes(&gpu, hf_config, 3, 10)?;
+    let embed = bench_embed_sizes(&mut gpu, hf_config, 3, 10)?;
 
     // ── Bandwidth ──
     let bandwidth = bench_bandwidth(&gpu)?;
@@ -681,52 +680,51 @@ fn bench_gemv_sizes(
 }
 
 fn bench_softmax_sizes(
-    gpu: &GpuContext,
-    d: usize,
+    gpu: &mut GpuContext,
+    _d: usize,
     hf_config: &HfModelConfig,
     warmup: usize,
     steps: usize,
 ) -> Result<Vec<KernelBench>, String> {
     let mut results = Vec::new();
-    let nh = hf_config.num_attention_heads;
 
-    for &seq in &[64usize, 128, 256, 512] {
-        let n_total = nh * seq * seq;
-        let x = gpu.alloc_f32(n_total).map_err(|e| format!("alloc: {e}"))?;
+    for &vocab in &[1024usize, 4096, hf_config.vocab_size] {
+        let x = gpu.alloc_f32(vocab).map_err(|e| format!("alloc: {e}"))?;
+        let y = gpu.alloc_f32(vocab).map_err(|e| format!("alloc: {e}"))?;
 
         for _ in 0..warmup {
-            unsafe { gpu.softmax_fwd(x, x, nh * seq, seq).ok(); }
+            unsafe { gpu.softmax_fwd(x, y, vocab, 1.0).ok(); }
         }
         gpu.synchronize().ok();
 
         let mut best = std::time::Duration::MAX;
         for _ in 0..steps {
             let t = Instant::now();
-            unsafe { gpu.softmax_fwd(x, x, nh * seq, seq).ok(); }
+            unsafe { gpu.softmax_fwd(x, y, vocab, 1.0).ok(); }
             gpu.synchronize().ok();
             let e = t.elapsed();
             if e < best { best = e; }
         }
 
         let secs = best.as_secs_f64();
-        let bytes_moved = (n_total * 4 * 2) as f64; // read + write
+        let bytes_moved = (vocab * 4 * 2) as f64;
         let gbs = if secs > 0.0 { bytes_moved / secs / 1e9 } else { 0.0 };
 
         results.push(KernelBench {
-            label: format!("softmax {nh}x{seq}x{seq}"),
-            m: nh, n: seq, k: seq,
+            label: format!("softmax V={vocab}"),
+            m: 1, n: vocab, k: 0,
             time_ms: secs * 1000.0,
             gflops: 0.0,
             gbs,
         });
 
-        unsafe { let _ = gpu.free(x); }
+        unsafe { let _ = gpu.free(x); let _ = gpu.free(y); }
     }
     Ok(results)
 }
 
 fn bench_rmsnorm_sizes(
-    gpu: &GpuContext,
+    gpu: &mut GpuContext,
     d: usize,
     warmup: usize,
     steps: usize,
@@ -738,16 +736,17 @@ fn bench_rmsnorm_sizes(
         let x = gpu.alloc_f32(n).map_err(|e| format!("alloc: {e}"))?;
         let w = gpu.alloc_f32(d).map_err(|e| format!("alloc: {e}"))?;
         let y = gpu.alloc_f32(n).map_err(|e| format!("alloc: {e}"))?;
+        let rstd = gpu.alloc_f32(rows).map_err(|e| format!("alloc: {e}"))?;
 
         for _ in 0..warmup {
-            unsafe { gpu.rms_norm_fwd(x, w, y, rows, d, 1e-6).ok(); }
+            unsafe { gpu.rms_norm_fwd(x, y, w, rstd, rows, d, 1e-6).ok(); }
         }
         gpu.synchronize().ok();
 
         let mut best = std::time::Duration::MAX;
         for _ in 0..steps {
             let t = Instant::now();
-            unsafe { gpu.rms_norm_fwd(x, w, y, rows, d, 1e-6).ok(); }
+            unsafe { gpu.rms_norm_fwd(x, y, w, rstd, rows, d, 1e-6).ok(); }
             gpu.synchronize().ok();
             let e = t.elapsed();
             if e < best { best = e; }
@@ -765,13 +764,13 @@ fn bench_rmsnorm_sizes(
             gbs,
         });
 
-        unsafe { let _ = gpu.free(x); let _ = gpu.free(w); let _ = gpu.free(y); }
+        unsafe { let _ = gpu.free(x); let _ = gpu.free(w); let _ = gpu.free(y); let _ = gpu.free(rstd); }
     }
     Ok(results)
 }
 
 fn bench_rope_sizes(
-    gpu: &GpuContext,
+    gpu: &mut GpuContext,
     hf_config: &HfModelConfig,
     warmup: usize,
     steps: usize,
@@ -782,20 +781,21 @@ fn bench_rope_sizes(
 
     for &seq in &[1usize, 32, 128, 512] {
         let nh = hf_config.num_attention_heads;
-        let n_elements = seq * nh * d_head;
+        let batch = 1usize;
+        let n_elements = batch * seq * nh * d_head;
         let q = gpu.alloc_f32(n_elements).map_err(|e| format!("alloc: {e}"))?;
         let cos = gpu.alloc_f32(seq * half).map_err(|e| format!("alloc: {e}"))?;
         let sin = gpu.alloc_f32(seq * half).map_err(|e| format!("alloc: {e}"))?;
 
         for _ in 0..warmup {
-            unsafe { gpu.rope_fwd(q, cos, sin, seq, nh, d_head, 0).ok(); }
+            unsafe { gpu.rope_fwd(q, cos, sin, batch, seq, nh, d_head).ok(); }
         }
         gpu.synchronize().ok();
 
         let mut best = std::time::Duration::MAX;
         for _ in 0..steps {
             let t = Instant::now();
-            unsafe { gpu.rope_fwd(q, cos, sin, seq, nh, d_head, 0).ok(); }
+            unsafe { gpu.rope_fwd(q, cos, sin, batch, seq, nh, d_head).ok(); }
             gpu.synchronize().ok();
             let e = t.elapsed();
             if e < best { best = e; }
@@ -819,7 +819,7 @@ fn bench_rope_sizes(
 }
 
 fn bench_embed_sizes(
-    gpu: &GpuContext,
+    gpu: &mut GpuContext,
     hf_config: &HfModelConfig,
     warmup: usize,
     steps: usize,
@@ -829,20 +829,21 @@ fn bench_embed_sizes(
     let d = hf_config.hidden_size;
 
     let table = gpu.alloc_f32(vocab * d).map_err(|e| format!("alloc: {e}"))?;
+    let null_pos = GpuPtr::null();
 
     for &seq in &[1usize, 32, 128, 512] {
         let ids = gpu.alloc_i32(seq).map_err(|e| format!("alloc: {e}"))?;
         let out = gpu.alloc_f32(seq * d).map_err(|e| format!("alloc: {e}"))?;
 
         for _ in 0..warmup {
-            unsafe { gpu.embed_fwd(ids, table, out, seq, d).ok(); }
+            unsafe { gpu.embed_fwd(ids, table, null_pos, out, seq, 0, d).ok(); }
         }
         gpu.synchronize().ok();
 
         let mut best = std::time::Duration::MAX;
         for _ in 0..steps {
             let t = Instant::now();
-            unsafe { gpu.embed_fwd(ids, table, out, seq, d).ok(); }
+            unsafe { gpu.embed_fwd(ids, table, null_pos, out, seq, 0, d).ok(); }
             gpu.synchronize().ok();
             let e = t.elapsed();
             if e < best { best = e; }
@@ -853,7 +854,7 @@ fn bench_embed_sizes(
         let gbs = if secs > 0.0 { bytes_moved / secs / 1e9 } else { 0.0 };
 
         results.push(KernelBench {
-            label: format!("embed {seq}x{d} (vocab={vocab})"),
+            label: format!("embed {seq}x{d} (V={vocab})"),
             m: seq, n: d, k: vocab,
             time_ms: secs * 1000.0,
             gflops: 0.0,

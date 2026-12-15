@@ -154,7 +154,21 @@ pub fn generate_speculative(
     let mut total_accepted: usize = 0;
 
     // Prefill: run full model on the prompt to populate KV cache.
-    let _ = model.forward(&sequence);
+    // Sample the first token from the prefill logits.
+    {
+        let mut prefill_logits = model.forward(&sequence);
+        let first_token = sampling::sample_token(
+            &mut prefill_logits,
+            config.temperature, config.top_k, config.top_p, &mut rng,
+        ) as u32;
+        sequence.push(first_token);
+        generated.push(first_token);
+        if let Some(eos) = config.stop_token {
+            if first_token == eos {
+                return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
+            }
+        }
+    }
 
     while generated.len() < config.max_tokens {
         let remaining = config.max_tokens - generated.len();
