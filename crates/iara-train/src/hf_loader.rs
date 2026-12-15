@@ -215,6 +215,68 @@ impl HfLoader {
         Ok(weights)
     }
 
+    /// Load weights from safetensors shards, keeping BF16 as raw `u16` bits.
+    ///
+    /// Returns two maps:
+    /// - `f32_weights`: tensors that were F32 or F16 in the file (converted to F32).
+    /// - `bf16_weights`: tensors that were BF16 in the file (kept as raw u16 bits).
+    ///
+    /// This halves VRAM usage for BF16 models: weights stay as u16 on device
+    /// and are dequantized on-the-fly by mixed-precision GEMV kernels.
+    pub fn load_weights_bf16(
+        &self,
+    ) -> Result<(HashMap<String, Vec<f32>>, HashMap<String, Vec<u16>>), TrainError> {
+        let shards = self.shard_files()?;
+        let mut f32_weights: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut bf16_weights: HashMap<String, Vec<u16>> = HashMap::new();
+
+        for shard_path in &shards {
+            let sf = SafetensorsFile::open(Path::new(shard_path))
+                .map_err(TrainError::Checkpoint)?;
+
+            for hf_name in sf.tensor_names() {
+                let iara_name = match self.map_name(&hf_name) {
+                    Some(n) => n,
+                    None => continue,
+                };
+
+                let info = sf.tensor_info(&hf_name)
+                    .map_err(TrainError::Checkpoint)?;
+                let raw = sf.tensor_data(&hf_name)
+                    .map_err(TrainError::Checkpoint)?;
+
+                match info.dtype {
+                    SfDType::BF16 => {
+                        let bits: Vec<u16> = raw
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        bf16_weights.insert(iara_name, bits);
+                    }
+                    SfDType::F32 => {
+                        let data: Vec<f32> = raw
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        f32_weights.insert(iara_name, data);
+                    }
+                    SfDType::F16 => {
+                        let data: Vec<f32> = raw
+                            .chunks_exact(2)
+                            .map(|c| {
+                                let bits = u16::from_le_bytes([c[0], c[1]]);
+                                f16_to_f32(bits)
+                            })
+                            .collect();
+                        f32_weights.insert(iara_name, data);
+                    }
+                }
+            }
+        }
+
+        Ok((f32_weights, bf16_weights))
+    }
+
     /// Human-readable summary of the model.
     pub fn summary(&self) -> String {
         let c = &self.config;

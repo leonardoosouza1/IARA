@@ -1446,10 +1446,66 @@ impl GpuContext {
         }
     }
 
-    /// FlashAttention V2 forward: fused Q·K softmax V with O(n) memory.
+    /// Fused single-token decode attention (scores + softmax + V multiply).
     ///
-    /// Tiled algorithm with online softmax — never materializes the full
-    /// `[B, H, T, T]` attention matrix. Supports GQA natively.
+    /// For autoregressive decode (`q_len=1`): one kernel does Q·K^T, softmax,
+    /// and ·V. One block per (batch, head), 256 threads. GQA-native.
+    ///
+    /// Q: `[B, 1, n_heads * d_head]`.
+    /// K: `[B, kv_len, n_kv_heads * d_head]`.
+    /// V: `[B, kv_len, n_kv_heads * d_head]`.
+    /// O: `[B, 1, n_heads * d_head]`.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    /// Shared memory must fit `kv_len` floats + warp scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_attn_decode_f32(
+        &mut self,
+        q: GpuPtr,
+        k: GpuPtr,
+        v: GpuPtr,
+        out: GpuPtr,
+        batch: usize,
+        kv_len: usize,
+        d_head: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let grid_x = (n_heads * batch) as u32;
+        let block_x = 256u32;
+        // smem: kv_len scores + 8 warp_max + 8 warp_sum
+        let shared_bytes = ((kv_len + 16) as u32) * 4;
+
+        let mut args = Args::new()
+            .ptr(q.0 as *const f32)
+            .ptr(k.0 as *const f32)
+            .ptr(v.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(batch)
+            .dim(kv_len)
+            .dim(d_head)
+            .dim(n_heads)
+            .dim(n_kv_heads)
+            .f32(scale);
+        unsafe {
+            self.launch_kernel(
+                "flash_attn",
+                "fused_attn_decode_f32",
+                (grid_x, 1, 1),
+                (block_x, 1, 1),
+                shared_bytes,
+                &mut args,
+            )
+        }
+    }
+
+    /// FlashAttention V2 prefill: tiled Q·K softmax V with O(n) memory.
+    ///
+    /// For multi-token prefill (`seq_q > 1`). Online-softmax with tiles.
+    /// Never materializes the full `[B, H, T, T]` attention matrix.
+    /// Uses only standard float math + LDS — works on RDNA2 (gfx1030).
     ///
     /// Q: `[B, seq_q, n_heads * d_head]`.
     /// K: `[B, seq_kv, n_kv_heads * d_head]`.
@@ -1461,7 +1517,7 @@ impl GpuContext {
     /// # Safety
     /// All pointers must be valid device allocations of the correct size.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn flash_attn_fwd_f32(
+    pub unsafe fn flash_attn_prefill_f32(
         &mut self,
         q: GpuPtr,
         k: GpuPtr,
@@ -1477,8 +1533,7 @@ impl GpuContext {
         let br = 32u32; // must match FA_BR in flash_attn.hip
         let blocks_per_head = ((seq_q as u32) + br - 1) / br;
         let grid_x = blocks_per_head * (n_heads as u32) * (batch as u32);
-        let block_x = br; // one thread per Q row in tile
-        // LDS: O_tile[BR*d] + K_tile[BC*d] + V_tile[BC*d]
+        let block_x = br;
         let bc = 32u32; // must match FA_BC in flash_attn.hip
         let shared_bytes = (br * (d_head as u32) + 2 * bc * (d_head as u32)) * 4;
 
@@ -1496,7 +1551,7 @@ impl GpuContext {
         unsafe {
             self.launch_kernel(
                 "flash_attn",
-                "flash_attn_fwd_f32",
+                "flash_attn_prefill_f32",
                 (grid_x, 1, 1),
                 (block_x, 1, 1),
                 shared_bytes,
@@ -1689,5 +1744,193 @@ impl GpuContext {
         unsafe {
             self.launch_1d_kernel("attention", "attn_bwd_dk_f32", total, BLOCK, 0, &mut args)
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Cast / mixed precision
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Cast BF16 → F32: `out[i] = bf16_to_f32(in[i])`.
+    ///
+    /// Dispatches `cast_bf16_to_f32` from `cast.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `input` must have `n` u16 BF16 values. `out` must have `n` f32 slots.
+    pub unsafe fn cast_bf16_to_f32(
+        &mut self,
+        input: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(input.0 as *const u16)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("cast", "cast_bf16_to_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Cast F32 → BF16: `out[i] = f32_to_bf16(in[i])`.
+    ///
+    /// Dispatches `cast_f32_to_bf16` from `cast.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `input` must have `n` f32 values. `out` must have `n` u16 BF16 slots.
+    pub unsafe fn cast_f32_to_bf16(
+        &mut self,
+        input: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(input.0 as *const f32)
+            .ptr_mut(out.0 as *mut u16)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("cast", "cast_f32_to_bf16", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Mixed-precision GEMV: BF16 weights × F32 input → F32 output.
+    ///
+    /// `y[j] = sum_k x[k] * bf16_to_f32(W[j, k]) + bias[j]`
+    ///
+    /// One warp per output element. Weights are dequantized on-the-fly in
+    /// registers — no intermediate F32 buffer needed.
+    ///
+    /// Pass [`GpuPtr::null()`] for `bias` to skip.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` f32 input vector.
+    /// - `w`: `[n, k]` BF16 weight matrix (stored as u16 on device).
+    /// - `bias`: `[n]` f32 bias, or null.
+    /// - `y`: `[n]` f32 output vector.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_bf16_f32(
+        &mut self,
+        x: GpuPtr,
+        w: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w.0 as *const u16)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n)
+            .dim(k);
+        unsafe {
+            self.launch_kernel("cast", "gemv_bf16_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Dequantized Q8_0 GEMV: quantized weights × F32 input → F32 output.
+    ///
+    /// Weights are stored in Q8_0 format (34 bytes per block of 32 values).
+    /// Dequantization happens on-the-fly per block.
+    ///
+    /// Pass [`GpuPtr::null()`] for `bias` to skip.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` f32 input vector.
+    /// - `w_q8`: `[n, k/32 * 34]` Q8_0-packed weight matrix.
+    /// - `bias`: `[n]` f32 bias, or null.
+    /// - `y`: `[n]` f32 output vector.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_dequant_q8(
+        &mut self,
+        x: GpuPtr,
+        w_q8: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w_q8.0 as *const u8)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n)
+            .dim(k);
+        unsafe {
+            self.launch_kernel("cast", "gemv_dequant_q8_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Dequantized Q4_0 GEMV: quantized weights × F32 input → F32 output.
+    ///
+    /// Weights are stored in Q4_0 format (18 bytes per block of 32 values).
+    /// Dequantization happens on-the-fly per block.
+    ///
+    /// Pass [`GpuPtr::null()`] for `bias` to skip.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` f32 input vector.
+    /// - `w_q4`: `[n, k/32 * 18]` Q4_0-packed weight matrix.
+    /// - `bias`: `[n]` f32 bias, or null.
+    /// - `y`: `[n]` f32 output vector.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_dequant_q4(
+        &mut self,
+        x: GpuPtr,
+        w_q4: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w_q4.0 as *const u8)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n)
+            .dim(k);
+        unsafe {
+            self.launch_kernel("cast", "gemv_dequant_q4_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Memory — BF16 specific
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Allocate `n` BF16 elements (u16) on the GPU via `hipMalloc`.
+    pub fn alloc_bf16(&self, n: usize) -> Result<GpuPtr> {
+        let ptr = unsafe { crate::memory::hip_malloc::<u16>(n)? };
+        Ok(GpuPtr(ptr as *mut c_void))
+    }
+
+    /// Allocate `n` bytes on the GPU via `hipMalloc`.
+    pub fn alloc_bytes(&self, n: usize) -> Result<GpuPtr> {
+        let ptr = unsafe { crate::memory::hip_malloc::<u8>(n)? };
+        Ok(GpuPtr(ptr as *mut c_void))
+    }
+
+    /// Copy raw bytes from host to device.
+    ///
+    /// # Safety
+    /// `device` must point to an allocation large enough for `host.len()` bytes.
+    pub unsafe fn copy_h2d_bytes(&self, host: &[u8], device: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_h2d(device.0 as *mut u8, host) }
+    }
+
+    /// Copy `host.len()` u16 values from host to device.
+    ///
+    /// # Safety
+    /// `device` must point to an allocation large enough.
+    pub unsafe fn copy_h2d_u16(&self, host: &[u16], device: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_h2d(device.0 as *mut u16, host) }
     }
 }

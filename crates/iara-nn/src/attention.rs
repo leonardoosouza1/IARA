@@ -273,6 +273,93 @@ impl Attention {
         self.out_proj.forward(gpu, attn_buf, out);
     }
 
+    /// Fused FlashAttention forward: scores + softmax + V in one kernel call.
+    ///
+    /// For decode (seq_q=1): uses `fused_attn_decode_f32` — one block per head,
+    /// 256 threads, scores in shared memory. Avoids materializing the full
+    /// attention matrix.
+    ///
+    /// For prefill (seq_q>1): uses `flash_attn_prefill_f32` — tiled online
+    /// softmax (FlashAttention V2 algorithm) with O(n) memory.
+    ///
+    /// Both kernels handle GQA natively — no host round-trip for KV expansion.
+    ///
+    /// # Buffer shapes
+    ///
+    /// - `x`: input `[N, d_model]` where `N = batch * seq_q`
+    /// - `q_buf`: scratch `[N, d_model]` for Q projection (after RoPE)
+    /// - `k_buf`: scratch `[batch * seq_kv, n_kv_heads * d_head]` for K (KV cache or projected)
+    /// - `v_buf`: scratch `[batch * seq_kv, n_kv_heads * d_head]` for V
+    /// - `attn_buf`: scratch `[N, d_model]` for fused attention output
+    /// - `out`: output `[N, d_model]`
+    /// - `batch`: number of sequences
+    /// - `seq_q`: query sequence length (1 for decode, >1 for prefill)
+    /// - `seq_kv`: key/value sequence length (may be > seq_q with KV cache)
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_flash(
+        &self,
+        x: TensorView<'_>,
+        q_buf: TensorView<'_>,
+        k_buf: TensorView<'_>,
+        v_buf: TensorView<'_>,
+        attn_buf: TensorView<'_>,
+        out: TensorView<'_>,
+        batch: usize,
+        seq_q: usize,
+        seq_kv: usize,
+        rope_cos: GpuPtr,
+        rope_sin: GpuPtr,
+        gpu: &mut GpuContext,
+    ) {
+        // 1. Q/K/V projections
+        self.q_proj.forward(gpu, x, q_buf);
+        // K/V: only project the new tokens (last seq_q of the KV sequence)
+        // For prefill: k_buf/v_buf cover the full seq_q projected from x.
+        // For decode with KV cache: k_buf/v_buf are the full kv_len cache
+        // passed in by the caller — we only project x into the last slice.
+        // The caller is responsible for managing this.
+        self.k_proj.forward(gpu, x, k_buf);
+        self.v_proj.forward(gpu, x, v_buf);
+
+        // 2. Apply RoPE to Q and K
+        unsafe {
+            gpu.rope_fwd(vptr(q_buf), rope_cos, rope_sin,
+                         batch, seq_q, self.n_heads, self.d_head)
+        }
+        .expect("forward_flash: Q RoPE failed");
+        unsafe {
+            gpu.rope_fwd(vptr(k_buf), rope_cos, rope_sin,
+                         batch, seq_q, self.n_kv_heads, self.d_head)
+        }
+        .expect("forward_flash: K RoPE failed");
+
+        // 3. Fused attention: dispatch decode or prefill kernel
+        let scale = 1.0 / (self.d_head as f32).sqrt();
+
+        if seq_q == 1 {
+            // Decode: single-token fused kernel
+            unsafe {
+                gpu.fused_attn_decode_f32(
+                    vptr(q_buf), vptr(k_buf), vptr(v_buf), vptr(attn_buf),
+                    batch, seq_kv, self.d_head, self.n_heads, self.n_kv_heads, scale,
+                )
+            }
+            .expect("forward_flash: fused_attn_decode failed");
+        } else {
+            // Prefill: tiled FlashAttention
+            unsafe {
+                gpu.flash_attn_prefill_f32(
+                    vptr(q_buf), vptr(k_buf), vptr(v_buf), vptr(attn_buf),
+                    batch, self.n_heads, self.n_kv_heads, seq_q, seq_kv, self.d_head,
+                )
+            }
+            .expect("forward_flash: flash_attn_prefill failed");
+        }
+
+        // 4. Output projection
+        self.out_proj.forward(gpu, attn_buf, out);
+    }
+
     /// Backward pass: compute gradients for all attention parameters and dx.
     ///
     /// Uses the saved Q, K, V, and attention scores from forward.

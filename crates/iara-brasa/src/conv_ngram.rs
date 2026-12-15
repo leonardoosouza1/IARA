@@ -7,7 +7,11 @@
 //! The outputs are gated and combined into a single d_model representation.
 //! Causal masking ensures that position i only sees bytes 0..=i.
 
-use iara_tensor::DType;
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+use iara_tensor::{DType, Tensor, TensorView};
 use iara_nn::param::Param;
 use iara_nn::linear::Linear;
 
@@ -56,6 +60,35 @@ impl CausalConv1d {
     /// Number of trainable parameters.
     pub fn n_params(&self) -> usize {
         self.channels * self.channels * self.kernel_size + self.channels
+    }
+
+    /// GPU forward pass: dispatch the causal 1D convolution kernel.
+    ///
+    /// - `x`: input `[seq_len, channels]` on GPU.
+    /// - `y`: output `[seq_len, channels]` on GPU (pre-allocated).
+    /// - `seq_len`: number of time steps.
+    /// - `gpu`: GPU context for dispatch.
+    pub fn forward_gpu(
+        &self,
+        x: TensorView<'_>,
+        y: TensorView<'_>,
+        seq_len: usize,
+        gpu: &mut GpuContext,
+    ) {
+        let w_ptr = GpuPtr(self.weight.weight().ptr() as *mut c_void);
+        let b_ptr = GpuPtr(self.bias.weight().ptr() as *mut c_void);
+        unsafe {
+            gpu.causal_conv1d_f32(
+                GpuPtr(x.ptr() as *mut c_void),
+                w_ptr,
+                b_ptr,
+                GpuPtr(y.ptr() as *mut c_void),
+                seq_len,
+                self.channels,
+                self.kernel_size,
+            )
+            .expect("CausalConv1d::forward_gpu: kernel dispatch failed");
+        }
     }
 
     /// Forward pass on the host (CPU oracle for testing).
@@ -161,6 +194,59 @@ impl ConvNgram {
         let gate_params = self.gate.in_features() * self.gate.out_features()
             + self.gate.out_features(); // + bias
         conv_params + gate_params
+    }
+
+    /// GPU forward pass: run each causal conv, concatenate outputs, gate project.
+    ///
+    /// - `x`: input `[seq_len, d_model]` on GPU.
+    /// - `conv_scratches`: one `[seq_len, d_model]` tensor per conv kernel (on GPU).
+    /// - `concat_scratch`: `[seq_len, n_kernels * d_model]` on GPU.
+    /// - `output`: `[seq_len, d_model]` final gated output on GPU.
+    /// - `seq_len`: number of time steps.
+    /// - `gpu`: GPU context for dispatch.
+    ///
+    /// The row-by-row D2D copy for concatenation is acceptable for F0.
+    /// The transformer blocks dominate compute.
+    pub fn forward_gpu(
+        &self,
+        x: TensorView<'_>,
+        conv_scratches: &[Tensor],
+        concat_scratch: TensorView<'_>,
+        output: TensorView<'_>,
+        seq_len: usize,
+        gpu: &mut GpuContext,
+    ) {
+        let d = self.d_model;
+        let n_k = self.convs.len();
+
+        // Run each causal convolution.
+        for (i, conv) in self.convs.iter().enumerate() {
+            conv.forward_gpu(x, conv_scratches[i].view(), seq_len, gpu);
+        }
+
+        // Concatenate conv outputs into concat_scratch.
+        // concat_scratch[t, ki*d + c] = conv_scratches[ki][t, c]
+        // This is a series of D2D copies (one per kernel per row).
+        let row_bytes = d * size_of::<f32>();
+        for ki in 0..n_k {
+            let src_base = conv_scratches[ki].ptr();
+            let dst_base = concat_scratch.ptr();
+            for t in 0..seq_len {
+                let src_offset = t * row_bytes;
+                let dst_offset = (t * n_k * d + ki * d) * size_of::<f32>();
+                unsafe {
+                    gpu.copy_d2d(
+                        GpuPtr(src_base.add(src_offset) as *mut c_void),
+                        GpuPtr(dst_base.add(dst_offset) as *mut c_void),
+                        row_bytes,
+                    )
+                    .expect("ConvNgram::forward_gpu: concat D2D failed");
+                }
+            }
+        }
+
+        // Gate projection: [seq_len, n_k * d] -> [seq_len, d].
+        self.gate.forward(gpu, concat_scratch, output);
     }
 
     /// Forward pass on the host (CPU oracle for testing).

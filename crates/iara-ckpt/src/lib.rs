@@ -1,10 +1,12 @@
 //! Checkpoint I/O for IARA model weights.
 //!
 //! - [`safetensors`] — Read HuggingFace safetensors files (mmap, zero-copy).
+//! - [`gguf`] — Read GGUF files (llama.cpp format) with dequantization.
 //! - [`writer`] — Write checkpoints in safetensors format.
 //! - [`optimizer_state`] — Binary format for Adam optimizer moments.
 //! - [`hash`] — FNV-1a hash for bit-identity verification.
 
+pub mod gguf;
 pub mod hash;
 pub mod optimizer_state;
 pub mod safetensors;

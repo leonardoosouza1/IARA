@@ -314,6 +314,215 @@ pub fn json_split_array_objects(array_str: &str) -> Vec<String> {
     objects
 }
 
+// ── SSE helpers ────────────────────────────────────────────────────────────
+
+/// Write raw SSE headers to the stream.
+fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"HTTP/1.1 200 OK\r\n")?;
+    stream.write_all(b"Content-Type: text/event-stream\r\n")?;
+    stream.write_all(b"Cache-Control: no-cache\r\n")?;
+    stream.write_all(b"Connection: keep-alive\r\n")?;
+    stream.write_all(b"Access-Control-Allow-Origin: *\r\n")?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+/// Write a single SSE data event.
+fn write_sse_event(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
+    stream.write_all(b"data: ")?;
+    stream.write_all(data.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
+// ── Chat template ──────────────────────────────────────────────────────────
+
+/// Supported chat template formats.
+pub enum ChatTemplate {
+    ChatMl,
+    Llama,
+    Generic,
+}
+
+impl ChatTemplate {
+    /// Detect template from model type string.
+    pub fn from_model_type(model_type: &str) -> Self {
+        match model_type {
+            "qwen2" | "qwen" | "yi" | "internlm2" => ChatTemplate::ChatMl,
+            "llama" | "mistral" | "mixtral" => ChatTemplate::Llama,
+            _ => ChatTemplate::ChatMl,
+        }
+    }
+
+    /// Apply template to messages, return prompt string.
+    pub fn apply(&self, messages: &[(String, String)]) -> String {
+        match self {
+            ChatTemplate::ChatMl => {
+                let mut prompt = String::new();
+                let mut has_system = false;
+                for (role, content) in messages {
+                    if role == "system" { has_system = true; }
+                    prompt.push_str("<|im_start|>");
+                    prompt.push_str(role);
+                    prompt.push('\n');
+                    prompt.push_str(content);
+                    prompt.push_str("<|im_end|>\n");
+                }
+                if !has_system {
+                    prompt.insert_str(0, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+                }
+                prompt.push_str("<|im_start|>assistant\n");
+                prompt
+            }
+            ChatTemplate::Llama => {
+                let mut prompt = String::new();
+                let mut system_msg = String::new();
+                for (role, content) in messages {
+                    match role.as_str() {
+                        "system" => system_msg = content.clone(),
+                        "user" => {
+                            prompt.push_str("[INST] ");
+                            if !system_msg.is_empty() {
+                                prompt.push_str("<<SYS>>\n");
+                                prompt.push_str(&system_msg);
+                                prompt.push_str("\n<</SYS>>\n\n");
+                                system_msg.clear();
+                            }
+                            prompt.push_str(content);
+                            prompt.push_str(" [/INST]");
+                        }
+                        "assistant" => {
+                            prompt.push(' ');
+                            prompt.push_str(content);
+                            prompt.push_str(" </s>");
+                        }
+                        _ => {}
+                    }
+                }
+                prompt
+            }
+            ChatTemplate::Generic => {
+                let mut prompt = String::new();
+                for (role, content) in messages {
+                    prompt.push_str(role);
+                    prompt.push_str(": ");
+                    prompt.push_str(content);
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str("assistant: ");
+                prompt
+            }
+        }
+    }
+}
+
+/// Parse messages from JSON array into (role, content) pairs.
+fn parse_messages(body: &str) -> Vec<(String, String)> {
+    let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
+    let message_objects = json_split_array_objects(&messages_raw);
+    message_objects
+        .iter()
+        .map(|obj| {
+            let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
+            let content = json_get_string(obj, "content").unwrap_or_default();
+            (role, content)
+        })
+        .collect()
+}
+
+// ── Streaming handlers ─────────────────────────────────────────────────────
+
+/// Handle POST /v1/completions with stream=true (SSE).
+fn handle_completions_stream(
+    body: &str,
+    model: &mut ModelServer,
+    stream: &mut TcpStream,
+) -> std::io::Result<()> {
+    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
+    let seed = json_get_u64(body, "seed").unwrap_or(42);
+    let prompt = json_get_string(body, "prompt").unwrap_or_default();
+
+    let config = GenerateConfig {
+        max_tokens,
+        temperature,
+        top_k: top_k_val,
+        top_p: top_p_val,
+        seed,
+        stop_token: None,
+    };
+
+    write_sse_headers(stream)?;
+
+    let model_name_escaped = json_escape(&model_name);
+    let mut tcp = stream.try_clone()?;
+
+    model.complete_streaming(&prompt, &config, |piece| {
+        let escaped = json_escape(piece);
+        let event = format!(
+            r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":null}}]}}"#,
+            model = model_name_escaped,
+            text = escaped,
+        );
+        write_sse_event(&mut tcp, &event).is_ok()
+    });
+
+    write_sse_event(stream, "[DONE]")?;
+    Ok(())
+}
+
+/// Handle POST /v1/chat/completions with stream=true (SSE).
+fn handle_chat_completions_stream(
+    body: &str,
+    model: &mut ModelServer,
+    stream: &mut TcpStream,
+) -> std::io::Result<()> {
+    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
+    let max_tokens = json_get_usize(body, "max_tokens").unwrap_or(128);
+    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
+    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
+    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
+    let seed = json_get_u64(body, "seed").unwrap_or(42);
+
+    let messages = parse_messages(body);
+    let template = ChatTemplate::from_model_type(model.model_type());
+    let prompt = template.apply(&messages);
+
+    let im_end_id = model.special_token_id("<|im_end|>");
+    let eos_id = model.special_token_id("<|endoftext|>");
+    let stop_token = im_end_id.or(eos_id);
+
+    let config = GenerateConfig {
+        max_tokens,
+        temperature,
+        top_k: top_k_val,
+        top_p: top_p_val,
+        seed,
+        stop_token,
+    };
+
+    write_sse_headers(stream)?;
+
+    let model_name_escaped = json_escape(&model_name);
+    let mut tcp = stream.try_clone()?;
+
+    model.complete_streaming(&prompt, &config, |piece| {
+        let escaped = json_escape(piece);
+        let event = format!(
+            r#"{{"id":"chatcmpl-iara-001","object":"chat.completion.chunk","created":0,"model":"{model}","choices":[{{"index":0,"delta":{{"content":"{content}"}},"finish_reason":null}}]}}"#,
+            model = model_name_escaped,
+            content = escaped,
+        );
+        write_sse_event(&mut tcp, &event).is_ok()
+    });
+
+    write_sse_event(stream, "[DONE]")?;
+    Ok(())
+}
+
 // ── Route handlers ──────────────────────────────────────────────────────────
 
 /// Handle GET /health.
@@ -584,9 +793,44 @@ fn handle_client(mut stream: TcpStream, model: Option<&mut ModelServer>) {
         Some(req) => {
             eprintln!("[iara-serve] {} {} {} (from {})",
                       format!("{:?}", req.method), req.path, req.version, peer);
-            let resp = route(&req, model);
-            if let Err(e) = stream.write_all(&resp.to_bytes()) {
-                eprintln!("[iara-serve] write error: {e}");
+
+            let body_str = String::from_utf8_lossy(&req.body).to_string();
+            let wants_stream = json_get_bool(&body_str, "stream").unwrap_or(false);
+
+            if wants_stream && req.method == Method::Post {
+                match (req.path.as_str(), model) {
+                    ("/v1/completions", Some(m)) => {
+                        if let Err(e) = handle_completions_stream(&body_str, m, &mut stream) {
+                            eprintln!("[iara-serve] stream error: {e}");
+                        }
+                    }
+                    ("/v1/chat/completions", Some(m)) => {
+                        if let Err(e) = handle_chat_completions_stream(&body_str, m, &mut stream) {
+                            eprintln!("[iara-serve] stream error: {e}");
+                        }
+                    }
+                    (_, None) => {
+                        let resp = HttpResponse::json(
+                            503,
+                            "Service Unavailable",
+                            r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
+                        );
+                        let _ = stream.write_all(&resp.to_bytes());
+                    }
+                    _ => {
+                        let resp = HttpResponse::json(
+                            404,
+                            "Not Found",
+                            r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#,
+                        );
+                        let _ = stream.write_all(&resp.to_bytes());
+                    }
+                }
+            } else {
+                let resp = route(&req, model);
+                if let Err(e) = stream.write_all(&resp.to_bytes()) {
+                    eprintln!("[iara-serve] write error: {e}");
+                }
             }
         }
         None => {
@@ -772,5 +1016,69 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Content-Type: application/json"));
         assert!(text.contains(r#"{"ok":true}"#));
+    }
+
+    #[test]
+    fn json_get_bool_basic() {
+        let json = r#"{"stream": true, "verbose": false}"#;
+        assert_eq!(json_get_bool(json, "stream"), Some(true));
+        assert_eq!(json_get_bool(json, "verbose"), Some(false));
+        assert_eq!(json_get_bool(json, "missing"), None);
+    }
+
+    #[test]
+    fn chat_template_chatml() {
+        let msgs = vec![
+            ("user".to_string(), "Hello!".to_string()),
+        ];
+        let template = ChatTemplate::ChatMl;
+        let prompt = template.apply(&msgs);
+        assert!(prompt.contains("<|im_start|>system\nYou are a helpful assistant.<|im_end|>"));
+        assert!(prompt.contains("<|im_start|>user\nHello!<|im_end|>"));
+        assert!(prompt.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn chat_template_chatml_with_system() {
+        let msgs = vec![
+            ("system".to_string(), "Be concise.".to_string()),
+            ("user".to_string(), "Hi".to_string()),
+        ];
+        let template = ChatTemplate::ChatMl;
+        let prompt = template.apply(&msgs);
+        assert!(prompt.contains("<|im_start|>system\nBe concise.<|im_end|>"));
+        assert!(!prompt.contains("You are a helpful assistant"));
+    }
+
+    #[test]
+    fn chat_template_llama() {
+        let msgs = vec![
+            ("system".to_string(), "You are helpful.".to_string()),
+            ("user".to_string(), "Hi".to_string()),
+        ];
+        let template = ChatTemplate::Llama;
+        let prompt = template.apply(&msgs);
+        assert!(prompt.contains("[INST]"));
+        assert!(prompt.contains("<<SYS>>"));
+        assert!(prompt.contains("You are helpful."));
+        assert!(prompt.contains("[/INST]"));
+    }
+
+    #[test]
+    fn chat_template_detect_model_type() {
+        assert!(matches!(ChatTemplate::from_model_type("qwen2"), ChatTemplate::ChatMl));
+        assert!(matches!(ChatTemplate::from_model_type("llama"), ChatTemplate::Llama));
+        assert!(matches!(ChatTemplate::from_model_type("unknown"), ChatTemplate::ChatMl));
+    }
+
+    #[test]
+    fn parse_messages_basic() {
+        let body = r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#;
+        let msgs = parse_messages(body);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, "user");
+        assert_eq!(msgs[0].1, "hi");
+        assert_eq!(msgs[1].0, "assistant");
+        assert_eq!(msgs[1].1, "yo");
     }
 }

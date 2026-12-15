@@ -9,11 +9,15 @@
 //! All operations target GPU via iara-hip dispatch. The host-side code
 //! here is the model's DAG; the actual compute happens in kernels.
 
-use iara_tensor::DType;
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+use iara_tensor::{DType, Tensor, TensorView};
 use iara_nn::param::Param;
 use iara_nn::linear::Linear;
 use iara_nn::norm::RmsNorm;
-use iara_nn::transformer::TransformerBlock;
+use iara_nn::transformer::{MlpBlock, NormLayer, TransformerBlock};
 
 use crate::byte_embed::ByteEmbed;
 use crate::conv_ngram::ConvNgram;
