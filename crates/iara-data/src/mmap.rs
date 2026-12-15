@@ -87,8 +87,7 @@ impl MmapFile {
             self.len
         );
         assert!(
-            self.ptr as usize % std::mem::align_of::<u32>() == 0
-                || cfg!(target_endian = "little"),
+            self.ptr as usize % std::mem::align_of::<u32>() == 0,
             "mmap pointer not aligned for u32"
         );
         // mmap returns page-aligned pointers on Linux, so alignment is

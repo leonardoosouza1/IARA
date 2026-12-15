@@ -20,4 +20,4 @@ pub use loader::{DataLoader, DataLoaderConfig};
 pub use mmap::MmapFile;
 
 // Tokenizer
-pub use tokenizer::{ByteTokenizer, Tokenizer};
+pub use tokenizer::{BpeTokenizer, ByteTokenizer, DataError, Tokenizer};
