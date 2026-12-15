@@ -13,7 +13,8 @@
 //! | `attention`  | RoPE, causal softmax, QKV attention fwd/bwd |
 //! | `elementwise`| fill, copy, add, mul, scale, bf16 cast, RNG |
 //! | `embed`      | Token + positional embedding fwd/bwd |
-//! | `gemm`       | Tiled 16x16 GEMM |
+//! | `gemm`       | Tiled 16x16 GEMM (scalar fallback) |
+//! | `gemm_matcore` | MFMA/WMMA/scalar GEMM with matrix-core acceleration |
 //! | `loss`       | Cross-entropy, softmax, one-hot, reductions |
 //! | `moe`        | MoE top-K gate, combine, backward |
 //! | `norm`       | LayerNorm, RMSNorm fwd/bwd |

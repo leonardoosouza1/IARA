@@ -8,7 +8,8 @@
 // ---- LayerNorm forward ----
 // y = (x - mean) * rstd * w + b, eps inside sqrt. One block per row.
 // Saves mean and rstd for the backward pass.
-extern "C" __global__ void ln_fwd_f32(const float* __restrict__ x, float* __restrict__ y,
+extern "C" __global__ __launch_bounds__(256, 4)
+void ln_fwd_f32(const float* __restrict__ x, float* __restrict__ y,
                                       const float* __restrict__ w, const float* __restrict__ b,
                                       float* __restrict__ mean_out, float* __restrict__ rstd_out,
                                       int rows, int D, float eps) {
@@ -47,7 +48,8 @@ extern "C" __global__ void ln_fwd_f32(const float* __restrict__ x, float* __rest
 //   dx = rstd * (g - mean(g) - xhat * mean(g * xhat))
 //   prod[r, d] = dy[r, d] * xhat[r, d]
 // When acc != 0, dx is accumulated (dx += ...) instead of written.
-extern "C" __global__ void ln_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
+extern "C" __global__ __launch_bounds__(256, 4)
+void ln_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
                                       const float* __restrict__ mean, const float* __restrict__ rstd,
                                       const float* __restrict__ w, float* __restrict__ dx,
                                       float* __restrict__ prod, int rows, int D, int acc) {
@@ -81,7 +83,8 @@ extern "C" __global__ void ln_bwd_f32(const float* __restrict__ dy, const float*
 
 // ---- RMSNorm forward ----
 // y = x * rstd * g, rstd = 1 / sqrt(mean(x^2) + eps). One block per row.
-extern "C" __global__ void rms_norm_fwd_f32(const float* __restrict__ x, float* __restrict__ y,
+extern "C" __global__ __launch_bounds__(256, 4)
+void rms_norm_fwd_f32(const float* __restrict__ x, float* __restrict__ y,
                                             const float* __restrict__ g,
                                             float* __restrict__ rstd_out,
                                             int rows, int D, float eps) {
@@ -105,7 +108,8 @@ extern "C" __global__ void rms_norm_fwd_f32(const float* __restrict__ x, float* 
 // ---- RMSNorm backward (dx) ----
 // dx = rstd * (dy * g - xhat * mean(dy * g * xhat)), where xhat = x * rstd.
 // When acc != 0, dx is accumulated.
-extern "C" __global__ void rms_norm_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
+extern "C" __global__ __launch_bounds__(256, 4)
+void rms_norm_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
                                             const float* __restrict__ g, const float* __restrict__ rstd,
                                             float* __restrict__ dx, int rows, int D, int acc) {
     __shared__ float sh[32];
@@ -133,11 +137,107 @@ extern "C" __global__ void rms_norm_bwd_f32(const float* __restrict__ dy, const 
     }
 }
 
+// ---- Vectorized (128-bit) LayerNorm forward ----
+// Same algorithm as ln_fwd_f32 but loads/stores 4 floats per thread per iteration.
+// D must be >= 4 (true for any real model dimension). Tail handles D % 4 != 0.
+extern "C" __global__ __launch_bounds__(256, 4)
+void ln_fwd_f32_v4(const float* __restrict__ x, float* __restrict__ y,
+                   const float* __restrict__ w, const float* __restrict__ b,
+                   float* __restrict__ mean_out, float* __restrict__ rstd_out,
+                   int rows, int D, float eps) {
+    __shared__ float sh[32];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * D;
+    int D4 = D & ~3;
+
+    // mean — vectorized accumulation
+    float s = 0.f;
+    for (int d = threadIdx.x * 4; d < D4; d += blockDim.x * 4) {
+        float4 vx = load_float4(xr + d);
+        s += vx.x + vx.y + vx.z + vx.w;
+    }
+    for (int d = D4 + threadIdx.x; d < D; d += blockDim.x) s += xr[d];
+    float mean = block_sum_f32(s, sh) / (float)D;
+
+    // variance — vectorized accumulation
+    float q = 0.f;
+    for (int d = threadIdx.x * 4; d < D4; d += blockDim.x * 4) {
+        float4 vx = load_float4(xr + d);
+        float c0 = vx.x - mean, c1 = vx.y - mean, c2 = vx.z - mean, c3 = vx.w - mean;
+        q += c0*c0 + c1*c1 + c2*c2 + c3*c3;
+    }
+    for (int d = D4 + threadIdx.x; d < D; d += blockDim.x) {
+        float c = xr[d] - mean;
+        q += c * c;
+    }
+    float var  = block_sum_f32(q, sh) / (float)D;
+    float rstd = rsqrtf(var + eps);
+
+    // normalize — vectorized output
+    float* yr = y + (size_t)row * D;
+    for (int d = threadIdx.x * 4; d < D4; d += blockDim.x * 4) {
+        float4 vx = load_float4(xr + d);
+        float4 vw = load_float4(w + d);
+        float4 vb = load_float4(b + d);
+        float4 vy = {(vx.x - mean) * rstd * vw.x + vb.x,
+                     (vx.y - mean) * rstd * vw.y + vb.y,
+                     (vx.z - mean) * rstd * vw.z + vb.z,
+                     (vx.w - mean) * rstd * vw.w + vb.w};
+        store_float4(yr + d, vy);
+    }
+    for (int d = D4 + threadIdx.x; d < D; d += blockDim.x)
+        yr[d] = (xr[d] - mean) * rstd * w[d] + b[d];
+
+    if (threadIdx.x == 0) {
+        mean_out[row] = mean;
+        rstd_out[row] = rstd;
+    }
+}
+
+// ---- Vectorized (128-bit) RMSNorm forward ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void rms_norm_fwd_f32_v4(const float* __restrict__ x, float* __restrict__ y,
+                         const float* __restrict__ g,
+                         float* __restrict__ rstd_out,
+                         int rows, int D, float eps) {
+    __shared__ float sh[32];
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * D;
+    int D4 = D & ~3;
+
+    // sum of squares — vectorized
+    float ss = 0.f;
+    for (int d = threadIdx.x * 4; d < D4; d += blockDim.x * 4) {
+        float4 vx = load_float4(xr + d);
+        ss += vx.x*vx.x + vx.y*vx.y + vx.z*vx.z + vx.w*vx.w;
+    }
+    for (int d = D4 + threadIdx.x; d < D; d += blockDim.x) ss += xr[d] * xr[d];
+    float ms = block_sum_f32(ss, sh) / (float)D;
+    float rs = rsqrtf(ms + eps);
+
+    // normalize — vectorized output
+    float* yr = y + (size_t)row * D;
+    for (int d = threadIdx.x * 4; d < D4; d += blockDim.x * 4) {
+        float4 vx = load_float4(xr + d);
+        float4 vg = load_float4(g + d);
+        float4 vy = {vx.x * rs * vg.x, vx.y * rs * vg.y,
+                     vx.z * rs * vg.z, vx.w * rs * vg.w};
+        store_float4(yr + d, vy);
+    }
+    for (int d = D4 + threadIdx.x; d < D; d += blockDim.x)
+        yr[d] = xr[d] * rs * g[d];
+
+    if (threadIdx.x == 0) rstd_out[row] = rs;
+}
+
 // ---- Gain/bias gradients (column sums) ----
 // dg[c] = sum_r dy[r,c] * xhat[r,c], db[c] = sum_r dy[r,c].
 // Works for both LayerNorm and RMSNorm: for RMSNorm pass mean = NULL (treated as 0).
 // db may be NULL (RMSNorm has no bias).
-extern "C" __global__ void norm_bwd_gb_f32(const float* __restrict__ dy, const float* __restrict__ x,
+extern "C" __global__ __launch_bounds__(256, 4)
+void norm_bwd_gb_f32(const float* __restrict__ dy, const float* __restrict__ x,
                                            const float* __restrict__ mean, const float* __restrict__ rstd,
                                            float* __restrict__ dg, float* __restrict__ db,
                                            int rows, int D) {

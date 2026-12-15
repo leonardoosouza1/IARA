@@ -7,38 +7,45 @@
 
 // ---- basic arithmetic ----
 
-extern "C" __global__ void fill_f32(float* __restrict__ y, float v, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void fill_f32(float* __restrict__ y, float v, int n) {
     GS_LOOP(i, n) y[i] = v;
 }
 
-extern "C" __global__ void copy_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void copy_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] = x[i];
 }
 
 // y = a + b (element-wise)
-extern "C" __global__ void add_f32(const float* __restrict__ a, const float* __restrict__ b,
+extern "C" __global__ __launch_bounds__(256, 4)
+void add_f32(const float* __restrict__ a, const float* __restrict__ b,
                                    float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] = a[i] + b[i];
 }
 
 // y = a * b (element-wise)
-extern "C" __global__ void mul_f32(const float* __restrict__ a, const float* __restrict__ b,
+extern "C" __global__ __launch_bounds__(256, 4)
+void mul_f32(const float* __restrict__ a, const float* __restrict__ b,
                                    float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] = a[i] * b[i];
 }
 
 // y = alpha * x (scale + copy)
-extern "C" __global__ void scale_f32(const float* __restrict__ x, float* __restrict__ y, float alpha, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void scale_f32(const float* __restrict__ x, float* __restrict__ y, float alpha, int n) {
     GS_LOOP(i, n) y[i] = alpha * x[i];
 }
 
 // y += alpha * x
-extern "C" __global__ void axpy_f32(float alpha, const float* __restrict__ x, float* __restrict__ y, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void axpy_f32(float alpha, const float* __restrict__ x, float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] += alpha * x[i];
 }
 
 // y[r, c] += b[c] for row-major [rows, cols]
-extern "C" __global__ void bias_add_f32(float* __restrict__ y, const float* __restrict__ b, int rows, int cols) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void bias_add_f32(float* __restrict__ y, const float* __restrict__ b, int rows, int cols) {
     int n = rows * cols;
     GS_LOOP(i, n) y[i] += b[i % cols];
 }
@@ -52,6 +59,75 @@ extern "C" __global__ void col_sum_f32(const float* __restrict__ x, float* __res
     }
 }
 
+// ---- vectorized (128-bit) variants ----
+// Each thread loads/stores float4 (4 floats = 16 bytes = global_load_dwordx4).
+// Scalar tail handles n % 4 != 0. Old scalar kernels above remain as fallbacks.
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void fill_f32_v4(float* __restrict__ y, float v, int n) {
+    int n4 = n & ~3;
+    float4 vv = {v, v, v, v};
+    GS_LOOP_VEC4(i, n4) store_float4(y + i, vv);
+    GS_LOOP(i, n) { if (i >= n4) y[i] = v; }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void copy_f32_v4(const float* __restrict__ x, float* __restrict__ y, int n) {
+    int n4 = n & ~3;
+    GS_LOOP_VEC4(i, n4) store_float4(y + i, load_float4(x + i));
+    GS_LOOP(i, n) { if (i >= n4) y[i] = x[i]; }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void add_f32_v4(const float* __restrict__ a, const float* __restrict__ b,
+                float* __restrict__ y, int n) {
+    int n4 = n & ~3;
+    GS_LOOP_VEC4(i, n4) {
+        float4 va = load_float4(a + i);
+        float4 vb = load_float4(b + i);
+        float4 vc = {va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
+        store_float4(y + i, vc);
+    }
+    GS_LOOP(i, n) { if (i >= n4) y[i] = a[i] + b[i]; }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void mul_f32_v4(const float* __restrict__ a, const float* __restrict__ b,
+                float* __restrict__ y, int n) {
+    int n4 = n & ~3;
+    GS_LOOP_VEC4(i, n4) {
+        float4 va = load_float4(a + i);
+        float4 vb = load_float4(b + i);
+        float4 vc = {va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w};
+        store_float4(y + i, vc);
+    }
+    GS_LOOP(i, n) { if (i >= n4) y[i] = a[i] * b[i]; }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void scale_f32_v4(const float* __restrict__ x, float* __restrict__ y, float alpha, int n) {
+    int n4 = n & ~3;
+    GS_LOOP_VEC4(i, n4) {
+        float4 vx = load_float4(x + i);
+        float4 vy = {alpha * vx.x, alpha * vx.y, alpha * vx.z, alpha * vx.w};
+        store_float4(y + i, vy);
+    }
+    GS_LOOP(i, n) { if (i >= n4) y[i] = alpha * x[i]; }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void axpy_f32_v4(float alpha, const float* __restrict__ x, float* __restrict__ y, int n) {
+    int n4 = n & ~3;
+    GS_LOOP_VEC4(i, n4) {
+        float4 vx = load_float4(x + i);
+        float4 vy = load_float4(y + i);
+        float4 vr = {vy.x + alpha * vx.x, vy.y + alpha * vx.y,
+                     vy.z + alpha * vx.z, vy.w + alpha * vx.w};
+        store_float4(y + i, vr);
+    }
+    GS_LOOP(i, n) { if (i >= n4) y[i] += alpha * x[i]; }
+}
+
 // ---- non-linear element-wise ----
 
 __device__ __forceinline__ float safe_sigmoid(float x) {
@@ -63,18 +139,21 @@ __device__ __forceinline__ float safe_sigmoid(float x) {
     return e / (1.f + e);
 }
 
-extern "C" __global__ void sigmoid_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void sigmoid_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] = safe_sigmoid(x[i]);
 }
 
-extern "C" __global__ void tanh_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
+extern "C" __global__ __launch_bounds__(256, 4)
+void tanh_f32(const float* __restrict__ x, float* __restrict__ y, int n) {
     GS_LOOP(i, n) y[i] = tanhf(x[i]);
 }
 
 // ---- bf16 <-> f32 casts ----
 
 // Convert n bf16 values (packed as uint16) to f32.
-extern "C" __global__ void bf16_to_f32(const unsigned short* __restrict__ src,
+extern "C" __global__ __launch_bounds__(256, 4)
+void bf16_to_f32(const unsigned short* __restrict__ src,
                                        float* __restrict__ dst, int n) {
     GS_LOOP(i, n) {
         unsigned int bits = (unsigned int)src[i] << 16;
@@ -83,13 +162,22 @@ extern "C" __global__ void bf16_to_f32(const unsigned short* __restrict__ src,
 }
 
 // Convert n f32 values to bf16 (round-to-nearest-even).
-extern "C" __global__ void f32_to_bf16(const float* __restrict__ src,
+extern "C" __global__ __launch_bounds__(256, 4)
+void f32_to_bf16(const float* __restrict__ src,
                                        unsigned short* __restrict__ dst, int n) {
     GS_LOOP(i, n) {
         unsigned int bits = __float_as_uint(src[i]);
-        // Round to nearest even: add rounding bias + tie-to-even adjustment.
-        unsigned int rounding_bias = ((bits >> 16) & 1) + 0x7FFFu;
-        dst[i] = (unsigned short)((bits + rounding_bias) >> 16);
+        // Preserve NaN: if exponent is all-ones and mantissa is non-zero,
+        // keep the NaN payload instead of rounding (which could overflow
+        // into infinity).
+        if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
+            // NaN: truncate mantissa, keep sign+exp+top mantissa bits
+            dst[i] = (unsigned short)(bits >> 16);
+        } else {
+            // Normal/inf/zero: round to nearest even.
+            unsigned int rounding_bias = ((bits >> 16) & 1) + 0x7FFFu;
+            dst[i] = (unsigned short)((bits + rounding_bias) >> 16);
+        }
     }
 }
 

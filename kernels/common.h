@@ -16,6 +16,77 @@
 #define GS_LOOP(i, n) \
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += gridDim.x * blockDim.x)
 
+// ---- 128-bit vectorized memory helpers ----
+// AMD GPUs issue global_load_dwordx4 when reading float4: 128 bits per thread
+// per instruction, 4x the bandwidth of scalar loads. Pointers must be 16-byte
+// aligned (guaranteed for hipMalloc'd buffers).
+
+// Grid-stride loop for float4: each thread processes 4 elements per iteration.
+#define GS_LOOP_VEC4(i, n) \
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; \
+         i < (n); i += blockDim.x * gridDim.x * 4)
+
+// Load 4 floats at once (128 bits). ptr must be 16-byte aligned.
+__device__ __forceinline__ float4 load_float4(const float* ptr) {
+    return *reinterpret_cast<const float4*>(ptr);
+}
+
+// Store 4 floats at once (128 bits). ptr must be 16-byte aligned.
+__device__ __forceinline__ void store_float4(float* ptr, float4 val) {
+    *reinterpret_cast<float4*>(ptr) = val;
+}
+
+// ---- Architecture detection macros ----
+// CDNA (MI-series): native MFMA matrix instructions, wave64 only
+#if defined(__gfx942__) || defined(__gfx90a__) || defined(__gfx908__) || defined(__gfx950__)
+#define IARA_HAS_MFMA 1
+#else
+#define IARA_HAS_MFMA 0
+#endif
+
+// RDNA3+ (Navi3x, Navi4x): native WMMA matrix instructions, wave32
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) \
+ || defined(__gfx1200__) || defined(__gfx1201__)
+#define IARA_HAS_WMMA 1
+#else
+#define IARA_HAS_WMMA 0
+#endif
+
+// ---- Vector types for matrix intrinsics ----
+// MFMA bf16 input: 4 packed bf16 values (each bf16 stored as unsigned short)
+typedef unsigned short bf16_raw;
+typedef short          bf16_signed; // hipcc MFMA builtins take signed short
+typedef short __attribute__((ext_vector_type(4)))  v4i16;   // MFMA bf16x4 input
+typedef float __attribute__((ext_vector_type(4)))  v4f32;   // MFMA f32x4 accumulator
+typedef float __attribute__((ext_vector_type(16))) v16f32;  // MFMA f32x16 accumulator
+
+// WMMA types (RDNA3): 16 half-precision values
+#if IARA_HAS_WMMA
+typedef _Float16 __attribute__((ext_vector_type(16))) v16f16; // WMMA f16x16 input/output
+#endif
+
+// ---- BF16 conversion helpers ----
+__device__ __forceinline__ float bf16_to_f32(bf16_raw v) {
+    return __uint_as_float((unsigned int)v << 16);
+}
+
+__device__ __forceinline__ bf16_raw f32_to_bf16(float v) {
+    // Round-to-nearest-even with truncation
+    unsigned int bits = __float_as_uint(v);
+    unsigned int lsb  = (bits >> 16) & 1;
+    unsigned int round = 0x7FFF + lsb;
+    bits += round;
+    return (bf16_raw)(bits >> 16);
+}
+
+// ---- LDS swizzle to avoid bank conflicts ----
+// AMD LDS: 32 banks x 4 bytes = 128 bytes per cycle.
+// XOR-based swizzle: col ^ (row & 7) distributes accesses across banks
+// when threads in a wave read the same column but different rows.
+__device__ __forceinline__ int lds_swizzle(int row, int col, int stride) {
+    return row * stride + (col ^ (row & 7));
+}
+
 // ---- wave-level reductions (no shared memory) ----
 
 __device__ __forceinline__ float wave_sum_f32(float v) {
