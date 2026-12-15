@@ -1,0 +1,657 @@
+//! GPU dispatch layer: high-level bridge between Rust code and compiled HIP kernels.
+//!
+//! [`GpuContext`] is initialized once per session, loading all kernel modules
+//! and creating a hipBLAS handle. It exposes typed dispatch functions for
+//! every kernel needed by the IARA training/inference engine.
+//!
+//! # Architecture
+//!
+//! ```text
+//!   iara-tensor / iara-nn / iara-train
+//!            │
+//!            ▼
+//!     ┌─────────────┐
+//!     │  GpuContext  │  ← this module
+//!     │  (dispatch)  │
+//!     └──────┬──────┘
+//!            │ calls
+//!     ┌──────┴──────────────────────────┐
+//!     │  kernel::launch / blas::sgemm   │  ← existing iara-hip infra
+//!     │  ffi::hipModuleLaunchKernel     │
+//!     └─────────────────────────────────┘
+//! ```
+//!
+//! `GpuContext` does **not** depend on `iara-kernels` directly (that would
+//! create a circular dependency). Instead, the caller passes compiled HSACO
+//! module bytes at construction time — typically `iara_kernels::MODULES`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr;
+
+use crate::blas::BlasHandle;
+use crate::error::{HipError, Result};
+use crate::ffi;
+use crate::kernel::{self, Args, Module};
+
+// ── GpuPtr ────────────────────────────────────────────────────────────────
+
+/// Opaque handle to a GPU device pointer.
+///
+/// Wraps a raw `*mut c_void`. Untyped — the dispatch functions cast
+/// internally to the correct element type. `Copy` for ergonomic passing.
+///
+/// Does **not** free on drop. Callers must free via [`GpuContext::free`] or
+/// use a higher-level RAII wrapper (e.g., `DeviceBuffer` or `VramPool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct GpuPtr(pub *mut c_void);
+
+impl GpuPtr {
+    /// Create a null GPU pointer.
+    pub fn null() -> Self {
+        Self(ptr::null_mut())
+    }
+
+    /// True when the pointer is null.
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Raw pointer, for interop with other FFI functions.
+    pub fn as_raw(self) -> *mut c_void {
+        self.0
+    }
+}
+
+// ── GpuContext ─────────────────────────────────────────────────────────────
+
+/// GPU context holding loaded kernel modules, cached function handles,
+/// and a hipBLAS handle. Initialized once per training/inference session.
+///
+/// **Not `Send` or `Sync`** — GPU state is bound to the creating thread.
+/// All kernel launches go through the default (null) stream.
+pub struct GpuContext {
+    /// GPU device ordinal.
+    device_id: i32,
+    /// hipBLAS handle for GEMM dispatch.
+    blas: BlasHandle,
+    /// Loaded HIP code-object modules, keyed by name (e.g. "norm", "activation").
+    modules: HashMap<String, Module>,
+    /// Cached kernel function handles: `"module::kernel"` -> `hipFunction_t`.
+    func_cache: HashMap<String, ffi::hipFunction_t>,
+    /// Wave size of the compiled kernels (32 or 64). Must match the HSACO binaries.
+    wave_size: u32,
+}
+
+/// Standard block size for element-wise and grid-stride kernels.
+const BLOCK: u32 = 256;
+
+impl GpuContext {
+    /// Initialize the GPU context.
+    ///
+    /// - Calls `hipSetDevice(device_id)`.
+    /// - Creates a hipBLAS handle.
+    /// - Loads each kernel module from the provided HSACO byte slices via
+    ///   `hipModuleLoadData`.
+    ///
+    /// `kernel_modules` is typically `iara_kernels::MODULES` — passed by the
+    /// caller to avoid a circular crate dependency between `iara-hip` and
+    /// `iara-kernels`.
+    ///
+    /// `wave_size` must match the compilation target: 32 for RDNA2, 64 for CDNA.
+    /// It is typically `iara_kernels::WAVE_SIZE`.
+    pub fn new(
+        device_id: i32,
+        kernel_modules: &[(&str, &[u8])],
+        wave_size: u32,
+    ) -> Result<Self> {
+        assert!(
+            wave_size == 32 || wave_size == 64,
+            "wave_size must be 32 or 64, got {wave_size}"
+        );
+
+        crate::device::set_device(device_id)?;
+
+        let blas = BlasHandle::new()?;
+
+        let mut modules = HashMap::with_capacity(kernel_modules.len());
+        for &(name, bytes) in kernel_modules {
+            let module = Module::from_bytes(bytes)?;
+            modules.insert(name.to_string(), module);
+        }
+
+        Ok(Self {
+            device_id,
+            blas,
+            modules,
+            func_cache: HashMap::new(),
+            wave_size,
+        })
+    }
+
+    /// Device ordinal this context is bound to.
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
+    /// Reference to the hipBLAS handle (for direct BLAS calls).
+    pub fn blas(&self) -> &BlasHandle {
+        &self.blas
+    }
+
+    /// Wave size of the loaded kernels.
+    pub fn wave_size(&self) -> u32 {
+        self.wave_size
+    }
+
+    /// Block the host until all previously issued GPU work completes.
+    pub fn synchronize(&self) -> Result<()> {
+        crate::device::synchronize()
+    }
+
+    // ── Private helpers ───────────────────────────────────────────────
+
+    /// Look up a kernel function from a loaded module, caching the result.
+    fn get_func(
+        &mut self,
+        module_name: &str,
+        kernel_name: &str,
+    ) -> Result<ffi::hipFunction_t> {
+        let key = format!("{module_name}::{kernel_name}");
+        if let Some(&f) = self.func_cache.get(&key) {
+            return Ok(f);
+        }
+        let module =
+            self.modules.get(module_name).ok_or_else(|| HipError::Hip {
+                code: -1,
+                msg: format!("kernel module '{module_name}' not loaded"),
+            })?;
+        let f = module.get_function(kernel_name)?;
+        self.func_cache.insert(key, f);
+        Ok(f)
+    }
+
+    /// Launch a kernel with explicit grid/block dimensions on the default stream.
+    ///
+    /// # Safety
+    /// `args` must contain the correct argument types in the correct order.
+    /// Device pointers in the arguments must be valid.
+    unsafe fn launch_kernel(
+        &mut self,
+        module_name: &str,
+        kernel_name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_mem: u32,
+        args: &mut Args,
+    ) -> Result<()> {
+        let func = self.get_func(module_name, kernel_name)?;
+        unsafe { kernel::launch(func, grid, block, shared_mem, ptr::null_mut(), args) }
+    }
+
+    /// Launch a 1-D grid-stride kernel over `n` items on the default stream.
+    ///
+    /// Uses [`kernel::launch_1d`] which caps the grid at 1280 blocks (40 CUs
+    /// x 32 waves) — the grid-stride loop in the kernel handles the rest.
+    ///
+    /// # Safety
+    /// Same requirements as [`launch_kernel`](Self::launch_kernel).
+    unsafe fn launch_1d_kernel(
+        &mut self,
+        module_name: &str,
+        kernel_name: &str,
+        n: usize,
+        block: u32,
+        shared_mem: u32,
+        args: &mut Args,
+    ) -> Result<()> {
+        let func = self.get_func(module_name, kernel_name)?;
+        unsafe { kernel::launch_1d(func, n, block, shared_mem, ptr::null_mut(), args) }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Memory operations
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Allocate `n` floats on the GPU via `hipMalloc`.
+    ///
+    /// Returns an untyped [`GpuPtr`]. The caller is responsible for freeing
+    /// it with [`free`](Self::free). For arena-style allocation, use
+    /// [`VramPool`](crate::pool::VramPool) instead.
+    pub fn alloc_f32(&self, n: usize) -> Result<GpuPtr> {
+        let ptr = unsafe { crate::memory::hip_malloc::<f32>(n)? };
+        Ok(GpuPtr(ptr as *mut c_void))
+    }
+
+    /// Copy `host.len()` floats from host memory to device memory.
+    ///
+    /// # Safety
+    /// `device` must point to an allocation large enough for `host.len()` floats.
+    pub unsafe fn copy_h2d(&self, host: &[f32], device: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_h2d(device.0 as *mut f32, host) }
+    }
+
+    /// Copy `host.len()` floats from device memory to host memory.
+    ///
+    /// # Safety
+    /// `device` must point to at least `host.len()` valid device floats.
+    pub unsafe fn copy_d2h(&self, device: GpuPtr, host: &mut [f32]) -> Result<()> {
+        unsafe { crate::memory::hip_d2h(host, device.0 as *const f32) }
+    }
+
+    /// Free a device allocation previously obtained from [`alloc_f32`](Self::alloc_f32).
+    ///
+    /// # Safety
+    /// `ptr` must have been returned by a HIP allocation function and must
+    /// not be freed twice.
+    pub unsafe fn free(&self, ptr: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_free(ptr.0 as *mut u8) }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // BLAS (via hipBLAS)
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// F32 matrix multiply: `C = alpha * op(A) * op(B) + beta * C`.
+    ///
+    /// **Row-major layout.** Dimensions (before transpose):
+    /// - `A`: `m x k` (or `k x m` when `trans_a`).
+    /// - `B`: `k x n` (or `n x k` when `trans_b`).
+    /// - `C`: `m x n`.
+    ///
+    /// Uses `hipblasGemmEx` through [`crate::blas::sgemm_strided`] which
+    /// handles the row-major to column-major translation internally.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32(
+        &self,
+        a: GpuPtr,
+        b: GpuPtr,
+        c: GpuPtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<()> {
+        let mi = i32::try_from(m).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("gemm_f32: m={m} overflows i32"),
+        })?;
+        let ni = i32::try_from(n).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("gemm_f32: n={n} overflows i32"),
+        })?;
+        let ki = i32::try_from(k).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("gemm_f32: k={k} overflows i32"),
+        })?;
+
+        // Row-major leading dimensions.
+        let lda = if trans_a { mi } else { ki };
+        let ldb = if trans_b { ki } else { ni };
+        let ldc = ni;
+
+        unsafe {
+            crate::blas::sgemm_strided(
+                &self.blas,
+                trans_a,
+                trans_b,
+                mi,
+                ni,
+                ki,
+                alpha,
+                beta,
+                a.0 as *const f32,
+                lda,
+                b.0 as *const f32,
+                ldb,
+                c.0 as *mut f32,
+                ldc,
+            )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Normalization
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// RMSNorm forward: `y[r,c] = x[r,c] * rsqrt(mean(x[r,:]^2) + eps) * g[c]`.
+    ///
+    /// Dispatches `rms_norm_fwd_f32` from `norm.hip`. One block (256 threads)
+    /// per row; threads cooperate across the `d` dimension via block-parallel
+    /// reduction.
+    ///
+    /// # Safety
+    /// - `x`: `[rows, d]` input.
+    /// - `out`: `[rows, d]` output.
+    /// - `weight`: `[d]` gain vector.
+    /// - `rstd_out`: `[rows]` reciprocal standard deviation, saved for backward.
+    pub unsafe fn rms_norm_fwd(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        weight: GpuPtr,
+        rstd_out: GpuPtr,
+        rows: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let grid_x = u32::try_from(rows).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("rms_norm_fwd: rows={rows} overflows u32"),
+        })?;
+        // Kernel signature: (const float* x, float* y, const float* g,
+        //                     float* rstd_out, int rows, int D, float eps)
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .ptr(weight.0 as *const f32)
+            .ptr_mut(rstd_out.0 as *mut f32)
+            .dim(rows)
+            .dim(d)
+            .f32(eps);
+        unsafe {
+            self.launch_kernel(
+                "norm",
+                "rms_norm_fwd_f32",
+                (grid_x, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Activations
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// SiLU (Swish) forward: `y[i] = x[i] * sigmoid(x[i])`.
+    ///
+    /// Dispatches `silu_fwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// `x` and `out` must be valid device allocations of at least `n` floats.
+    pub unsafe fn silu_fwd(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (const float* x, float* y, int n)
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "silu_fwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// SwiGLU forward: `out[i] = silu(gate[i]) * up[i]`.
+    ///
+    /// Dispatches `swiglu_fwd_f32` from `activation.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    pub unsafe fn swiglu_fwd(
+        &mut self,
+        gate: GpuPtr,
+        up: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (const float* z1, const float* z3, float* a, int n)
+        let mut args = Args::new()
+            .ptr(gate.0 as *const f32)
+            .ptr(up.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("activation", "swiglu_fwd_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Positional encoding
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// RoPE forward (in-place rotation of Q or K).
+    ///
+    /// Dispatches `rope_fwd_f32` from `rope.hip`. Each thread handles one
+    /// `(batch, position, head, dimension_pair)` tuple in a grid-stride loop.
+    ///
+    /// **Layout:** `data` is `[batch, seq_len, n_heads, d_head]`, row-major.
+    /// `cos_cache` and `sin_cache` are `[max_seq_len, d_head/2]`, precomputed.
+    ///
+    /// Call once for Q and once for K (with appropriate `n_heads` / `n_kv_heads`).
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    /// `d_head` must be even.
+    pub unsafe fn rope_fwd(
+        &mut self,
+        data: GpuPtr,
+        cos_cache: GpuPtr,
+        sin_cache: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        n_heads: usize,
+        d_head: usize,
+    ) -> Result<()> {
+        debug_assert!(d_head % 2 == 0, "rope_fwd: d_head must be even");
+        let total = batch * seq_len * n_heads * (d_head / 2);
+        // Kernel signature: (float* data, const float* cos_cache,
+        //                     const float* sin_cache,
+        //                     int batch, int seq_len, int n_heads, int d_head)
+        let mut args = Args::new()
+            .ptr_mut(data.0 as *mut f32)
+            .ptr(cos_cache.0 as *const f32)
+            .ptr(sin_cache.0 as *const f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(n_heads)
+            .dim(d_head);
+        unsafe {
+            self.launch_1d_kernel("rope", "rope_fwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Loss & softmax
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Softmax of a single row (for generation / sampling).
+    ///
+    /// `probs[v] = exp(logits[v] / temperature) / sum_v exp(logits[v] / temperature)`.
+    ///
+    /// Dispatches `softmax_row_f32` from `loss.hip`. Runs single-threaded
+    /// on the GPU (designed for one row at a time during autoregressive
+    /// generation, not training batches).
+    ///
+    /// # Safety
+    /// `logits` and `probs` must be valid device allocations of `vocab` floats.
+    pub unsafe fn softmax_fwd(
+        &mut self,
+        logits: GpuPtr,
+        probs: GpuPtr,
+        vocab: usize,
+        temperature: f32,
+    ) -> Result<()> {
+        // Kernel signature: (const float* logits, float* probs, int V, float temperature)
+        let mut args = Args::new()
+            .ptr(logits.0 as *const f32)
+            .ptr_mut(probs.0 as *mut f32)
+            .dim(vocab)
+            .f32(temperature);
+        unsafe {
+            self.launch_kernel("loss", "softmax_row_f32", (1, 1, 1), (1, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Cross-entropy loss forward with fused softmax (wave-parallel).
+    ///
+    /// Computes per-row loss and optionally the gradient in one kernel:
+    /// - `loss_rows[r] = -log(softmax(logits[r])[targets[r]])`.
+    /// - `dlogits[r,v] = scale * (softmax(logits[r])[v] - 1_{v == targets[r]})`.
+    ///
+    /// Targets with negative values are ignored (loss = 0, grad = 0).
+    /// `dlogits` may alias `logits` for in-place gradient computation.
+    ///
+    /// Dispatches `softmax_ce_f32` from `loss.hip`. Uses one wave per row,
+    /// so the grid is sized to provide `n * wave_size` threads.
+    ///
+    /// # Safety
+    /// - `logits`: `[n, vocab]` float tensor.
+    /// - `targets`: `[n]` i32 tensor of class indices.
+    /// - `loss_rows`: `[n]` float output.
+    /// - `dlogits`: `[n, vocab]` float output.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cross_entropy_fwd(
+        &mut self,
+        logits: GpuPtr,
+        targets: GpuPtr,
+        loss_rows: GpuPtr,
+        dlogits: GpuPtr,
+        n: usize,
+        vocab: usize,
+        scale: f32,
+    ) -> Result<()> {
+        // softmax_ce_f32 assigns one wave to each row:
+        //   row = (blockIdx.x * blockDim.x + threadIdx.x) / WAVE
+        // So we need total_threads >= n * wave_size.
+        let total_threads = n.checked_mul(self.wave_size as usize).ok_or_else(|| {
+            HipError::Hip {
+                code: -1,
+                msg: "cross_entropy_fwd: n * wave_size overflows".into(),
+            }
+        })?;
+        let grid_x = total_threads.div_ceil(BLOCK as usize) as u32;
+
+        // Kernel signature: (const float* logits, const int* targets,
+        //                     float* loss_rows, float* dlogits,
+        //                     int N, int V, float scale)
+        let mut args = Args::new()
+            .ptr(logits.0 as *const f32)
+            .ptr(targets.0 as *const i32)
+            .ptr_mut(loss_rows.0 as *mut f32)
+            .ptr_mut(dlogits.0 as *mut f32)
+            .dim(n)
+            .dim(vocab)
+            .f32(scale);
+        unsafe {
+            self.launch_kernel(
+                "loss",
+                "softmax_ce_f32",
+                (grid_x, 1, 1),
+                (BLOCK, 1, 1),
+                0,
+                &mut args,
+            )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Embedding
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Embedding forward: `out[row, c] = table[ids[row], c] + pos_table[row % max_pos, c]`.
+    ///
+    /// Dispatches `embed_fwd_f32` from `embed.hip`. Grid-stride loop over
+    /// `n * d` elements.
+    ///
+    /// Pass [`GpuPtr::null()`] for `pos_table` to skip positional embedding.
+    ///
+    /// # Safety
+    /// - `ids`: `[n]` i32 token indices (must be in `0..V`).
+    /// - `table`: `[V, d]` token embedding matrix.
+    /// - `pos_table`: `[max_pos, d]` positional embedding, or null.
+    /// - `out`: `[n, d]` output.
+    pub unsafe fn embed_fwd(
+        &mut self,
+        ids: GpuPtr,
+        table: GpuPtr,
+        pos_table: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+        max_pos: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = n.checked_mul(d).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "embed_fwd: n * d overflows".into(),
+        })?;
+        // Kernel signature: (const int* ids, const float* E, const float* P,
+        //                     float* h, int N, int T, int D)
+        let mut args = Args::new()
+            .ptr(ids.0 as *const i32)
+            .ptr(table.0 as *const f32)
+            .ptr(pos_table.0 as *const f32) // NULL is valid — kernel checks
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n)
+            .dim(max_pos)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("embed", "embed_fwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — Element-wise
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Element-wise add: `out[i] = a[i] + b[i]`.
+    ///
+    /// Dispatches `add_f32` from `elementwise.hip`. Grid-stride loop.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of at least `n` floats.
+    pub unsafe fn add_f32(
+        &mut self,
+        a: GpuPtr,
+        b: GpuPtr,
+        out: GpuPtr,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (const float* a, const float* b, float* y, int n)
+        let mut args = Args::new()
+            .ptr(a.0 as *const f32)
+            .ptr(b.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "add_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Element-wise scale: `out[i] = alpha * x[i]`.
+    ///
+    /// Dispatches `scale_f32` from `elementwise.hip`. Grid-stride loop.
+    /// Pass the same pointer for `x` and `out` for in-place scaling.
+    ///
+    /// # Safety
+    /// `x` and `out` must be valid device allocations of at least `n` floats.
+    pub unsafe fn scale_f32(
+        &mut self,
+        x: GpuPtr,
+        out: GpuPtr,
+        alpha: f32,
+        n: usize,
+    ) -> Result<()> {
+        // Kernel signature: (const float* x, float* y, float alpha, int n)
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .f32(alpha)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "scale_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+}

@@ -16,6 +16,7 @@ pub mod pool;
 pub mod stream;
 pub mod kernel;
 pub mod blas;
+pub mod dispatch;
 
 // ── Convenience re-exports ──────────────────────────────────────────────────
 
@@ -41,3 +42,6 @@ pub use blas::{
     gemm_bf16_f32, qr_f32, sgemm, sgemm_strided, sgemm_strided_batched, svd_f32, BlasHandle,
     SolverHandle,
 };
+
+// Dispatch layer
+pub use dispatch::{GpuContext, GpuPtr};
