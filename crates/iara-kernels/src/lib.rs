@@ -11,6 +11,7 @@
 //! | `activation` | GELU (tanh & erf), SiLU, SwiGLU fwd/bwd |
 //! | `adam`       | AdamW, gradient clipping, anchor pull |
 //! | `attention`  | RoPE, causal softmax, QKV attention fwd/bwd |
+//! | `conv1d`     | Causal 1D convolution (BRASA byte n-gram front-end) |
 //! | `elementwise`| fill, copy, add, mul, scale, bf16 cast, RNG |
 //! | `embed`      | Token + positional embedding fwd/bwd |
 //! | `gemm`       | Tiled 16x16 GEMM (scalar fallback) |
