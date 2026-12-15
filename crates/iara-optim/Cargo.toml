@@ -1,6 +1,6 @@
 [package]
 name = "iara-optim"
-description = "GPU optimizers: AdamW, gradient clipping, mixed-precision loss scaler."
+description = "GPU optimizers: AdamW, gradient clipping, LR schedules, gradient accumulation."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
