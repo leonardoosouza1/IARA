@@ -8,6 +8,16 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kdir.display());
     println!("cargo:rerun-if-changed=../../build_common.rs");
 
+    // Watch headers so a change to common.h triggers rebuild of all kernels.
+    if let Ok(rd) = std::fs::read_dir(&kdir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|x| x == "h") {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+
     let mut srcs: Vec<std::path::PathBuf> = match std::fs::read_dir(&kdir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok().map(|e| e.path()))
