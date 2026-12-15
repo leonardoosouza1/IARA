@@ -934,7 +934,7 @@ fn bench_bandwidth(gpu: &GpuContext) -> Result<BandwidthResult, String> {
 
 // ── Memory bench ────────────────────────────────────────────────────────
 
-fn bench_memory(model_dir: &str, hf_config: &HfModelConfig) -> Result<MemoryResult, String> {
+fn bench_memory(_model_dir: &str, hf_config: &HfModelConfig) -> Result<MemoryResult, String> {
     let (free_before, total) = iara_hip::mem_info()
         .map_err(|e| format!("mem_info failed: {e}"))?;
 
@@ -1033,10 +1033,9 @@ fn delta_str(current: f64, previous: f64) -> String {
     }
 }
 
-fn print_report(result: &BenchResult, config: &BenchConfig, prev: &Option<PrevResult>) {
+fn print_report(result: &BenchResult, _config: &BenchConfig, prev: &Option<PrevResult>) {
     let mi = &result.model_info;
     let tr = &result.tokenizer;
-    let wr = &result.weights;
 
     println!();
     println!("╔══════════════════════════════════════════════════════╗");
