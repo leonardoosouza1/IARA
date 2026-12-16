@@ -3110,3 +3110,65 @@ impl GpuContext {
         unsafe { self.launch_kernel(module, kernel_name, (groups, 1, 1), (lanes, 1, 1), 0, args) }
     }
 }
+
+// ── F16 matrix products (fine-tuning) ─────────────────────────────────────
+
+impl GpuContext {
+    /// F16 matrix multiply: `C = alpha * op(A) * op(B) + beta * C`, every
+    /// operand stored as IEEE F16, products accumulated in F32.
+    ///
+    /// Row-major, same dimension rules as [`gemm_f32`](Self::gemm_f32).
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the correct size.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16(
+        &self,
+        a: GpuPtr,
+        b: GpuPtr,
+        c: GpuPtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<()> {
+        let dim = |v: usize| i32::try_from(v).map_err(|_| HipError::Hip {
+            code: -1,
+            msg: format!("gemm_f16: dimension {v} overflows i32"),
+        });
+        let (mi, ni, ki) = (dim(m)?, dim(n)?, dim(k)?);
+        let op = |t: bool| if t { ffi::HIPBLAS_OP_T } else { ffi::HIPBLAS_OP_N };
+        // Row-major -> column-major: A and B swap places, transposes carry over.
+        let status = unsafe {
+            ffi::hipblasGemmEx(
+                self.blas.as_raw(),
+                op(trans_b),
+                op(trans_a),
+                ni,
+                mi,
+                ki,
+                &alpha as *const f32 as *const c_void,
+                b.0 as *const c_void,
+                ffi::HIP_R_16F,
+                if trans_b { ki } else { ni },
+                a.0 as *const c_void,
+                ffi::HIP_R_16F,
+                if trans_a { mi } else { ki },
+                &beta as *const f32 as *const c_void,
+                c.0,
+                ffi::HIP_R_16F,
+                ni,
+                ffi::HIPBLAS_COMPUTE_32F,
+                ffi::HIPBLAS_GEMM_DEFAULT,
+            )
+        };
+        if status == ffi::HIPBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(HipError::Hip { code: status, msg: format!("gemm_f16 [{m} x {n} x {k}]: hipBLAS status {status}") })
+        }
+    }
+}

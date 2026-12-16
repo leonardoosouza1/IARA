@@ -14,6 +14,8 @@ pub enum Cli {
     Serve(ServeArgs),
     Bench(BenchArgs),
     Brasa(BrasaArgs),
+    /// `iara finetune`: raw arguments, parsed by the command itself.
+    Finetune(Vec<String>),
     Info,
     Check(CheckArgs),
     Version,
@@ -241,6 +243,7 @@ COMMANDS:
     serve   Start the HTTP inference server
     bench   Benchmark forward-pass throughput
     brasa   BRASA byte-level model (train, bench, info)
+    finetune  Fine-tune a pretrained Qwen2.5 model (train, eval, merge, sample)
     info    Show GPU device information
     check   Verify checkpoint integrity (FNV-1a hash)
     version Print version and build info
@@ -521,6 +524,7 @@ pub fn parse() -> Cli {
         "serve" => parse_serve(&args[2..]),
         "bench" => parse_bench(&args[2..]),
         "brasa" => parse_brasa(&args[2..]),
+        "finetune" => Cli::Finetune(args[2..].to_vec()),
         "info" => parse_info(&args[2..]),
         "check" => parse_check(&args[2..]),
         "version" | "--version" | "-V" => parse_version(&args[2..]),

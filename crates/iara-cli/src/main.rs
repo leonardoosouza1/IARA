@@ -17,7 +17,8 @@ fn main() {
         Cli::Serve(a) => commands::serve::run(a),
         Cli::Bench(a) => commands::bench::run(a),
         Cli::Brasa(a) => commands::brasa::run(a),
-        Cli::Info => commands::info::run(),
+        Cli::Finetune(a) => commands::finetune::run(a),
+        Cli::Info =>commands::info::run(),
         Cli::Check(a) => commands::check::run(&a.path),
         Cli::Version => commands::version::run(),
     }

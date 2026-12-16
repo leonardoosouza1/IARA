@@ -1,0 +1,19 @@
+[package]
+name = "iara-finetune"
+description = "Fine-tuning of pretrained Qwen2-style models: LoRA and full training with whole-batch GPU kernels."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+gpu-tests = []
+
+[dependencies]
+iara-hip = { path = "../iara-hip" }
+iara-tensor = { path = "../iara-tensor" }
+iara-kernels = { path = "../iara-kernels" }
+iara-ckpt = { path = "../iara-ckpt" }
+iara-data = { path = "../iara-data" }
+iara-train = { path = "../iara-train" }
+iara-nn = { path = "../iara-nn" }

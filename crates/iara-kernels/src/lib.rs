@@ -13,6 +13,8 @@
 //! | `attention`  | RoPE, causal softmax, QKV attention fwd/bwd |
 //! | `brasa_batch` | Whole-batch BRASA training step (embedding, norms, loss, stress weights, optimizer) |
 //! | `flash_train` | Causal attention fwd/bwd for training without a T x T matrix |
+//! | `flash_ft`   | The same for wide heads (d_head 64 and 128), used by fine-tuning |
+//! | `qwen_ft`    | Whole-batch fine-tuning step for Qwen2-style models (F32 and F16 products) |
 //! | `conv1d`     | Causal 1D convolution (BRASA byte n-gram front-end) |
 //! | `elementwise`| fill, copy, add, mul, scale, bf16 cast, RNG |
 //! | `embed`      | Token + positional embedding fwd/bwd |

@@ -427,8 +427,7 @@ impl<'a> JParser<'a> {
 /// bytes map to themselves as unicode characters. All other bytes (control chars,
 /// space, DEL, etc.) map to code points starting at U+0100, preserving a 1:1
 /// bijection between all 256 byte values and unique unicode characters.
-fn gpt2_bytes_to_unicode() -> [char; 256] {
-    let mut table = ['\0'; 256];
+fn gpt2_bytes_to_unicode() -> [char; 256] {    let mut table = ['\0'; 256];
     let mut offset = 0u32;
     for b in 0u32..256 {
         let is_direct = (0x21..=0x7E).contains(&b)
@@ -443,6 +442,17 @@ fn gpt2_bytes_to_unicode() -> [char; 256] {
         }
     }
     table
+}
+
+/// Dependent vowel signs and similar marks: `char::is_alphabetic` accepts them,
+/// `\p{L}` does not. Covers Hebrew, Arabic, Devanagari, Bengali, Thai, Lao,
+/// Burmese, Khmer and the circled letters, not every script of Unicode.
+fn is_alphabetic_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x345 | 0x5B0..=0x5C7 | 0x610..=0x61A | 0x64B..=0x657 | 0x659..=0x65F | 0x670 | 0x6D6..=0x6DC | 0x6E1..=0x6E4
+        | 0x6E7..=0x6E8 | 0x6ED | 0x900..=0x903 | 0x93A..=0x93B | 0x93E..=0x94C | 0x94E..=0x94F | 0x955..=0x957
+        | 0x962..=0x963 | 0x981..=0x983 | 0x9BE..=0x9CC | 0x9D7 | 0xE31 | 0xE34..=0xE3A | 0xE4D | 0xEB1
+        | 0xEB4..=0xEBB | 0xECD | 0x102B..=0x1038 | 0x103B..=0x103E | 0x17B6..=0x17C8 | 0x24B6..=0x24E9)
 }
 
 // ── BPE Tokenizer ─────────────────────────────────────────────────────────────
@@ -815,6 +825,14 @@ impl BpeTokenizer {
         ids
     }
 
+    /// Encode plain text: special-token strings inside `text` are ordinary
+    /// characters, so that data can never inject a control token.
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(text.len() / 3);
+        self.encode_segment(text, &mut ids);
+        ids
+    }
+
     /// Split text into segments at special token boundaries.
     /// Returns `(text_segment, Option<special_token_id>)` pairs.
     fn split_special_tokens<'a>(&self, text: &'a str) -> Vec<(&'a str, Option<u32>)> {
@@ -866,7 +884,20 @@ impl BpeTokenizer {
             n => Self::pre_tokenize_gpt4(text, n),
         };
 
-        for chunk in &chunks {
+        // Words repeat: the ids of each distinct word are computed once and then
+        // copied from the place in `ids` where they were first written.
+        let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut word_start = ids.len();
+        for (k, chunk) in chunks.iter().enumerate() {
+            if k > 0 {
+                // Range of the previous word, whichever way it was encoded.
+                seen.entry(chunks[k - 1].as_str()).or_insert((word_start, ids.len()));
+            }
+            word_start = ids.len();
+            if let Some(&(a, b)) = seen.get(chunk.as_str()) {
+                ids.extend_from_within(a..b);
+                continue;
+            }
             let initial = self.initial_tokens(chunk);
             if self.whole_words {
                 if let Some(id) = self.token_to_id.get(&initial.concat()) {
@@ -1003,7 +1034,7 @@ impl BpeTokenizer {
     fn pre_tokenize_gpt4(text: &str, digits: usize) -> Vec<String> {
         let c: Vec<char> = text.chars().collect();
         let n = c.len();
-        let letter = |i: usize| i < n && c[i].is_alphabetic() && !c[i].is_numeric();
+        let letter = |i: usize| i < n && c[i].is_alphabetic() && !c[i].is_numeric() && !is_alphabetic_mark(c[i]);
         let number = |i: usize| i < n && c[i].is_numeric();
         let space = |i: usize| i < n && c[i].is_whitespace();
         let newline = |i: usize| i < n && matches!(c[i], '\r' | '\n');
