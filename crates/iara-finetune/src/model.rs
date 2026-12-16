@@ -65,6 +65,15 @@ pub const FLASH: [(usize, usize, &str, &str, &str); 4] = [
     (128, 4, "flash_ft_fwd_dh128", "flash_ft_bwd_row_dh128", "flash_ft_bwd_col_dh128"),
 ];
 
+/// Launch a kernel of `qwen_ft.hip`: name, blocks, block size, LDS bytes, arguments.
+macro_rules! launch {
+    ($gpu:expr, $name:expr, $grid:expr, $block:expr, $lds:expr, $args:expr) => {{
+        let name: &'static str = $name;
+        let mut a = $args;
+        unsafe { $gpu.launch_module_kernel(KERNELS, name, $grid, $block as u32, $lds as u32, &mut a).expect(name) }
+    }};
+}
+
 // ── Options ─────────────────────────────────────────────────────────
 
 /// Element type of the matrix products.
@@ -122,6 +131,8 @@ pub enum Method {
         /// Train the (tied) embedding too.
         train_embed: bool,
     },
+    /// Nothing: a reference model that is only run forward.
+    Frozen,
 }
 
 /// Everything that fixes the device memory of a model.
@@ -156,6 +167,56 @@ pub struct Batch {
     pub b: usize,
     /// Positions per sample.
     pub t: usize,
+}
+
+// ── Signals from a reference model ──────────────────────────────────
+
+/// Per-token comparison with a reference model, `[B, T]` F32 each, in nats.
+/// None of them depends on the token that actually follows.
+pub struct Signals {
+    kl: Buf,
+    hs: Buf,
+    hr: Buf,
+    chosen: Buf,
+    /// `[running mean, started, rows raised in this step, mean signal of this step]`.
+    alarm: Buf,
+}
+
+impl Signals {
+    /// Buffers for `rows` tokens per micro-batch.
+    pub fn new(rows: usize) -> Result<Self, String> {
+        Ok(Self { kl: alloc(4 * rows)?, hs: alloc(4 * rows)?, hr: alloc(4 * rows)?, chosen: alloc(4 * rows)?, alarm: alloc(16)? })
+    }
+
+    /// KL(reference || model).
+    pub fn kl_dev(&self) -> GpuPtr { p(&self.kl) }
+
+    /// Entropy of the model.
+    pub fn model_entropy_dev(&self) -> GpuPtr { p(&self.hs) }
+
+    /// Entropy of the reference.
+    pub fn reference_entropy_dev(&self) -> GpuPtr { p(&self.hr) }
+
+    /// Alarm state, see `ft_alarm_weights`.
+    pub fn alarm_dev(&self) -> GpuPtr { p(&self.alarm) }
+
+    /// Multiply by `gain` the weights of the tokens whose KL is above the
+    /// running mean of earlier steps. Nothing is raised during warm-up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn raise_alarmed(&self, m: &QwenModel, b: &Batch, gain: f32, alpha: f32, warmup: bool, first: bool, gpu: &mut GpuContext) {
+        launch!(gpu, "ft_alarm_weights", 1, BLOCK, 0,
+            Args::new().ptr(p(&self.kl).0).ptr(m.weights_dev().0).ptr(p(&self.alarm).0).dim(b.b * b.t)
+                .f32(gain).f32(alpha).i32(warmup as i32).i32(first as i32));
+    }
+
+    /// Multiply by `gain` the weights of exactly `count` random tokens.
+    pub fn raise_random(&self, m: &QwenModel, b: &Batch, gain: f32, count: usize, seed: u32, gpu: &mut GpuContext) {
+        let n = b.b * b.t;
+        launch!(gpu, "ft_random_rows", n.div_ceil(BLOCK / gpu.wave_size() as usize) as u32, BLOCK, 0,
+            Args::new().ptr(m.weights_dev().0).ptr(p(&self.chosen).0).dim(n).dim(count).u32(seed));
+        launch!(gpu, "ft_raise_rows", grid(n, 1), BLOCK, 0,
+            Args::new().ptr(m.weights_dev().0).ptr(p(&self.chosen).0).dim(n).f32(gain));
+    }
 }
 
 // ── Memory plan ─────────────────────────────────────────────────────
@@ -205,11 +266,14 @@ impl MemoryPlan {
             + es * o.logit_rows.min(n) * a.vocab + 4 * a.seq_table(o.seq);
         if half { shared += es * n * (ld + d); }
         if full { shared += 4 * part_blocks(n) * ld.max(d); }
+        let frozen = o.method == Method::Frozen;
+        // dn; dx, d_attn; d_qkv; rdot exist only for a backward.
+        if frozen { shared -= es * n * d + 4 * n * (2 * d + ld) + 4 * h_rows; }
         Self {
             weights: es * a.n_mat() + 4 * a.n_vec(),
             training: if full { 12 * n_train } else { (16 + 1 + if half { 4 } else { 0 }) * n_train },
             shared,
-            inputs: 4 * n * a.layers * (d + 1),
+            inputs: 4 * n * if frozen { 2 } else { a.layers } * (d + 1),
             per_stored: 4 * (n * (ld + 2 * d + 1) + h_rows) + es * n * 2 * f,
             stored: 0,
         }
@@ -361,14 +425,6 @@ pub struct QwenModel {
     last: Option<Batch>,
 }
 
-macro_rules! launch {
-    ($gpu:expr, $name:expr, $grid:expr, $block:expr, $lds:expr, $args:expr) => {{
-        let name: &'static str = $name;
-        let mut a = $args;
-        unsafe { $gpu.launch_module_kernel(KERNELS, name, $grid, $block as u32, $lds as u32, &mut a).expect(name) }
-    }};
-}
-
 impl QwenModel {
     /// Allocate a model with zero weights. Fails before allocating when the
     /// plan does not fit the memory budget.
@@ -402,7 +458,7 @@ impl QwenModel {
             }));
         }
         let (n_train, n_decay, train_from) = match opts.method {
-            Method::Lora(_) => (len, len, 0),
+            Method::Lora(_) | Method::Frozen => (len, len, 0),
             Method::Full { train_embed } => {
                 if !arch.tied && !train_embed { return Err("untied models: the embedding can only be trained together with the rest".into()); }
                 let from = if train_embed { 0 } else { arch.vocab * d };
@@ -414,7 +470,9 @@ impl QwenModel {
         let mut plan = MemoryPlan::new(&arch, &opts, n_train, r_max);
         let (free, total) = iara_hip::device::mem_info().map_err(|e| e.to_string())?;
         let allowed = ((total as f64 * opts.budget) as usize).saturating_sub(total - free);
+        let frozen = opts.method == Method::Frozen;
         plan.stored = match opts.stored_layers {
+            _ if frozen => 0,
             Some(s) => s.min(arch.layers),
             None => {
                 let rest = allowed.saturating_sub(plan.weights + plan.training + plan.shared + plan.inputs);
@@ -432,7 +490,9 @@ impl QwenModel {
         let vecs = if full { None } else { Some(alloc(4 * arch.n_vec())?) };
         let adapters = if full { None } else { Some(alloc(4 * n_train)?) };
         let adapters_half = if half { Some((alloc(2 * n_train)?, alloc(2 * n_train)?)) } else { None };
-        let mask = if full { None } else { Some(alloc(n_train)?) };
+        let mask = if full || frozen { None } else { Some(alloc(n_train)?) };
+        // Rows of the buffers that only a backward uses, and block inputs kept.
+        let (nb, kept) = if frozen { (0, arch.layers.min(2)) } else { (n, arch.layers) };
         let h_rows = 4 * n * arch.heads;
         let slot = || -> Result<LayerBufs, String> {
             Ok(LayerBufs {
@@ -447,14 +507,14 @@ impl QwenModel {
             sumsq: alloc(4 * n_train.div_ceil(SUMSQ_CHUNK))?,
             opt: alloc(32)?, step: alloc(16)?, state: alloc(16)?, eval_state: alloc(16)?,
             rope_cos: alloc(2 * arch.seq_table(opts.seq))?, rope_sin: alloc(2 * arch.seq_table(opts.seq))?,
-            block_in: many(arch.layers, 4 * n * d)?, rstd1: many(arch.layers, 4 * n)?,
+            block_in: many(kept, 4 * n * d)?, rstd1: many(kept, 4 * n)?,
             slots: (0..plan.slots()).map(|_| slot()).collect::<Result<_, _>>()?,
             x_final: alloc(4 * n * d)?, rstd_final: alloc(4 * n)?,
-            tmp: alloc(es * n * d)?, nrm: alloc(es * n * d)?, dn: alloc(es * n * d)?,
+            tmp: alloc(es * n * d)?, nrm: alloc(es * n * d)?, dn: alloc(es * nb * d)?,
             hidden: alloc(es * n * f)?, z: alloc(es * n * r_max)?,
             qkv_half: if half { Some(alloc(2 * n * ld)?) } else { None },
             attn_half: if half { Some(alloc(2 * n * d)?) } else { None },
-            dx: alloc(4 * n * d)?, d_attn: alloc(4 * n * d)?, d_qkv: alloc(4 * n * ld)?, rdot: alloc(h_rows)?,
+            dx: alloc(4 * nb * d)?, d_attn: alloc(4 * nb * d)?, d_qkv: alloc(4 * nb * ld)?, rdot: alloc(4 * nb * arch.heads)?,
             logits: alloc(es * rows * arch.vocab)?, loss_rows: alloc(4 * n)?, weights: alloc(4 * n)?,
             part: if full { Some(alloc(4 * part_blocks(n) * ld.max(d))?) } else { None },
             last: None, dynamic_weights: false, plan, arch, opts,
@@ -731,7 +791,9 @@ impl QwenModel {
         let l = self.slot(i);
         let [qkv, out, gate_up, down] = &self.sites[i];
         let (bias, n1, n2) = a.vecs(i);
-        let (nrm, tmp, x_in) = (p(&self.nrm), p(&self.tmp), p(&self.block_in[i]));
+        // A frozen model keeps two block inputs and alternates between them.
+        let keep = |i: usize| i % self.block_in.len();
+        let (nrm, tmp, x_in) = (p(&self.nrm), p(&self.tmp), p(&self.block_in[keep(i)]));
         if replay { self.renorm(x_in, p(&self.rstd1[i]), self.vec(n1), nrm, n, gpu); }
 
         let raw = self.qkv_half.as_ref().map_or(p(&l.qkv), p);
@@ -747,9 +809,10 @@ impl QwenModel {
         if replay { return; }
         self.swiglu(p(&l.gu), n, gpu);
         self.site_forward(down, p(&self.hidden), tmp, n, gpu);
-        let (sum, gain, rstd) = match self.block_in.get(i + 1) {
-            Some(x) => (p(x), a.vecs(i + 1).1, p(&self.rstd1[i + 1])),
-            None => (p(&self.x_final), a.final_norm(), p(&self.rstd_final)),
+        let (sum, gain, rstd) = if i + 1 < a.layers {
+            (p(&self.block_in[keep(i + 1)]), a.vecs(i + 1).1, p(&self.rstd1[keep(i + 1)]))
+        } else {
+            (p(&self.x_final), a.final_norm(), p(&self.rstd_final))
         };
         self.add_norm(tmp, p(&l.resid), sum, nrm, self.vec(gain), rstd, n, gpu);
     }
@@ -777,6 +840,12 @@ impl QwenModel {
     /// Logits slice by slice: losses, and optionally `d(l_n)/d(h_n)` (into
     /// `dn`, unweighted) and the weighted gradient of the output matrix.
     fn head_pass(&self, b: &Batch, dh: bool, de: bool, acc: bool, gpu: &mut GpuContext) {
+        self.head_pass_with(b, dh, de, acc, None, gpu);
+    }
+
+    /// [`head_pass`](Self::head_pass) that also compares each slice with the
+    /// logits of a reference model whose `body` has run on the same batch.
+    fn head_pass_with(&self, b: &Batch, dh: bool, de: bool, acc: bool, reference: Option<(&QwenModel, &Signals)>, gpu: &mut GpuContext) {
         let a = &self.arch;
         let (n, d, v) = (b.b * b.t, a.d, a.vocab);
         let rows = self.opts.logit_rows.min(self.opts.batch * self.opts.seq);
@@ -790,6 +859,12 @@ impl QwenModel {
             let r = rows.min(n - r0);
             let row = |q: &Buf| at(p(q), r0 * d * self.es);
             self.gemm(row(&self.nrm), w, lg, r, v, d, 1.0, 0.0, false, true, gpu);
+            if let Some((m, s)) = reference {
+                let rd = m.arch.d;
+                m.gemm(at(p(&m.nrm), r0 * rd * m.es), m.mat(m.arch.head_off()), p(&m.logits), r, v, rd, 1.0, 0.0, false, true, gpu);
+                launch!(gpu, self.k("ft_signal_f32", "ft_signal_f16"), r.div_ceil(waves) as u32, BLOCK, 0,
+                    Args::new().ptr(lg.0).ptr(p(&m.logits).0).ptr(p(&s.kl).0).ptr(p(&s.hs).0).ptr(p(&s.hr).0).dim(r0).dim(r).dim(v));
+            }
             launch!(gpu, self.k("ft_ce_f32", "ft_ce_f16"), r.div_ceil(waves) as u32, BLOCK, 0,
                 Args::new().ptr(lg.0).ptr(b.tok.0).ptr(b.starts.0).ptr(p(&self.loss_rows).0)
                     .dim(r0).dim(r).dim(b.t).dim(v).i32((dh || de) as i32));
@@ -832,6 +907,35 @@ impl QwenModel {
         self.fill_default_weights(b, gpu);
         let de = self.trains_head();
         if de && self.dynamic_weights { self.head_pass(b, false, false, false, gpu); } else { self.head_pass(b, true, de, accumulate, gpu); }
+    }
+
+    /// Training forward that also fills `signals` by running `reference` on the
+    /// same batch.
+    pub fn forward_with_reference(&mut self, b: &Batch, accumulate: bool, reference: &QwenModel, signals: &Signals, gpu: &mut GpuContext) {
+        self.check_reference(reference);
+        self.last = Some(*b);
+        reference.body(b, gpu);
+        self.body(b, gpu);
+        self.fill_default_weights(b, gpu);
+        let defer = self.trains_head() && self.dynamic_weights;
+        self.head_pass_with(b, !defer, self.trains_head() && !defer, accumulate, Some((reference, signals)), gpu);
+    }
+
+    /// Per-token losses and signals of a batch without any training
+    /// (diagnostics: read `loss_rows_dev` and `signals` afterwards).
+    pub fn compare(&mut self, b: &Batch, reference: Option<(&QwenModel, &Signals)>, gpu: &mut GpuContext) {
+        if let Some((r, _)) = reference {
+            self.check_reference(r);
+            r.body(b, gpu);
+        }
+        self.body(b, gpu);
+        self.head_pass_with(b, false, false, false, reference, gpu);
+    }
+
+    fn check_reference(&self, r: &QwenModel) {
+        assert!(r.arch.vocab == self.arch.vocab && r.half == self.half && r.opts.logit_rows == self.opts.logit_rows
+            && r.opts.batch * r.opts.seq >= self.opts.batch * self.opts.seq,
+            "the reference must share vocabulary, element type and batch shape with the model");
     }
 
     /// Reset the held-out loss accumulator.

@@ -405,3 +405,112 @@ FT_KERNEL void ft_flat_adamw(float* __restrict__ p, const float* __restrict__ g,
         p[i] = (i < n_decay ? p[i] * decay : p[i]) - step_size * mi / (sqrtf(vi) / sbc2 + eps);
     }
 }
+
+// ============================================================================
+// Token-level alarm: weights from a frozen reference model.
+// The signal never reads the target token, so the weights cannot tilt the
+// probabilities the model learns.
+// ============================================================================
+
+// ---- Per-row comparison of two prediction slices, one wave per row ----
+// stu, ref [R, V]: logits of the student and of the reference for the same rows.
+// kl[row0 + r] = KL(reference || student), hs / hr = entropies, in nats
+// (hs and hr may be NULL).
+template <class E>
+FT_INLINE void ft_signal(const E* __restrict__ stu, const E* __restrict__ ref, float* __restrict__ kl,
+                         float* __restrict__ hs, float* __restrict__ hr, int row0, int R, int V) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int r = blockIdx.x * wpb + threadIdx.x / WAVE; r < R; r += gridDim.x * wpb) {
+        const E* a = stu + (size_t)r * V;
+        const E* b = ref + (size_t)r * V;
+        float ma = -INFINITY, mb = -INFINITY;
+        for (int c = lane; c < V; c += WAVE) { ma = fmaxf(ma, (float)a[c]); mb = fmaxf(mb, (float)b[c]); }
+        ma = wave_max_f32(ma);
+        mb = wave_max_f32(mb);
+        // za = sum e^a, zb = sum e^b, aa = sum e^a a, ba = sum e^b a, bb = sum e^b b (a, b: logit - maximum)
+        float za = 0.f, zb = 0.f, aa = 0.f, ba = 0.f, bb = 0.f;
+        for (int c = lane; c < V; c += WAVE) {
+            const float x = (float)a[c] - ma, y = (float)b[c] - mb;
+            const float p = expf(x), q = expf(y);
+            za += p; zb += q; aa += p * x; ba += q * x; bb += q * y;
+        }
+        za = wave_sum_f32(za); zb = wave_sum_f32(zb);
+        aa = wave_sum_f32(aa); ba = wave_sum_f32(ba); bb = wave_sum_f32(bb);
+        if (lane == 0) {
+            const float la = logf(za), lb = logf(zb);
+            kl[row0 + r] = (bb - ba) / zb - lb + la;
+            if (hs) hs[row0 + r] = la - aa / za;
+            if (hr) hr[row0 + r] = lb - bb / zb;
+        }
+    }
+}
+FT_KERNEL void ft_signal_f32(const float* stu, const float* ref, float* kl, float* hs, float* hr, int row0, int R, int V) {
+    ft_signal(stu, ref, kl, hs, hr, row0, R, V);
+}
+FT_KERNEL void ft_signal_f16(const half_t* stu, const half_t* ref, float* kl, float* hs, float* hr, int row0, int R, int V) {
+    ft_signal(stu, ref, kl, hs, hr, row0, R, V);
+}
+
+// ---- Alarm weights: w[n] *= gain where signal[n] > running mean ----
+// alarm = [running mean, started, rows raised in this step, mean signal of this step]
+// The threshold is the mean BEFORE this step. warmup != 0: nothing is raised
+// and the running mean is set to the mean of the step. first != 0: first
+// micro-batch of a step (restarts the count). Rows with w = 0 do not count.
+FT_KERNEL void ft_alarm_weights(const float* __restrict__ signal, float* __restrict__ w, float* __restrict__ alarm,
+                                int N, float gain, float alpha, int warmup, int first) {
+    __shared__ float sh[32];
+    if (blockIdx.x != 0) return;
+    const float thr = alarm[0];
+    const bool gate = !warmup && alarm[1] != 0.f;
+    __syncthreads();
+    float ss = 0.f, sn = 0.f, up = 0.f;
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+        if (w[n] == 0.f) continue;
+        ss += signal[n];
+        sn += 1.f;
+        if (gate && signal[n] > thr) { w[n] *= gain; up += 1.f; }
+    }
+    ss = block_sum_f32(ss, sh);
+    __syncthreads();
+    sn = block_sum_f32(sn, sh);
+    __syncthreads();
+    up = block_sum_f32(up, sh);
+    if (threadIdx.x == 0 && sn > 0.f) {
+        const float mean = ss / sn;
+        alarm[0] = gate ? alpha * mean + (1.f - alpha) * thr : mean;
+        alarm[1] = 1.f;
+        alarm[2] = first ? up : alarm[2] + up;
+        alarm[3] = mean;
+    }
+}
+
+// Random key of row n; ties are broken by the row number.
+FT_INLINE unsigned int ft_key(unsigned int seed, unsigned int n) {
+    unsigned int h = seed ^ (n * 0x9E3779B9u);
+    h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+    return h;
+}
+
+// ---- Random control: w[n] *= gain at exactly `count` random rows with w > 0 ----
+// A row is chosen when fewer than `count` rows have a smaller key. One wave per
+// row; the choice depends on seed and N only. `chosen` [N] receives the flags,
+// so that the weights are not changed while other waves read them.
+FT_KERNEL void ft_random_rows(const float* __restrict__ w, float* __restrict__ chosen, int N, int count, unsigned int seed) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int n = blockIdx.x * wpb + threadIdx.x / WAVE; n < N; n += gridDim.x * wpb) {
+        const unsigned int key = ft_key(seed, n);
+        float below = 0.f;
+        for (int m = lane; m < N; m += WAVE) {
+            const unsigned int k = ft_key(seed, m);
+            if (w[m] != 0.f && (k < key || (k == key && m < n))) below += 1.f;
+        }
+        below = wave_sum_f32(below);
+        if (lane == 0) chosen[n] = w[n] != 0.f && below < (float)count ? 1.f : 0.f;
+    }
+}
+
+FT_KERNEL void ft_raise_rows(float* __restrict__ w, const float* __restrict__ chosen, int N, float gain) {
+    GS_LOOP(n, N) if (chosen[n] != 0.f) w[n] *= gain;
+}

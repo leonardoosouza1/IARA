@@ -8,6 +8,7 @@
 //! - [`trainer`] — the training loop.
 //! - [`tokenizer`] — the exact Qwen2 tokenisation.
 //! - [`sample`] — greedy text through the inference path.
+//! - [`signal`] — where a model is about to learn, read from a reference model.
 //!
 //! Kernels: `kernels/qwen_ft.hip` and `kernels/flash_ft.hip`.
 
@@ -19,5 +20,6 @@ pub mod half;
 pub mod json;
 pub mod model;
 pub mod sample;
+pub mod signal;
 pub mod tokenizer;
 pub mod trainer;

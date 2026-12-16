@@ -9,8 +9,47 @@ use iara_hip::dispatch::{GpuContext, GpuPtr};
 use crate::checkpoint::{load_adapter, load_model, save_adapter, save_merged, SaveType};
 use crate::data::{ChatTemplate, DeviceSet, TokenSet};
 use crate::json::quote;
-use crate::model::{Batch, Options, QwenModel, RECORD};
+use crate::model::{Batch, Method, Options, QwenModel, Signals, RECORD};
 use iara_data::tokenizer::BpeTokenizer;
+
+/// How the tokens of a step are weighted. The loss is always
+/// `sum(w * l) / sum(w)`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TokenWeights {
+    /// Every target token counts once.
+    Uniform,
+    /// Token-level alarm: weight `gain` where KL(reference || model) is above the
+    /// running mean of earlier steps. The target token is never looked at.
+    Alarm {
+        /// Frozen, stronger model of the same vocabulary.
+        reference: PathBuf,
+        /// Weight of the raised tokens.
+        gain: f32,
+        /// Coefficient of the running mean.
+        alpha: f32,
+        /// Steps at the start in which nothing is raised.
+        warmup: usize,
+    },
+    /// Control for [`TokenWeights::Alarm`]: as many raised tokens in every step
+    /// as the paired run had, at random positions.
+    Random {
+        /// `log.jsonl` of the paired alarm run.
+        paired: PathBuf,
+        /// Weight of the raised tokens.
+        gain: f32,
+    },
+}
+
+/// Raised tokens per step of an alarm run.
+fn read_raised(path: &std::path::Path) -> Result<Vec<usize>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut v = Vec::new();
+    for line in text.lines() {
+        let j = crate::json::Json::parse(line).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(r) = j.get("raised").and_then(|r| r.as_f64()) { v.push(r as usize); }
+    }
+    if v.is_empty() { Err(format!("{}: not the log of an alarm run", path.display())) } else { Ok(v) }
+}
 
 /// Everything that defines a fine-tuning run.
 #[derive(Clone, Debug)]
@@ -35,6 +74,8 @@ pub struct TrainConfig {
     pub merged: Option<SaveType>,
     /// Model and memory options.
     pub opts: Options,
+    /// Token weighting.
+    pub token_weights: TokenWeights,
     /// Micro-batches per optimizer step.
     pub accum: usize,
     /// Passes over the data.
@@ -158,11 +199,39 @@ pub fn train_with(c: &TrainConfig, mut hook: Option<WeightHook<'_>>, gpu: &mut G
     let lens: Vec<usize> = order.chunks_exact(b).map(|s| data.used_len(s, t)).collect();
     let train = DeviceSet::new(&data, &order, gpu)?;
     let vals = c.val.iter().map(|(n, p)| ValSet::load(n, p, c.val_windows, t, &c.model, &tok, &c.cache, gpu)).collect::<Result<Vec<_>, _>>()?;
+    let masked = data.mask.is_some();
     drop(data);
+
+// The reference comes first: the model then plans its stored activations
+    // with the memory that is left.
+    let weighted = c.token_weights != TokenWeights::Uniform;
+    if weighted && (c.accum > 1 || masked) {
+        return Err("token weights need plain text and one micro-batch per step".into());
+    }
+    if let TokenWeights::Alarm { gain, .. } | TokenWeights::Random { gain, .. } = &c.token_weights {
+        if !(*gain > 0.0 && *gain != 1.0) { return Err("the weight of raised tokens must be positive and not 1".into()); }
+    }
+    let reference = match &c.token_weights {
+        TokenWeights::Alarm { reference, .. } => {
+            let r = load_model(reference, Options { method: Method::Frozen, ..c.opts.clone() }, 0, gpu)?;
+            println!("reference: {} ({})", reference.display(), r.plan.summary());
+            Some(r)
+        }
+        _ => None,
+    };
+    let raised = match &c.token_weights {
+        TokenWeights::Random { paired, .. } => {
+            let v = read_raised(paired)?;
+            if v.len() != steps { return Err(format!("{}: {} steps, this run has {steps}", paired.display(), v.len())); }
+            v
+        }
+        _ => Vec::new(),
+    };
+    let signals = if weighted { Some(Signals::new(b * t)?) } else { None };
 
     let t0 = Instant::now();
     let mut m = load_model(&c.model, c.opts.clone(), c.seed, gpu)?;
-    m.dynamic_weights = hook.is_some();
+    m.dynamic_weights = weighted || hook.is_some();
     if let Some(a) = &c.adapter { load_adapter(&mut m, a, gpu)?; }
     println!("model: {} loaded in {:.1} s, {} trained parameters", c.model.display(), t0.elapsed().as_secs_f64(), m.trainable_params());
     println!("memory: {}", m.plan.summary());
@@ -191,7 +260,18 @@ pub fn train_with(c: &TrainConfig, mut hook: Option<WeightHook<'_>>, gpu: &mut G
     for k in 0..steps {
         for a in 0..c.accum.max(1) {
             let batch = train.batch(k * per_step + a * b, b, lens[k * c.accum.max(1) + a]);
-            m.forward(&batch, a > 0, gpu);
+            match (&c.token_weights, &reference, &signals) {
+                (TokenWeights::Alarm { gain, alpha, warmup, .. }, Some(r), Some(s)) => {
+                    m.forward_with_reference(&batch, a > 0, r, s, gpu);
+                    s.raise_alarmed(&m, &batch, *gain, *alpha, k < *warmup, true, gpu);
+                }
+                (TokenWeights::Random { gain, .. }, _, Some(s)) => {
+                    m.forward(&batch, a > 0, gpu);
+                    let draw = iara_train::Rng::new(c.seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)).next_u64();
+                    s.raise_random(&m, &batch, *gain, raised[k], draw as u32, gpu);
+                }
+                _ => m.forward(&batch, a > 0, gpu),
+            }
             if let Some(h) = &mut hook { h(&mut m, &batch, k, gpu); }
             m.backward(a > 0, gpu);
         }
@@ -206,7 +286,13 @@ pub fn train_with(c: &TrainConfig, mut hook: Option<WeightHook<'_>>, gpu: &mut G
                 let loss = r[0] / r[1].max(1.0);
                 if r[3] == 0.0 { s.skipped += 1; }
                 s.losses.push(loss);
-                writeln!(log, "{{\"step\":{},\"loss\":{loss:.6},\"tokens\":{},\"grad_norm\":{:.5},\"clip\":{:.5},\"lr\":{:e},\"grad_scale\":{}}}",
+                // Raised tokens follow from the sum of weights of an unmasked step.
+                let note = match &c.token_weights {
+                    TokenWeights::Uniform => String::new(),
+                    TokenWeights::Alarm { gain, .. } | TokenWeights::Random { gain, .. } =>
+                        format!(",\"raised\":{:.0}", (r[1] - (b * t) as f32) / (gain - 1.0)),
+                };
+                writeln!(log, "{{\"step\":{},\"loss\":{loss:.6},\"tokens\":{},\"grad_norm\":{:.5},\"clip\":{:.5},\"lr\":{:e},\"grad_scale\":{}{note}}}",
                     k - slot + i + 1, r[1], r[2], r[3], r[4], r[6]).map_err(err)?;
             }
             let r = &host[slot * RECORD..];

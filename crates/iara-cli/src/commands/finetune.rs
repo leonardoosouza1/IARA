@@ -7,7 +7,8 @@ use iara_finetune::checkpoint::{load_adapter, load_model, merge_adapter, read_ad
 use iara_finetune::data::{default_cache_dir, ChatTemplate};
 use iara_finetune::model::{LoraSpec, Method, Options, Precision};
 use iara_finetune::sample::Sampler;
-use iara_finetune::trainer::{train, TrainConfig, ValSet};
+use iara_finetune::signal;
+use iara_finetune::trainer::{load_set, train, TokenWeights, TrainConfig, ValSet};
 use iara_hip::dispatch::GpuContext;
 
 const HELP: &str = "\
@@ -47,6 +48,18 @@ STEPS:
     --seed N             Adapter init and sample order (default: 1)
     --log-every N        (default: 10)
 
+TOKEN WEIGHTS (plain text, --accum 1; the loss is divided by the sum of weights):
+    --alarm-reference DIR  Raise the tokens where KL(reference || model) is above its running mean
+    --alarm-weight X     Weight of the raised tokens (default: 2)
+    --alarm-alpha X      Coefficient of the running mean (default: 0.1)
+    --alarm-warmup N     Steps in which nothing is raised (default: 20)
+    --random-like LOG    Control: as many raised tokens per step as in this log.jsonl, at random
+
+SIGNAL CHECK (no training: does the signal of the model before locate the loss drop?):
+    iara finetune signal --model DIR --reference DIR --after ADAPTER --data TEXT --output FILE
+                         [--skip-windows N] [--val-windows N]
+    iara finetune signal-report --file FILE [--file FILE ..]
+
 MEMORY:
     --dtype f16|f32      Element type of the matrix products (default: f16 for LoRA)
     --store-layers N     Blocks that keep their activations (default: as many as fit)
@@ -67,7 +80,8 @@ fn fail(msg: &str) -> ! {
 struct Flags(Vec<(String, String)>);
 
 const SWITCHES: [&str; 4] = ["--full", "--freeze-embed", "--merged", "--chat"];
-const VALUES: [&str; 31] = ["--model", "--data", "--max-bytes", "--val", "--val-windows", "--val-every", "--cache", "--targets", "--rank",
+const VALUES: [&str; 40] = ["--alarm-reference", "--alarm-weight", "--alarm-alpha", "--alarm-warmup", "--random-like", "--reference", "--after",
+    "--skip-windows", "--file","--model", "--data", "--max-bytes", "--val", "--val-windows", "--val-every", "--cache", "--targets", "--rank",
     "--alpha", "--adapter", "--batch", "--seq", "--accum", "--epochs", "--max-steps", "--lr", "--lr-end", "--warmup", "--clip",
     "--weight-decay", "--seed", "--log-every", "--dtype", "--store-layers", "--logit-rows", "--budget", "--output", "--save-dtype",
     "--prompt", "--max-tokens"];
@@ -109,13 +123,28 @@ impl Flags {
 
     fn save_type(&self) -> SaveType { SaveType::parse(self.text("--save-dtype").unwrap_or("f32")).unwrap_or_else(|e| fail(&e)) }
 
-    fn options(&self) -> Options {
+    fn token_weights(&self) -> TokenWeights {
+        let gain = self.num("--alarm-weight").unwrap_or(2.0);
+        match (self.text("--alarm-reference"), self.text("--random-like")) {
+            (None, None) => TokenWeights::Uniform,
+            (Some(r), None) => TokenWeights::Alarm {
+                reference: PathBuf::from(r), gain, alpha: self.num("--alarm-alpha").unwrap_or(0.1), warmup: self.num("--alarm-warmup").unwrap_or(20),
+            },
+            (None, Some(l)) => TokenWeights::Random { paired: PathBuf::from(l), gain },
+            _ => fail("--alarm-reference and --random-like exclude each other"),
+        }
+    }
+
+    fn options(&self) -> Options { self.options_for(self.text("--adapter").map(std::path::Path::new)) }
+
+    /// Options for a model that takes the adapters in `adapter`, if any.
+    fn options_for(&self, adapter: Option<&std::path::Path>) -> Options {
         let full = self.has("--full");
         let method = if full {
-            if self.has("--adapter") { fail("--full and --adapter exclude each other"); }
+            if adapter.is_some() { fail("--full and --adapter exclude each other"); }
             Method::Full { train_embed: !self.has("--freeze-embed") }
-        } else if let Some(dir) = self.text("--adapter") {
-            Method::Lora(read_adapter_config(&PathBuf::from(dir)).unwrap_or_else(|e| fail(&e)).0)
+        } else if let Some(dir) = adapter {
+            Method::Lora(read_adapter_config(dir).unwrap_or_else(|e| fail(&e)).0)
         } else {
             let rank = self.num("--rank").unwrap_or(16);
             if rank == 0 { fail("--rank must be positive"); }
@@ -143,6 +172,12 @@ pub fn run(args: &[String]) {
         process::exit(if args.is_empty() { 1 } else { 0 });
     }
     let f = Flags::parse(&args[1..]);
+    if args[0] == "signal-report" {
+        // No GPU needed.
+        let files: Vec<PathBuf> = f.0.iter().filter(|x| x.0 == "--file").map(|x| PathBuf::from(&x.1)).collect();
+        if let Err(e) = signal::report(&files) { fail(&e); }
+        return;
+    }
     iara_hip::device::sleep_between_submissions();
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).unwrap_or_else(|e| fail(&e.to_string()));
     let result = match args[0].as_str() {
@@ -151,7 +186,8 @@ pub fn run(args: &[String]) {
         "merge" => merge_adapter(&f.path("--model"), &f.path("--adapter"), &f.path("--output"), f.save_type(), &mut gpu)
             .map(|_| println!("merged model written to {}", f.path("--output").display())),
         "sample" => run_sample(&f, &mut gpu),
-        other => Err(format!("unknown subcommand '{other}' (train, eval, merge, sample)")),
+        "signal" => run_signal(&f, &mut gpu),
+        other => Err(format!("unknown subcommand '{other}' (train, eval, merge, sample, signal, signal-report)")),
     };
     if let Err(e) = result { fail(&e); }
 }
@@ -163,7 +199,7 @@ fn run_train(f: &Flags, gpu: &mut GpuContext) -> Result<(), String> {
         model: f.path("--model"), data: f.path("--data"), max_bytes: f.num("--max-bytes"), val: f.vals(),
         val_windows: f.num("--val-windows").unwrap_or(256), val_every: f.num("--val-every").unwrap_or(0),
         out: f.path("--output"), adapter: f.text("--adapter").map(PathBuf::from),
-        merged: f.has("--merged").then(|| f.save_type()), opts: f.options(), accum: f.num("--accum").unwrap_or(1),
+        merged: f.has("--merged").then(|| f.save_type()), token_weights: f.token_weights(), opts: f.options(), accum: f.num("--accum").unwrap_or(1),
         epochs: f.num("--epochs").unwrap_or(1.0), max_steps: f.num("--max-steps"), lr: f.num("--lr").unwrap_or(2e-4),
         lr_end: f.num("--lr-end").unwrap_or(0.1), warmup: f.num("--warmup").unwrap_or(20), clip: f.num("--clip").unwrap_or(1.0),
         weight_decay: f.num("--weight-decay").unwrap_or(0.01), seed: f.num("--seed").unwrap_or(1),
@@ -185,6 +221,15 @@ fn run_eval(f: &Flags, gpu: &mut GpuContext) -> Result<(), String> {
         println!("held-out {:12} loss {:.5}  ({:.0} tokens)", e.name, e.loss, e.tokens);
     }
     Ok(())
+}
+
+fn run_signal(f: &Flags, gpu: &mut GpuContext) -> Result<(), String> {
+    let (dir, opts) = (f.path("--model"), f.options_for(Some(&f.path("--after"))));
+    let tok = iara_finetune::tokenizer::load(&dir)?;
+    let set = load_set(&f.path("--data"), f.num("--max-bytes"), opts.seq, &dir, &tok, &cache(f))?;
+    println!("text: {}", set.note);
+    signal::measure(&dir, &f.path("--reference"), &f.path("--after"), &set, f.num("--skip-windows").unwrap_or(0),
+        f.num("--val-windows").unwrap_or(256), &opts, &f.path("--output"), gpu)
 }
 
 fn run_sample(f: &Flags, gpu: &mut GpuContext) -> Result<(), String> {
