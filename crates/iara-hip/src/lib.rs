@@ -15,6 +15,7 @@ pub mod memory;
 pub mod pool;
 pub mod stream;
 pub mod kprof;
+pub mod code_object;
 pub mod kernel;
 pub mod blas;
 pub mod dispatch;
@@ -36,7 +37,8 @@ pub use memory::{
 pub use stream::{stream_create, stream_destroy, stream_synchronize, GraphExec, RecordedStep, Stream};
 
 // Kernels
-pub use kernel::{launch, launch_1d, launch_count, reset_launch_count, Args, Module};
+pub use code_object::Signature;
+pub use kernel::{launch, launch_1d, launch_count, reset_launch_count, Args, Kernel, Module};
 
 // BLAS + Solver
 pub use blas::{

@@ -23,6 +23,7 @@
 //! | `fused`      | Fused residual+norm, fused SwiGLU+save (launch reduction) |
 //! | `norm`       | LayerNorm, RMSNorm fwd/bwd |
 //! | `qinfer`     | Quantised inference: packed GEMV/GEMM, attention, single-launch decode step |
+//! | `qspec`      | Quantised decode step for 4 tokens at once (speculative decoding) |
 
 /// GPU architecture this was compiled for (e.g. `"gfx1030"`).
 pub const GPU_ARCH: &str = env!("IARA_GPU_ARCH");

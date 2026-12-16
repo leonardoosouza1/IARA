@@ -32,7 +32,7 @@ use std::ptr;
 use crate::blas::BlasHandle;
 use crate::error::{HipError, Result};
 use crate::ffi;
-use crate::kernel::{self, Args, FuncCache, Module};
+use crate::kernel::{self, Args, FuncCache, Kernel, Module};
 
 // ── GpuPtr ────────────────────────────────────────────────────────────────
 
@@ -78,7 +78,7 @@ pub struct GpuContext {
     blas: BlasHandle,
     /// Loaded HIP code-object modules, keyed by name (e.g. "norm", "activation").
     modules: HashMap<String, Module>,
-    /// Cached kernel function handles, keyed by name-literal address.
+    /// Cached kernel handles and parameter lists, keyed by name-literal address.
     func_cache: FuncCache,
     /// Wave size of the compiled kernels (32 or 64). Must match the HSACO binaries.
     wave_size: u32,
@@ -119,7 +119,7 @@ impl GpuContext {
 
         let mut modules = HashMap::with_capacity(kernel_modules.len());
         for &(name, bytes) in kernel_modules {
-            let module = Module::from_bytes(bytes).map_err(|e| HipError::Hip {
+            let module = Module::from_bytes_named(name, bytes).map_err(|e| HipError::Hip {
                 code: -1,
                 msg: format!(
                     "kernel module '{name}' does not load on {}: {e}. The kernels are \
@@ -200,7 +200,7 @@ impl GpuContext {
         &mut self,
         module_name: &'static str,
         kernel_name: &'static str,
-    ) -> Result<ffi::hipFunction_t> {
+    ) -> Result<Kernel<'static>> {
         if let Some(f) = self.func_cache.get(module_name, kernel_name) {
             return Ok(f);
         }
@@ -209,12 +209,21 @@ impl GpuContext {
                 code: -1,
                 msg: format!("kernel module '{module_name}' not loaded"),
             })?;
-        let f = module.get_function(kernel_name)?;
-        self.func_cache.insert(module_name, kernel_name, f);
-        Ok(f)
+        let k = Kernel {
+            module: module_name,
+            name: kernel_name,
+            func: module.get_function(kernel_name)?,
+            signature: module.signature(kernel_name)?,
+        };
+        self.func_cache.insert(k);
+        Ok(k)
     }
 
     /// Launch a kernel with explicit grid/block dimensions on the default stream.
+    ///
+    /// Every launch of this type goes through here or through
+    /// [`launch_1d_kernel`](Self::launch_1d_kernel): arguments that differ from
+    /// the kernel's parameter list in count or kind give an error, not a launch.
     ///
     /// # Safety
     /// `args` must contain the correct argument types in the correct order.
@@ -228,13 +237,13 @@ impl GpuContext {
         shared_mem: u32,
         args: &mut Args,
     ) -> Result<()> {
-        let func = self.get_func(module_name, kernel_name)?;
-        unsafe { kernel::launch(func, grid, block, shared_mem, ptr::null_mut(), args) }
+        let k = self.get_func(module_name, kernel_name)?;
+        unsafe { kernel::launch_kernel(&k, grid, block, shared_mem, ptr::null_mut(), args) }
     }
 
     /// Launch a 1-D grid-stride kernel over `n` items on the default stream.
     ///
-    /// Uses [`kernel::launch_1d`] which caps the grid at
+    /// Uses [`kernel::grid_1d`] which caps the grid at
     /// [`kernel::max_grid_blocks`] (derived from the device); the grid-stride loop
     /// in the kernel handles the rest.
     ///
@@ -249,8 +258,9 @@ impl GpuContext {
         shared_mem: u32,
         args: &mut Args,
     ) -> Result<()> {
-        let func = self.get_func(module_name, kernel_name)?;
-        unsafe { kernel::launch_1d(func, n, block, shared_mem, ptr::null_mut(), args) }
+        let k = self.get_func(module_name, kernel_name)?;
+        let grid = (kernel::grid_1d(n, block), 1, 1);
+        unsafe { kernel::launch_kernel(&k, grid, (block, 1, 1), shared_mem, ptr::null_mut(), args) }
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -3080,7 +3090,7 @@ impl GpuContext {
 // ── Quantised inference (qinfer.hip) ──────────────────────────────────────
 
 impl GpuContext {
-    /// Launch a kernel of the `qinfer` module on the default stream with
+    /// Launch a kernel of the `qinfer` module (`qspec` for `qv_*` names) on the default stream with
     /// `groups` workgroups of `lanes` work-items.
     ///
     /// The argument lists live next to their only caller
@@ -3096,6 +3106,7 @@ impl GpuContext {
         lanes: u32,
         args: &mut Args,
     ) -> Result<()> {
-        unsafe { self.launch_kernel("qinfer", kernel_name, (groups, 1, 1), (lanes, 1, 1), 0, args) }
+        let module = if kernel_name.starts_with("qv_") { "qspec" } else { "qinfer" };
+        unsafe { self.launch_kernel(module, kernel_name, (groups, 1, 1), (lanes, 1, 1), 0, args) }
     }
 }

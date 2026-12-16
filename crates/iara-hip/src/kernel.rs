@@ -1,10 +1,13 @@
 //! Kernel module loading, function lookup, argument packing and launch.
 
+use crate::code_object::{self, Signature};
 use crate::error::{hip_check, HipError, Result};
 use crate::ffi;
 use crate::kprof;
+use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::ptr;
+use std::sync::{Arc, RwLock};
 
 // ── Launch counter ──────────────────────────────────────────────────────────
 
@@ -22,9 +25,43 @@ pub fn reset_launch_count() {
 
 // ── Module ──────────────────────────────────────────────────────────────────
 
+/// A kernel as the launch path needs it: names for messages, the handle, and
+/// the parameter list the arguments are compared with.
+#[derive(Clone, Copy, Debug)]
+pub struct Kernel<'a> {
+    /// Module name.
+    pub module: &'a str,
+    /// Kernel name.
+    pub name: &'a str,
+    /// Function handle.
+    pub func: ffi::hipFunction_t,
+    /// Parameter list from the code object.
+    pub signature: Signature,
+}
+
+/// What is known about a handle returned by [`Module::get_function`].
+struct KnownFunction {
+    module: String,
+    name: String,
+    signature: Signature,
+}
+
+/// Handles given out so far, for launches that only carry the raw handle.
+static KNOWN: RwLock<Option<HashMap<usize, Arc<KnownFunction>>>> = RwLock::new(None);
+
+fn known_function(func: ffi::hipFunction_t) -> Result<Arc<KnownFunction>> {
+    let known = KNOWN.read().unwrap_or_else(|e| e.into_inner());
+    known.as_ref().and_then(|k| k.get(&(func as usize))).cloned().ok_or_else(|| HipError::Hip {
+        code: -1,
+        msg: "kernel handle was not obtained from Module::get_function".into(),
+    })
+}
+
 /// RAII wrapper around a loaded HIP code-object module.
 pub struct Module {
     raw: ffi::hipModule_t,
+    name: String,
+    signatures: HashMap<String, Signature>,
 }
 
 unsafe impl Send for Module {}
@@ -34,20 +71,30 @@ impl Module {
     /// Load a module from an in-memory code object (`.hsaco` bytes, ELF or
     /// Clang offload bundle).
     pub fn from_bytes(image: &[u8]) -> Result<Self> {
+        Self::from_bytes_named("(unnamed)", image)
+    }
+
+    /// Like [`from_bytes`](Self::from_bytes), with the name used in messages.
+    ///
+    /// Also reads the parameter list of every kernel from the code object, so
+    /// that launches can be checked. Fails when it cannot be read.
+    pub fn from_bytes_named(name: &str, image: &[u8]) -> Result<Self> {
+        let signatures = code_object::signatures(image).map_err(|e| HipError::Hip {
+            code: -1,
+            msg: format!("cannot read the kernel signatures of module '{name}': {e}"),
+        })?;
         let mut m: ffi::hipModule_t = ptr::null_mut();
         unsafe { hip_check(ffi::hipModuleLoadData(&mut m, image.as_ptr() as *const _))? };
-        Ok(Self { raw: m })
+        Ok(Self { raw: m, name: name.to_string(), signatures: signatures.into_iter().collect() })
     }
 
     /// Load a module from a file path on disk.
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
-        let c_path = CString::new(path.to_str().unwrap_or("")).map_err(|_| HipError::Hip {
+        let image = std::fs::read(path).map_err(|e| HipError::Hip {
             code: -1,
-            msg: "invalid path".into(),
+            msg: format!("cannot read {}: {e}", path.display()),
         })?;
-        let mut m: ffi::hipModule_t = ptr::null_mut();
-        unsafe { hip_check(ffi::hipModuleLoad(&mut m, c_path.as_ptr()))? };
-        Ok(Self { raw: m })
+        Self::from_bytes_named(&path.display().to_string(), &image)
     }
 
     /// Look up a kernel function by name inside this module.
@@ -58,7 +105,22 @@ impl Module {
         })?;
         let mut f: ffi::hipFunction_t = ptr::null_mut();
         unsafe { hip_check(ffi::hipModuleGetFunction(&mut f, self.raw, c_name.as_ptr()))? };
+        let info = KnownFunction {
+            module: self.name.clone(),
+            name: name.to_string(),
+            signature: self.signature(name)?,
+        };
+        let mut known = KNOWN.write().unwrap_or_else(|e| e.into_inner());
+        known.get_or_insert_default().insert(f as usize, Arc::new(info));
         Ok(f)
+    }
+
+    /// Parameter list of kernel `name`.
+    pub fn signature(&self, name: &str) -> Result<Signature> {
+        self.signatures.get(name).copied().ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: format!("no kernel '{name}' in module '{}'", self.name),
+        })
     }
 
     /// Raw module handle.
@@ -79,15 +141,7 @@ impl Drop for Module {
 
 // ── Function cache ──────────────────────────────────────────────────────────
 
-/// One cached handle, keyed by the addresses of the two name literals.
-#[derive(Clone, Copy)]
-struct FuncSlot {
-    module: &'static str,
-    kernel: &'static str,
-    func: ffi::hipFunction_t,
-}
-
-/// Cache of kernel function handles keyed by the ADDRESS of the `'static`
+/// Cache of kernels (handle and parameter list) keyed by the ADDRESS of the `'static`
 /// module and kernel names, not by their contents.
 ///
 /// Call sites pass string literals, so a steady-state lookup is one
@@ -96,7 +150,7 @@ struct FuncSlot {
 /// (both hold the same handle), which is harmless.
 pub struct FuncCache {
     /// Open-addressing table, length is a power of two, at most half full.
-    slots: Vec<Option<FuncSlot>>,
+    slots: Vec<Option<Kernel<'static>>>,
     len: usize,
 }
 
@@ -118,37 +172,37 @@ impl FuncCache {
         (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & mask
     }
 
-    /// Cached handle of `module::kernel`, if [`insert`](Self::insert)ed before.
+    /// Cached entry of `module::kernel`, if [`insert`](Self::insert)ed before.
     #[inline]
-    pub fn get(&self, module: &'static str, kernel: &'static str) -> Option<ffi::hipFunction_t> {
+    pub fn get(&self, module: &'static str, kernel: &'static str) -> Option<Kernel<'static>> {
         let mask = self.slots.len() - 1;
         let mut i = Self::start(module, kernel, mask);
         while let Some(s) = &self.slots[i] {
             // Fat-pointer equality: address AND length (literals can overlap).
-            if ptr::eq(s.kernel, kernel) && ptr::eq(s.module, module) {
-                return Some(s.func);
+            if ptr::eq(s.name, kernel) && ptr::eq(s.module, module) {
+                return Some(*s);
             }
             i = (i + 1) & mask;
         }
         None
     }
 
-    /// Store a handle. Grows the table when it gets half full.
-    pub fn insert(&mut self, module: &'static str, kernel: &'static str, func: ffi::hipFunction_t) {
+    /// Store a kernel. Grows the table when it gets half full.
+    pub fn insert(&mut self, kernel: Kernel<'static>) {
         if (self.len + 1) * 2 > self.slots.len() {
             let bigger = vec![None; self.slots.len() * 2];
             let old = std::mem::replace(&mut self.slots, bigger);
             self.len = 0;
             for s in old.into_iter().flatten() {
-                self.insert(s.module, s.kernel, s.func);
+                self.insert(s);
             }
         }
         let mask = self.slots.len() - 1;
-        let mut i = Self::start(module, kernel, mask);
+        let mut i = Self::start(kernel.module, kernel.name, mask);
         while self.slots[i].is_some() {
             i = (i + 1) & mask;
         }
-        self.slots[i] = Some(FuncSlot { module, kernel, func });
+        self.slots[i] = Some(kernel);
         self.len += 1;
     }
 }
@@ -192,12 +246,23 @@ pub fn set_grid_device(device_id: i32) -> u32 {
 
 // ── Args ────────────────────────────────────────────────────────────────────
 
+/// Most arguments one kernel can take. Loading a module with a kernel that has
+/// more fails, so raising this is the only thing a larger kernel needs.
+pub const MAX_ARGS: usize = 24;
+
 /// Kernel argument pack: each value occupies an 8-byte slot. The HIP module
 /// launch API reads through a pointer-to-pointer indirection, so each slot is
 /// passed by address at launch time.
+///
+/// The pack remembers which arguments are pointers and which are 4-byte
+/// values; a launch compares that with the parameter list of the kernel.
 pub struct Args {
-    vals: [u64; 16],
+    vals: [u64; MAX_ARGS],
     n: usize,
+    /// Bit `i`: argument `i` is a device pointer.
+    pointers: u32,
+    /// Bit `i`: argument `i` is a 4-byte value.
+    words: u32,
 }
 
 impl Default for Args {
@@ -210,48 +275,83 @@ impl Args {
     /// Create an empty argument list.
     pub fn new() -> Self {
         Self {
-            vals: [0; 16],
+            vals: [0; MAX_ARGS],
             n: 0,
+            pointers: 0,
+            words: 0,
         }
     }
 
-    /// Push a raw `u64` value (builder pattern).
+    /// Push a raw 8-byte slot (builder pattern). Its kind is not checked at
+    /// launch: prefer the typed methods.
     pub fn push(mut self, v: u64) -> Self {
-        assert!(self.n < 16, "too many kernel args (max 16)");
+        assert!(self.n < MAX_ARGS, "too many kernel args (max {MAX_ARGS})");
         self.vals[self.n] = v;
         self.n += 1;
         self
     }
 
+    fn push_pointer(mut self, v: u64) -> Self {
+        self.pointers |= 1 << self.n;
+        self.push(v)
+    }
+
+    fn push_word(mut self, v: u32) -> Self {
+        self.words |= 1 << self.n;
+        self.push(v as u64)
+    }
+
     /// Push a device pointer argument.
     pub fn ptr<T>(self, p: *const T) -> Self {
-        self.push(p as usize as u64)
+        self.push_pointer(p as usize as u64)
     }
 
     /// Push a mutable device pointer argument.
     pub fn ptr_mut<T>(self, p: *mut T) -> Self {
-        self.push(p as usize as u64)
+        self.push_pointer(p as usize as u64)
     }
 
     /// Push an `i32` scalar (stored in the low 4 bytes, little-endian).
     pub fn i32(self, v: i32) -> Self {
-        self.push(v as u32 as u64)
+        self.push_word(v as u32)
     }
 
     /// Push a `u32` scalar.
     pub fn u32(self, v: u32) -> Self {
-        self.push(v as u64)
+        self.push_word(v)
     }
 
     /// Push an `f32` scalar (bit-cast to the low 4 bytes).
     pub fn f32(self, v: f32) -> Self {
-        self.push(v.to_bits() as u64)
+        self.push_word(v.to_bits())
     }
 
     /// Push a `usize` value as an `i32` kernel argument (panics if it overflows).
     pub fn dim(self, v: usize) -> Self {
         let v = i32::try_from(v).expect("dimension does not fit in i32");
-        self.push(v as u32 as u64)
+        self.push_word(v as u32)
+    }
+
+    /// True when count and kinds agree with the parameter list `s`. An
+    /// argument pushed raw agrees with any parameter.
+    #[inline]
+    fn matches(&self, s: &Signature) -> bool {
+        self.n == s.count as usize && self.pointers & !s.pointers == 0 && self.words & !s.words == 0
+    }
+
+    /// Error for arguments that do not match `kernel`.
+    #[cold]
+    fn mismatch(&self, kernel: &Kernel) -> HipError {
+        let given = Signature { count: self.n as u32, pointers: self.pointers, words: self.words };
+        HipError::Hip {
+            code: -1,
+            msg: format!(
+                "kernel '{}::{}' takes {} arguments [{}], given {} [{}] (p pointer, w 4-byte value); not launched",
+                kernel.module, kernel.name,
+                kernel.signature.count, kernel.signature.describe(),
+                given.count, given.describe(),
+            ),
+        }
     }
 
     /// Number of arguments pushed so far.
@@ -269,9 +369,12 @@ impl Args {
 
 /// Launch a kernel with explicit grid and block dimensions.
 ///
+/// Returns an error, without launching, when `args` differs from the kernel's
+/// parameter list in count or kind (pointer or 4-byte value).
+///
 /// # Safety
-/// - `func` must be a valid function handle from a loaded module.
-/// - `args` must contain the correct argument types in the correct order.
+/// - `func` must come from [`Module::get_function`] of a module still loaded.
+/// - `args` must contain the correct values in the correct order.
 /// - Device pointers in the arguments must be valid.
 pub unsafe fn launch(
     func: ffi::hipFunction_t,
@@ -281,10 +384,31 @@ pub unsafe fn launch(
     stream: ffi::hipStream_t,
     args: &mut Args,
 ) -> Result<()> {
+    let k = known_function(func)?;
+    let kernel = Kernel { module: &k.module, name: &k.name, func, signature: k.signature };
+    unsafe { launch_kernel(&kernel, grid, block, shared_mem, stream, args) }
+}
+
+/// [`launch`] for a kernel whose parameter list is at hand.
+///
+/// # Safety
+/// Same requirements as [`launch`].
+pub unsafe fn launch_kernel(
+    kernel: &Kernel,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    shared_mem: u32,
+    stream: ffi::hipStream_t,
+    args: &mut Args,
+) -> Result<()> {
+    if !args.matches(&kernel.signature) {
+        return Err(args.mismatch(kernel));
+    }
+    let func = kernel.func;
     unsafe {
         LAUNCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n = args.n;
-        let mut ptrs: [*mut c_void; 16] = [ptr::null_mut(); 16];
+        let mut ptrs: [*mut c_void; MAX_ARGS] = [ptr::null_mut(); MAX_ARGS];
         for i in 0..n {
             ptrs[i] = &mut args.vals[i] as *mut u64 as *mut c_void;
         }
@@ -309,6 +433,13 @@ pub unsafe fn launch(
     }
 }
 
+/// Blocks of a 1-D grid-stride launch over `n` items, capped at
+/// [`max_grid_blocks`].
+#[inline]
+pub fn grid_1d(n: usize, block: u32) -> u32 {
+    n.div_ceil(block as usize).clamp(1, max_grid_blocks() as usize) as u32
+}
+
 /// Convenience: 1-D grid-stride launch over `n` items with a fixed block size.
 ///
 /// The grid is capped at [`max_grid_blocks`]; the grid-stride loop in the
@@ -324,13 +455,24 @@ pub unsafe fn launch_1d(
     stream: ffi::hipStream_t,
     args: &mut Args,
 ) -> Result<()> {
-    let grid_x = n.div_ceil(block as usize).clamp(1, max_grid_blocks() as usize) as u32;
-    unsafe { launch(func, (grid_x, 1, 1), (block, 1, 1), shared_mem, stream, args) }
+    unsafe { launch(func, (grid_1d(n, block), 1, 1), (block, 1, 1), shared_mem, stream, args) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_are_compared_by_count_and_kind() {
+        // Parameters: pointer, 4-byte value, 8-byte value.
+        let s = Signature { count: 3, pointers: 0b001, words: 0b010 };
+        let p = ptr::null::<f32>();
+        assert!(Args::new().ptr(p).i32(1).push(1).matches(&s));
+        assert!(!Args::new().ptr(p).i32(1).matches(&s), "one missing");
+        assert!(!Args::new().ptr(p).ptr(p).i32(1).push(1).matches(&s), "first pointer pushed twice");
+        assert!(!Args::new().i32(1).ptr(p).push(1).matches(&s), "swapped kinds");
+        assert!(!Args::new().ptr(p).i32(1).i32(1).matches(&s), "4 bytes for an 8-byte parameter");
+    }
 
     #[test]
     fn func_cache_finds_every_entry_after_growth() {
@@ -340,10 +482,11 @@ mod tests {
         let mut cache = FuncCache::new();
         for (i, &n) in names.iter().enumerate() {
             assert!(cache.get("module", n).is_none());
-            cache.insert("module", n, (i + 1) as ffi::hipFunction_t);
+            let func = (i + 1) as ffi::hipFunction_t;
+            cache.insert(Kernel { module: "module", name: n, func, signature: Signature::default() });
         }
         for (i, &n) in names.iter().enumerate() {
-            assert_eq!(cache.get("module", n), Some((i + 1) as ffi::hipFunction_t));
+            assert_eq!(cache.get("module", n).unwrap().func, (i + 1) as ffi::hipFunction_t);
         }
         // Same start address, different length: a different name.
         assert!(cache.get("module", &names[10][..8]).is_none());
