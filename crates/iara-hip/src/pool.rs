@@ -129,13 +129,10 @@ impl VramPool {
             });
         }
 
-        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        unsafe {
-            crate::error::hip_check(ffi::hipMalloc(&mut ptr, capacity_bytes))?;
-        }
+        let ptr = unsafe { crate::memory::hip_malloc::<u8>(capacity_bytes)? };
 
         Ok(Self {
-            base: ptr as *mut u8,
+            base: ptr,
             capacity: capacity_bytes,
             pin_top: AtomicUsize::new(0),
             temp_top: AtomicUsize::new(capacity_bytes),
@@ -160,13 +157,10 @@ impl VramPool {
             });
         }
 
-        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        unsafe {
-            crate::error::hip_check(ffi::hipMalloc(&mut ptr, bytes))?;
-        }
+        let ptr = unsafe { crate::memory::hip_malloc::<u8>(bytes)? };
 
         Ok(Self {
-            base: ptr as *mut u8,
+            base: ptr,
             capacity: bytes,
             pin_top: AtomicUsize::new(0),
             temp_top: AtomicUsize::new(bytes),

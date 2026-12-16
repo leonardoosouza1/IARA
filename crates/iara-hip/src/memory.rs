@@ -9,9 +9,13 @@ use std::ptr;
 
 /// Allocate `n` elements of type `T` on the device. Returns a raw pointer.
 ///
+/// The first call of the process also sets the wait mode
+/// ([`WaitMode::from_env`](crate::device::WaitMode::from_env)).
+///
 /// # Safety
 /// Caller must free the pointer with [`hip_free`] when done.
 pub unsafe fn hip_malloc<T>(n: usize) -> Result<*mut T> {
+    crate::device::ensure_wait_mode()?;
     unsafe {
         let mut ptr: *mut c_void = ptr::null_mut();
         hip_check(ffi::hipMalloc(&mut ptr, n * std::mem::size_of::<T>()))?;

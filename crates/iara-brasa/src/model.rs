@@ -690,6 +690,32 @@ impl BrasaModel {
         unsafe { gpu.copy_h2d(&sin_cache, self.rope_sin_dev).expect("H2D rope sin"); }
     }
 
+    /// Allocate what [`forward_gpu`](Self::forward_gpu) needs for inputs of up
+    /// to `seq_len` bytes, so that no later call allocates or frees.
+    pub fn reserve_forward(&mut self, seq_len: usize, gpu: &mut GpuContext) {
+        if self.scratch.as_ref().is_none_or(|s| s.seq_len < seq_len) {
+            self.scratch = Some(BrasaScratch::alloc(&self.config, seq_len));
+        }
+        self.reserve_host_io(seq_len, gpu);
+    }
+
+    /// Grow the device buffers that receive host input and target bytes.
+    fn reserve_host_io(&mut self, seq_len: usize, gpu: &mut GpuContext) {
+        if seq_len <= self.host_io_cap {
+            return;
+        }
+        if !self.host_input_dev.is_null() {
+            // SAFETY: allocated below by an earlier call, replaced right after.
+            unsafe {
+                gpu.free(self.host_input_dev).expect("free input_dev");
+                gpu.free(self.host_target_dev).expect("free target_dev");
+            }
+        }
+        self.host_input_dev = gpu.alloc_bytes(seq_len).expect("alloc input_dev");
+        self.host_target_dev = gpu.alloc_bytes(seq_len).expect("alloc target_dev");
+        self.host_io_cap = seq_len;
+    }
+
     /// Run the full GPU forward pass: bytes -> logits.
     ///
     /// Returns the logits as a flat `Vec<f32>` of shape `[seq_len, 256]`.
@@ -702,33 +728,21 @@ impl BrasaModel {
     /// 4. Final RMSNorm -> head linear -> logits over 256 bytes.
     /// 5. D2H and return.
     ///
-    /// Scratch buffers are allocated lazily and cached for reuse.
+    /// Buffers grow to the longest input seen. A caller whose input grows step
+    /// by step reserves the final length first
+    /// ([`reserve_forward`](Self::reserve_forward)).
     pub fn forward_gpu(
         &mut self,
         input_bytes: &[u8],
         gpu: &mut GpuContext,
     ) -> Vec<f32> {
         let seq_len = input_bytes.len();
-
-        // Lazily allocate scratch buffers.
-        let need_alloc = match &self.scratch {
-            Some(s) => s.seq_len < seq_len,
-            None => true,
-        };
-        if need_alloc {
-            self.scratch = Some(BrasaScratch::alloc(&self.config, seq_len));
-        }
+        self.reserve_forward(seq_len, gpu);
+        unsafe { gpu.copy_h2d_bytes(input_bytes, self.host_input_dev).expect("H2D input"); }
         let scratch = self.scratch.as_ref().unwrap();
 
         // ── 1. ByteEmbed: bytes -> d_model hidden state ─────────────
-        self.embed.forward_gpu(
-            input_bytes,
-            scratch.raw_embed.view(),
-            scratch.proj_scratch.view(),
-            scratch.embed_out.view(),
-            seq_len,
-            gpu,
-        );
+        self.embed.forward_gpu_dev(self.host_input_dev, scratch.embed_out.view(), seq_len, gpu);
 
         // ── 2. ConvNgram: local byte patterns (embed_out -> x) ──────
         self.conv.forward_gpu(
@@ -817,6 +831,20 @@ impl BrasaModel {
         }
     }
 
+    /// Load every weight found in a checkpoint. Returns the names of the
+    /// tensors that the file does not have.
+    pub fn load_weights(&mut self, path: &std::path::Path, gpu: &mut GpuContext) -> Result<Vec<String>, String> {
+        let ckpt = iara_ckpt::SafetensorsFile::open(path).map_err(|e| format!("cannot open checkpoint: {e}"))?;
+        let mut missing = Vec::new();
+        for p in self.params() {
+            let (name, len) = (p.name(), p.len());
+            let Ok(raw) = ckpt.tensor_data(name) else { missing.push(name.to_string()); continue };
+            if raw.len() != len * 4 { return Err(format!("{name}: {} bytes in the file, {} expected", raw.len(), len * 4)); }
+            unsafe { gpu.copy_h2d_bytes(raw, GpuPtr(p.weight().ptr() as *mut c_void)).map_err(|e| format!("H2D {name}: {e}"))?; }
+        }
+        Ok(missing)
+    }
+
     /// Initialize the Adam step counter on GPU.
     /// Get (or lazily allocate) the batch loss accumulator on GPU.
     pub fn loss_accum_dev(&mut self, gpu: &mut GpuContext) -> GpuPtr {
@@ -859,17 +887,7 @@ impl BrasaModel {
         gpu: &mut GpuContext,
     ) -> f64 {
         let seq_len = input_bytes.len();
-        if seq_len > self.host_io_cap {
-            unsafe {
-                if !self.host_input_dev.is_null() {
-                    iara_hip::ffi::hipFree(self.host_input_dev.0);
-                    iara_hip::ffi::hipFree(self.host_target_dev.0);
-                }
-            }
-            self.host_input_dev = gpu.alloc_bytes(seq_len).expect("alloc input_dev");
-            self.host_target_dev = gpu.alloc_bytes(seq_len).expect("alloc target_dev");
-            self.host_io_cap = seq_len;
-        }
+        self.reserve_host_io(seq_len, gpu);
         unsafe {
             gpu.copy_h2d_bytes(input_bytes, self.host_input_dev).expect("H2D input");
             gpu.copy_h2d_bytes(target_bytes, self.host_target_dev).expect("H2D target");
@@ -1015,7 +1033,7 @@ impl BrasaModel {
         {
             let scratch = self.scratch.as_ref().unwrap();
             // ── 1. ByteEmbed (fully GPU — uses fused kernel) ────────
-            self.embed.forward_gpu_dev(&[], input_dev, scratch.embed_out.view(), seq_len, gpu);
+            self.embed.forward_gpu_dev(input_dev, scratch.embed_out.view(), seq_len, gpu);
             // ── 2. ConvNgram: embed_out -> x ────────────────────────
             self.conv.forward_gpu(
                 scratch.embed_out.view(),
@@ -1567,6 +1585,11 @@ impl SimpleRng {
         self.s[2] ^= t;
         self.s[3] = self.s[3].rotate_left(45);
         result
+    }
+
+    /// Uniform f64 in `[0, 1)`, in steps of 2^-53.
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
     /// Uniform f32 in `[lo, hi)`.

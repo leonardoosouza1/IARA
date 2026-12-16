@@ -1,10 +1,12 @@
 //! `iara brasa` subcommand implementations.
 
+use std::io::Write;
 use std::time::Instant;
 
 use crate::args::{BrasaArgs, BrasaTrainArgs, BrasaGenerateArgs, BrasaBenchArgs, BrasaInfoArgs};
 use iara_brasa::config::BrasaConfig;
-use iara_brasa::model::BrasaModel;
+use iara_brasa::generate::{draw, Generator};
+use iara_brasa::model::{BrasaModel, SimpleRng};
 
 /// Dispatch a BRASA subcommand.
 pub fn run(args: &BrasaArgs) {
@@ -286,11 +288,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
         BrasaConfig::tiny()
     };
 
-    let mut model = BrasaModel::new(model_config.clone());
-    println!("{}", model.summary());
-    println!();
-
-    // Initialize GPU.
+    // Before the model: its tensors are the first GPU work of the process.
     let mut gpu = iara_hip::dispatch::GpuContext::new(
         0,
         iara_kernels::MODULES,
@@ -300,121 +298,57 @@ fn run_generate(args: &BrasaGenerateArgs) {
         std::process::exit(1);
     });
 
+    let mut model = BrasaModel::new(model_config.clone());
+    println!("{}", model.summary());
+    println!();
+
     // Initialize model.
     model.init_weights(42, &mut gpu);
     model.init_rope_cache(10000.0, &mut gpu);
     gpu.synchronize().expect("GPU sync after init");
 
-    // Load checkpoint weights.
     println!("loading checkpoint: {}", args.checkpoint);
-    let ckpt = iara_ckpt::SafetensorsFile::open(std::path::Path::new(&args.checkpoint))
-        .unwrap_or_else(|e| {
-            eprintln!("error: cannot open checkpoint '{}': {e}", args.checkpoint);
+    match model.load_weights(std::path::Path::new(&args.checkpoint), &mut gpu) {
+        Ok(missing) if missing.is_empty() => {}
+        // Anything left at its random initial value would only produce noise.
+        Ok(missing) => {
+            eprintln!("error: {} tensors of this configuration are not in the checkpoint (first: {}); check --preset",
+                missing.len(), missing[0]);
             std::process::exit(1);
-        });
-
-    let mut loaded = 0usize;
-    for p in model.params_mut() {
-        let name = p.name().to_string();
-        match ckpt.tensor_data(&name) {
-            Ok(raw_bytes) => {
-                // Convert raw bytes to f32 slice.
-                let n_floats = raw_bytes.len() / 4;
-                let data: Vec<f32> = (0..n_floats)
-                    .map(|i| {
-                        let b = [raw_bytes[i*4], raw_bytes[i*4+1], raw_bytes[i*4+2], raw_bytes[i*4+3]];
-                        f32::from_le_bytes(b)
-                    })
-                    .collect();
-                unsafe {
-                    gpu.copy_h2d(
-                        &data,
-                        iara_hip::dispatch::GpuPtr(p.weight().ptr() as *mut std::ffi::c_void),
-                    ).expect("H2D checkpoint weight");
-                }
-                loaded += 1;
-            }
-            Err(_) => {
-                // Tensor not in checkpoint, keep initialized weights.
-            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
         }
     }
-    println!("loaded {loaded} tensors from checkpoint");
     println!();
 
-    // Build prompt bytes.
-    let mut context: Vec<u8> = args.prompt.as_bytes().to_vec();
-    let max_seq = model_config.max_seq_len;
-    let temp = args.temperature;
-
-    println!("prompt: {:?} ({} bytes)", args.prompt, context.len());
-    println!("generating {} bytes at temperature {:.2}...", args.max_bytes, temp);
+    println!("prompt: {:?} ({} bytes)", args.prompt, args.prompt.len());
+    println!("generating {} bytes at temperature {:.2}, seed {}...", args.max_bytes, args.temperature, args.seed);
     println!();
     print!("{}", args.prompt);
 
-    // Simple RNG for sampling.
-    let mut rng_state: u64 = 0xdeadbeef12345678;
-    let rng_next = |state: &mut u64| -> f32 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((*state >> 33) as f32) / (u32::MAX as f32)
-    };
+    // An empty prompt continues a line break.
+    let mut text = if args.prompt.is_empty() { vec![b'\n'] } else { args.prompt.as_bytes().to_vec() };
+    let mut rng = SimpleRng::new(args.seed);
+    let mut generator = Generator::new(&mut model, &mut gpu);
+    let mut out = std::io::stdout().lock();
 
-    // Autoregressive generation loop.
     let start = Instant::now();
     for _ in 0..args.max_bytes {
-        // Use at most the last max_seq bytes as context.
-        let ctx_start = if context.len() > max_seq { context.len() - max_seq } else { 0 };
-        let ctx = &context[ctx_start..];
-
-        // Forward pass: get logits for the last position.
-        let logits = model.forward_gpu(ctx, &mut gpu);
-        let last_pos = ctx.len() - 1;
-        let logit_offset = last_pos * 256;
-        let last_logits = &logits[logit_offset..logit_offset + 256];
-
-        // Apply temperature and softmax.
-        let max_logit = last_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<f32> = last_logits.iter()
-            .map(|&x| ((x - max_logit) / temp).exp())
-            .collect();
-        let sum: f32 = probs.iter().sum();
-        for p in &mut probs {
-            *p /= sum;
-        }
-
-        // Sample from the distribution.
-        let r = rng_next(&mut rng_state);
-        let mut cumsum = 0.0f32;
-        let mut sampled_byte = 0u8;
-        for (i, &p) in probs.iter().enumerate() {
-            cumsum += p;
-            if cumsum >= r {
-                sampled_byte = i as u8;
-                break;
-            }
-        }
-
-        // Output the byte.
-        if sampled_byte.is_ascii() && !sampled_byte.is_ascii_control() {
-            print!("{}", sampled_byte as char);
-        } else if sampled_byte == b'\n' || sampled_byte == b'\t' {
-            print!("{}", sampled_byte as char);
-        } else {
-            // Multi-byte UTF-8 or non-printable: output raw.
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(&[sampled_byte]);
-        }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-
-        context.push(sampled_byte);
+        let byte = draw(generator.next_logits(&mut model, &text, &mut gpu), args.temperature as f64, &mut rng);
+        // Raw bytes: a UTF-8 character may span several of them.
+        let _ = out.write_all(&[byte]);
+        let _ = out.flush();
+        text.push(byte);
     }
+    let elapsed = start.elapsed().as_secs_f64();
+    drop(out);
+    generator.free(&mut gpu);
 
-    let elapsed = start.elapsed();
     println!();
     println!();
-    println!("generated {} bytes in {:.2}s ({:.1} bytes/s)",
-        args.max_bytes, elapsed.as_secs_f64(),
-        args.max_bytes as f64 / elapsed.as_secs_f64());
+    println!("generated {} bytes in {elapsed:.2}s ({:.1} bytes/s)", args.max_bytes, args.max_bytes as f64 / elapsed);
 }
 
 // ── Bench ────────────────────────────────────────────────────────────────────

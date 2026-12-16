@@ -1,0 +1,150 @@
+//! Autoregressive generation: one byte per forward pass, fixed buffers.
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+
+use crate::batched::{batched_supported, BatchInput};
+use crate::config::BrasaConfig;
+use crate::model::{BrasaModel, SimpleRng};
+
+/// Sequence lengths are rounded up to this many positions, so a growing text
+/// uses few distinct launch sizes. Positions past the text do not influence
+/// the ones before them.
+const LENGTH_STEP: usize = 128;
+
+/// Next-byte logits for a growing text.
+///
+/// All device memory is allocated by [`new`](Self::new) for the model's full
+/// context; [`next_logits`](Self::next_logits) neither allocates nor frees.
+pub struct Generator {
+    /// Device copy of the context window.
+    input: GpuPtr,
+    /// Host copy of the context window, padded to `max_seq_len`.
+    window: Vec<u8>,
+    logits: Vec<f32>,
+    batched: bool,
+}
+
+impl Generator {
+    /// Allocate the buffers for `model`. Release them with [`free`](Self::free).
+    pub fn new(model: &mut BrasaModel, gpu: &mut GpuContext) -> Self {
+        let max_seq = model.config.max_seq_len;
+        let batched = batched_supported(&model.config);
+        if batched {
+            model.ensure_batch(1, max_seq, 1, gpu);
+        } else {
+            model.reserve_forward(max_seq, gpu);
+        }
+        Self {
+            input: gpu.alloc_bytes(max_seq).expect("alloc generation window"),
+            window: vec![b' '; max_seq],
+            logits: vec![0.0; BrasaConfig::VOCAB_SIZE],
+            batched,
+        }
+    }
+
+    /// Logits of the byte that follows `text` (its last `max_seq_len` bytes
+    /// are the context). `text` must not be empty.
+    pub fn next_logits(&mut self, model: &mut BrasaModel, text: &[u8], gpu: &mut GpuContext) -> &[f32] {
+        let max_seq = self.window.len();
+        let context = &text[text.len().saturating_sub(max_seq)..];
+        let len = context.len();
+        assert!(len > 0, "generation needs at least one byte of context");
+        if self.batched {
+            self.window[..len].copy_from_slice(context);
+            // SAFETY: `input` holds `max_seq` bytes.
+            unsafe { gpu.copy_h2d_bytes(&self.window, self.input).expect("H2D generation window"); }
+            let seq_len = len.next_multiple_of(LENGTH_STEP).min(max_seq);
+            // The forward also computes a loss; it is not read, so any valid
+            // target will do.
+            model.forward_eval(&BatchInput { input: self.input, target: self.input, stride: max_seq, batch: 1, seq_len }, gpu);
+            model.logits_row(len - 1, &mut self.logits, gpu);
+        } else {
+            let all = model.forward_gpu(context, gpu);
+            self.logits.copy_from_slice(&all[(len - 1) * BrasaConfig::VOCAB_SIZE..]);
+        }
+        &self.logits
+    }
+
+    /// Release the device window.
+    pub fn free(self, gpu: &mut GpuContext) {
+        // SAFETY: allocated in `new`, freed once (`self` is consumed).
+        unsafe { gpu.free(self.input).expect("free generation window"); }
+    }
+}
+
+/// One byte drawn from `softmax(logits / temperature)`; the most likely byte
+/// when `temperature` is not positive.
+pub fn draw(logits: &[f32], temperature: f64, rng: &mut SimpleRng) -> u8 {
+    let (top, max) = logits.iter().copied().enumerate()
+        .fold((0, f32::NEG_INFINITY), |best, (i, x)| if x > best.1 { (i, x) } else { best });
+    if temperature <= 0.0 {
+        return top as u8;
+    }
+    let weight = |x: f32| ((x - max) as f64 / temperature).exp();
+    let mut u = rng.next_f64() * logits.iter().map(|&x| weight(x)).sum::<f64>();
+    for (byte, &x) in logits.iter().enumerate() {
+        u -= weight(x);
+        if u < 0.0 {
+            return byte as u8;
+        }
+    }
+    // Rounding left a sliver of `u`.
+    top as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_covers_the_unit_interval() {
+        let mut rng = SimpleRng::new(1);
+        let n = 100_000;
+        let mut tenths = [0usize; 10];
+        for _ in 0..n {
+            let u = rng.next_f64();
+            assert!((0.0..1.0).contains(&u), "{u} outside [0, 1)");
+            tenths[(u * 10.0) as usize] += 1;
+        }
+        // Expected 10000 per tenth, standard deviation 95.
+        for (i, &c) in tenths.iter().enumerate() {
+            assert!((9_500..=10_500).contains(&c), "tenth {i}: {c} of {n} draws");
+        }
+    }
+
+    #[test]
+    fn draw_reproduces_a_known_distribution() {
+        // Mass on both ends of the byte range: a generator that never passes
+        // 0.5 cannot reach the second half.
+        let mut p = [0.0f64; 256];
+        for (byte, q) in [(b' ', 0.30), (b'a', 0.15), (b'e', 0.05), (b't', 0.25), (0xC3, 0.20), (0xFF, 0.05)] {
+            p[byte as usize] = q;
+        }
+        for temperature in [1.0, 0.6] {
+            let logits: Vec<f32> = p.iter().map(|q| q.ln() as f32).collect();
+            let z: f64 = p.iter().map(|q| q.powf(1.0 / temperature)).sum();
+            let n = 100_000;
+            let mut rng = SimpleRng::new(7);
+            let mut count = [0usize; 256];
+            for _ in 0..n {
+                count[draw(&logits, temperature, &mut rng) as usize] += 1;
+            }
+            for (byte, (&c, q)) in count.iter().zip(&p).enumerate() {
+                let want = q.powf(1.0 / temperature) / z;
+                let sd = (want * (1.0 - want) / n as f64).sqrt();
+                let got = c as f64 / n as f64;
+                assert!((got - want).abs() <= 5.0 * sd, "T {temperature}, byte {byte}: {got:.4}, expected {want:.4}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_temperature_is_greedy_and_seeds_repeat() {
+        let mut logits = vec![0.0f32; 256];
+        logits[200] = 1.0;
+        assert_eq!(draw(&logits, 0.0, &mut SimpleRng::new(3)), 200);
+        let text = |seed| { let mut r = SimpleRng::new(seed); (0..64).map(|_| draw(&logits, 0.8, &mut r)).collect::<Vec<_>>() };
+        assert_eq!(text(5), text(5));
+        assert_ne!(text(5), text(6));
+    }
+}

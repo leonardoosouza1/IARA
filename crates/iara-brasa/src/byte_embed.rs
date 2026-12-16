@@ -113,59 +113,16 @@ impl ByteEmbed {
         ]
     }
 
-    /// GPU forward pass: bytes -> bit-aware embedding -> project to d_model.
-    ///
-    /// **Fully GPU-resident:** a fused kernel does lookup + bit features +
-    /// projection + positional add in one pass. The only host→device transfer
-    /// is the input bytes themselves (tiny: seq_len u8).
-    ///
-    /// # Arguments
-    ///
-    /// - `input_bytes`: raw UTF-8 bytes to embed.
-    /// - `_scratch_raw`: unused (kept for API compat).
-    /// - `_scratch_proj`: unused (kept for API compat).
-    /// - `output`: `[seq_len, d_model]` final output.
-    /// - `seq_len`: number of bytes in the input.
-    /// - `gpu`: GPU context for dispatch.
-    /// - `bytes_dev`: pre-uploaded bytes on GPU (if not null, skips H2D).
-    pub fn forward_gpu(
-        &self,
-        input_bytes: &[u8],
-        _scratch_raw: TensorView<'_>,
-        _scratch_proj: TensorView<'_>,
-        output: TensorView<'_>,
-        seq_len: usize,
-        gpu: &mut GpuContext,
-    ) {
-        self.forward_gpu_dev(input_bytes, GpuPtr::null(), output, seq_len, gpu);
-    }
-
-    /// GPU forward pass with optional pre-uploaded bytes.
-    ///
-    /// If `bytes_dev` is non-null, uses it directly (no H2D).
-    /// Otherwise uploads `input_bytes` from host.
+    /// GPU forward pass over `seq_len` bytes already on the device:
+    /// `bytes_dev` -> `output` `[seq_len, d_model]`.
     pub fn forward_gpu_dev(
         &self,
-        input_bytes: &[u8],
         bytes_dev: GpuPtr,
         output: TensorView<'_>,
         seq_len: usize,
         gpu: &mut GpuContext,
     ) {
         let raw_dim = self.byte_embed_dim + BrasaConfig::BIT_FEATURES;
-
-        // Upload bytes if not already on GPU.
-        let dev_bytes = if bytes_dev.is_null() {
-            let ptr = gpu.alloc_bytes(seq_len)
-                .expect("ByteEmbed: alloc bytes");
-            unsafe {
-                gpu.copy_h2d_bytes(input_bytes, ptr)
-                    .expect("ByteEmbed: H2D bytes");
-            }
-            ptr
-        } else {
-            bytes_dev
-        };
 
         let embed_ptr = GpuPtr(self.embed_table.weight().ptr() as *mut c_void);
         let proj_ptr = GpuPtr(self.proj.weight.weight().ptr() as *mut c_void);
@@ -174,7 +131,7 @@ impl ByteEmbed {
 
         unsafe {
             gpu.byte_embed_fwd(
-                dev_bytes,
+                bytes_dev,
                 embed_ptr,
                 proj_ptr,
                 pos_ptr,
@@ -185,11 +142,6 @@ impl ByteEmbed {
                 self.d_model,
                 self.pos_embed.shape()[0], // max_seq_len
             ).expect("ByteEmbed: byte_embed_fwd kernel failed");
-        }
-
-        // Free temporary bytes buffer if we allocated it.
-        if bytes_dev.is_null() {
-            unsafe { iara_hip::ffi::hipFree(dev_bytes.0); }
         }
     }
 

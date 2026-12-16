@@ -886,6 +886,21 @@ impl BrasaModel {
         self.forward_impl(io, stress, true, gpu);
     }
 
+    /// Forward only, for measurements: per-sample loss sums stay on the device
+    /// (read them with [`sample_losses`](Self::sample_losses)).
+    pub fn forward_eval(&mut self, io: &BatchInput, gpu: &mut GpuContext) {
+        self.ensure_batch(io.batch, io.seq_len, 1, gpu);
+        let m = self.dims(io.batch, io.seq_len, gpu);
+        self.prepare_front(&m, false, gpu);
+        self.forward_body(&m, io, &StressArgs::OFF, false, gpu);
+    }
+
+    /// Logits `[256]` of row `n = b * T + t` of the last forward (one D2H).
+    pub fn logits_row(&self, n: usize, out: &mut [f32], gpu: &mut GpuContext) {
+        let v = BrasaConfig::VOCAB_SIZE;
+        unsafe { gpu.copy_d2h(off(tp(&self.bs().logits), n * v), &mut out[..v]).expect("D2H logits row"); }
+    }
+
     /// Sum over `n_windows` consecutive samples of the mean loss per sample,
     /// forward only, in batches of at most `batch`. One scalar D2H.
     pub fn eval_batches(&mut self, input: GpuPtr, target: GpuPtr, stride: usize, seq_len: usize,

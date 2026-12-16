@@ -2,6 +2,7 @@
 
 use crate::error::{hip_check, Result};
 use crate::ffi;
+use std::sync::OnceLock;
 
 /// Number of HIP-visible devices.
 pub fn device_count() -> Result<i32> {
@@ -99,13 +100,39 @@ impl WaitMode {
     }
 }
 
+/// Set once a wait mode has been applied.
+static WAIT_MODE_SET: OnceLock<()> = OnceLock::new();
+
 /// Set the wait mode of the current device (see [`set_device`]).
+///
+/// Must come before the first GPU work of the process: see
+/// [`ensure_wait_mode`].
 pub fn set_wait_mode(mode: WaitMode) -> Result<()> {
     let flags = match mode {
         WaitMode::Blocking => ffi::HIP_DEVICE_SCHEDULE_BLOCKING_SYNC,
         WaitMode::Spin => ffi::HIP_DEVICE_SCHEDULE_SPIN,
     };
-    unsafe { hip_check(ffi::hipSetDeviceFlags(flags)) }
+    unsafe { hip_check(ffi::hipSetDeviceFlags(flags))? };
+    let _ = WAIT_MODE_SET.set(());
+    Ok(())
+}
+
+/// Apply [`WaitMode::from_env`] unless a wait mode was already set. Every
+/// allocation goes through this, so the mode is in place before any GPU work.
+///
+/// The order matters. The runtime creates its queue, with a first pool of 64
+/// completion signals, at the first GPU work (a `hipMemset` is enough). In the
+/// default mode those signals are GPU-only. When blocking mode is set later, a
+/// wait registers a host callback on the next signal of the pool; on a
+/// GPU-only one the registration fails (`hsa_amd_signal_async_handler`:
+/// `HSA_STATUS_ERROR_INVALID_SIGNAL`), the runtime only logs it, and `hipFree`
+/// or `hipDeviceSynchronize` then sleeps forever. Measured on ROCm 7.2.1,
+/// RX 6750 XT; `AMD_LOG_LEVEL=1` prints the failed registration.
+pub(crate) fn ensure_wait_mode() -> Result<()> {
+    match WAIT_MODE_SET.get() {
+        Some(()) => Ok(()),
+        None => set_wait_mode(WaitMode::from_env()),
+    }
 }
 
 /// Let the HIP runtime's helper thread sleep as well. Call at program start,

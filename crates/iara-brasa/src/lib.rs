@@ -44,6 +44,7 @@ pub mod config;
 pub mod data;
 pub mod garimpo;
 pub mod gemm_plan;
+pub mod generate;
 pub mod precision;
 pub mod model;
 pub mod stress;

@@ -209,8 +209,10 @@ pub struct BrasaGenerateArgs {
     pub prompt: String,
     /// Number of bytes to generate (default: 200).
     pub max_bytes: usize,
-    /// Sampling temperature (default: 0.8).
+    /// Sampling temperature (default: 0.8; 0 takes the most likely byte).
     pub temperature: f32,
+    /// Sampling seed (default: 1).
+    pub seed: u64,
 }
 
 /// Arguments for `iara brasa bench`.
@@ -461,7 +463,8 @@ OPTIONS:
     --config <PATH>     JSON config file (overrides --preset)
     --prompt <TEXT>     Prompt text (default: empty)
     --max-bytes <N>     Bytes to generate (default: 200)
-    --temperature <V>   Sampling temperature (default: 0.8)
+    --temperature <V>   Sampling temperature (default: 0.8; 0 = most likely byte)
+    --seed <N>          Sampling seed (default: 1)
     --help              Show this help message
 
 EXAMPLES:
@@ -1160,6 +1163,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     let mut prompt = String::new();
     let mut max_bytes: usize = 200;
     let mut temperature: f32 = 0.8;
+    let mut seed: u64 = 1;
     let mut i = 0;
 
     while i < args.len() {
@@ -1218,6 +1222,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
                     process::exit(1);
                 });
             }
+            "--seed" => seed = take_val(args, &mut i, "--seed"),
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for brasa generate");
                 eprintln!();
@@ -1238,7 +1243,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     });
 
     Cli::Brasa(BrasaArgs::Generate(BrasaGenerateArgs {
-        checkpoint, preset, config, prompt, max_bytes, temperature,
+        checkpoint, preset, config, prompt, max_bytes, temperature, seed,
     }))
 }
 
