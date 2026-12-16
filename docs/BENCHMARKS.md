@@ -74,10 +74,11 @@ Batch size (8 against 64) and number of steps also differ between the two rows.
 | Model | Parameters | Seed 1 | Seed 2 | Seed 3 | Mean gain |
 |---|---|---|---|---|---|
 | Baseline transformer | 9.4 M | 1.890 | 1.898 | 1.884 | |
-| Same size increase in the MLP | 12.6 M | 1.881 | 1.891 | *pending* | |
+| Same trained size, wider MLP | 12.6 M | 1.881 | 1.891 | 1.883 | 0.006 |
 | Liquid layers + word-address dictionary | 12.6 M | **1.841** | **1.858** | **1.842** | 0.044 |
 
-On a second held-out file of 4 MB, scored by an independent reviewer, the mean gain is 0.057, in 16 of 16 pieces for every seed.
+On a second held-out file of 4 MB, scored by an independent reviewer, the mean gain is 0.057 (0.051 against the
+equal-size model), in 16 of 16 pieces for every seed.
 At seed 1, liquid layers alone give 0.038 with exactly the baseline's parameter count, so they
 carry most of the gain. The dictionary also keeps a 403 MB table of counts.
 
