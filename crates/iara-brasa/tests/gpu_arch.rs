@@ -14,7 +14,7 @@ use iara_brasa::gemm_plan::GemmPlan;
 use iara_brasa::generate::Generator;
 use iara_brasa::model::SimpleRng;
 use iara_brasa::precision::Precision;
-use iara_brasa::side::{fill, Finder};
+use iara_brasa::side::{fill, Finder, Layout, NO_BLOCK};
 use iara_brasa::{BrasaConfig, BrasaModel};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
@@ -327,8 +327,9 @@ fn sixteen_bit_gradients_agree_with_f32() {
         ("liquid", ArchConfig { liquid_parallel: 0b111, ..ArchConfig::default() }),
         ("two scales", two),
         ("all", ArchConfig { copier: Copier::On, liquid_parallel: 0b111, ..two }),
+        ("three scales", ArchConfig { coarse: 2, phrase_blocks: 1, ..two }),
     ] {
-        let cfg = BrasaConfig { d_model: 128, n_heads: 2, n_kv_heads: 2, d_ff: 256, max_seq_len: t, liquid_channels: 64, ..arch(a, 3) };
+        let cfg = BrasaConfig { d_model: 128, n_heads: 2, n_kv_heads: 2, d_ff: 256, max_seq_len: t, liquid_channels: 64, ..arch(a, 3 + 2 * (a.coarse > 1) as usize) };
         let mut m = model(&cfg, &mut gpu);
         let (l0, g0) = train(&mut m, &bytes, dev, b, t, &mut gpu);
         for (prec, planned) in [(Precision::Fp16, false), (Precision::Fp16, true), (Precision::Bf16, true)] {
@@ -483,4 +484,77 @@ fn hippocampus_controls() {
     assert!((part(0) - plain.sample_losses(1)[0] / t as f32).abs() < 1e-4, "the first window saw a memory");
     assert!(part(2) < part(0) && part(3) < part(1), "{} {} {} {}", part(0), part(1), part(2), part(3));
     assert_eq!(counters(&mut m, &mut gpu), HippoCounters::default());
+}
+
+/// A sentence that closes exactly at byte `k`: whatever follows moves nothing up to `k`,
+/// and whatever happens at `k` moves nothing before it. The same check must notice tables
+/// that show the sentence to the words one step too early.
+#[test]
+fn sentences_do_not_leak_at_their_last_byte() {
+    let mut gpu = ctx();
+    let (b, t) = (2usize, 256usize);
+    let dev = gpu.alloc_bytes(b * (t + 1)).unwrap();
+    let mut checked = 0;
+    for (name, cfg) in cases().into_iter().filter(|c| c.1.arch.coarse == 2) {
+        let cfg = BrasaConfig { max_seq_len: t, ..cfg };
+        let mut m = model(&cfg, &mut gpu);
+        let lay = Layout::new(&cfg.arch, t);
+        let ((_, e0), (c1, e1)) = (lay.level(0), lay.level(1));
+        for seed in [61, 62] {
+            let bytes = text(b * (t + 1), seed);
+            // (window, last byte, last word) of every sentence.
+            let ends = |rec: &[u16]| -> Vec<(usize, usize, usize)> {
+                (0..b).flat_map(|s| {
+                    let r = &rec[s * lay.len()..][..lay.len()];
+                    r[e1..e1 + t / 32].iter().filter(|w| **w != NO_BLOCK).map(|w| (s, r[e0 + *w as usize] as usize, *w as usize)).collect::<Vec<_>>()
+                }).collect()
+            };
+            let rec = records(&m, &bytes, b, t);
+            let all = ends(&rec);
+            if cfg.arch.cut == Cut::Fixed {
+                for (s, k, _) in &all { assert!(b".!?\n".contains(&bytes[s * (t + 1) + k]), "{name}: a sentence ends in byte {k}"); }
+            }
+            let before = logits(&mut m, &bytes, dev, b, t, &mut gpu);
+            for &(s, k, _) in &all {
+                for (at, new) in [(k + 1, b'x'), (k + 1, b'.'), (k + 1, b' '), (k, b'x'), (k, b','), (k, b' ')] {
+                    let mut other = bytes.clone();
+                    other[s * (t + 1) + at] = new;
+                    let got = logits(&mut m, &other, dev, b, t, &mut gpu);
+                    for i in 0..at { assert!(got[s * t + i] == before[s * t + i], "{name}: byte {at} changed, logits of position {i} moved"); }
+                    checked += 1;
+                }
+            }
+            // Tables that leak on purpose.
+            let mut rows = |x: &[u8], early: bool, gpu: &mut GpuContext| {
+                let mut r = records(&m, x, b, t);
+                if early {
+                    for (s, _, w) in ends(&r) { if w > 0 { r[s * lay.len() + c1 + w - 1] += 1; } }
+                }
+                m.ensure_batch(b, t, 1, gpu);
+                unsafe { gpu.copy_h2d_bytes(x, dev).unwrap(); }
+                m.begin_window(&[StepCtl::default()], None, None, gpu);
+                m.upload_side(0, &r, gpu).unwrap();
+                m.forward_batch(&io(dev, b, t), &StressArgs::OFF, gpu);
+                m.row_losses(b * t)
+            };
+            let mut seen = [0usize; 2];
+            for early in [false, true] {
+                let base = rows(&bytes, early, &mut gpu);
+                for &(s, k, _) in all.iter().filter(|e| cfg.arch.cut == Cut::Fixed && e.1 > 2) {
+                    // The byte before the stop belongs to the sentence's last word: same cuts, another sentence.
+                    let mut other = bytes.clone();
+                    let x = &mut other[s * (t + 1) + k - 1];
+                    if !x.is_ascii_alphabetic() { continue; }
+                    *x = if *x == b'a' { b'e' } else { b'a' };
+                    let got = rows(&other, early, &mut gpu);
+                    // Row i also depends on its target, byte i + 1.
+                    seen[early as usize] += (0..k - 2).filter(|i| got[s * t + i] != base[s * t + i]).count();
+                }
+            }
+            if cfg.arch.cut == Cut::Fixed { assert!(seen[0] == 0 && seen[1] > 0, "{name}: {seen:?} rows moved without and with the leak"); }
+            println!("{name}: {} sentences, rows moved by a leak on purpose {}, without it {}", all.len(), seen[1], seen[0]);
+        }
+    }
+    println!("{checked} changes around sentence ends");
+    assert!(checked > 60);
 }
