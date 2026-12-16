@@ -79,15 +79,57 @@ impl Default for LrScheduleConfig {
 
 // ── Data config ──────────────────────────────────────────────────────────
 
+/// On-disk encoding of a token file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenFormat {
+    /// Little-endian u32 token ids.
+    U32,
+    /// Little-endian u16 token ids.
+    U16,
+    /// Raw bytes: every byte is one token (vocabulary 256).
+    Bytes,
+}
+
+impl TokenFormat {
+    /// Parse `"u32"`, `"u16"` or `"bytes"`.
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s {
+            "u32" => Ok(TokenFormat::U32),
+            "u16" => Ok(TokenFormat::U16),
+            "bytes" => Ok(TokenFormat::Bytes),
+            other => Err(ConfigError::ParseValue(format!(
+                "format: expected \"u32\", \"u16\" or \"bytes\", got \"{other}\""
+            ))),
+        }
+    }
+
+    /// The TOML spelling of this format.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenFormat::U32 => "u32",
+            TokenFormat::U16 => "u16",
+            TokenFormat::Bytes => "bytes",
+        }
+    }
+}
+
 /// Data pipeline parameters.
 #[derive(Clone, Debug)]
 pub struct DataConfig {
-    /// Path to the binary token file.
+    /// Path to the training token file.
     pub dataset_path: PathBuf,
     /// Number of sequences per batch.
     pub batch_size: usize,
     /// Sequence length (tokens per sample).
     pub seq_len: usize,
+    /// Encoding of the token files (optional key `format`, default `"u32"`).
+    pub format: TokenFormat,
+    /// Held-out token file (optional key `val_path`). When absent and
+    /// `val_fraction > 0`, the tail of `dataset_path` is held out instead.
+    pub val_path: Option<PathBuf>,
+    /// Fraction of `dataset_path` held out at its end when `val_path` is not
+    /// set (optional key `val_fraction`, default 0 = no held-out set).
+    pub val_fraction: f32,
 }
 
 // ── Training knobs ───────────────────────────────────────────────────────
@@ -105,6 +147,19 @@ pub struct TrainingConfig {
     pub checkpoint_every_steps: u64,
     /// Log metrics every N optimizer steps.
     pub log_every_steps: u64,
+    /// Seed for weight init and batch sampling (optional key `seed`, default 42).
+    pub seed: u64,
+    /// Stop after this many optimizer steps; 0 = derive from `epochs`
+    /// (optional key `max_steps`, default 0).
+    pub max_steps: u64,
+    /// Evaluate the held-out loss every N optimizer steps; 0 = only at the
+    /// start and the end (optional key `val_every`, default 0).
+    pub val_every: u64,
+    /// Checkpoint directory (optional key `out_dir`; default
+    /// `<dataset dir>/checkpoints`).
+    pub out_dir: Option<PathBuf>,
+    /// RoPE base frequency (optional key `rope_base`, default 10000).
+    pub rope_base: f32,
 }
 
 impl Default for TrainingConfig {
@@ -115,6 +170,11 @@ impl Default for TrainingConfig {
             grad_clip_norm: 1.0,
             checkpoint_every_steps: 1000,
             log_every_steps: 10,
+            seed: 42,
+            max_steps: 0,
+            val_every: 0,
+            out_dir: None,
+            rope_base: 10000.0,
         }
     }
 }
@@ -199,6 +259,11 @@ impl TrainConfig {
         ));
         s.push_str(&format!("batch_size = {}\n", self.data.batch_size));
         s.push_str(&format!("seq_len = {}\n", self.data.seq_len));
+        s.push_str(&format!("format = \"{}\"\n", self.data.format.as_str()));
+        if let Some(p) = &self.data.val_path {
+            s.push_str(&format!("val_path = \"{}\"\n", p.display()));
+        }
+        s.push_str(&format!("val_fraction = {:?}\n", self.data.val_fraction));
         s.push('\n');
 
         s.push_str("[training]\n");
@@ -213,6 +278,13 @@ impl TrainConfig {
             "log_every_steps = {}\n",
             self.training.log_every_steps
         ));
+        s.push_str(&format!("seed = {}\n", self.training.seed));
+        s.push_str(&format!("max_steps = {}\n", self.training.max_steps));
+        s.push_str(&format!("val_every = {}\n", self.training.val_every));
+        if let Some(p) = &self.training.out_dir {
+            s.push_str(&format!("out_dir = \"{}\"\n", p.display()));
+        }
+        s.push_str(&format!("rope_base = {:?}\n", self.training.rope_base));
         s.push('\n');
 
         s.push_str("[hardware]\n");
@@ -263,15 +335,41 @@ impl TrainConfig {
             dataset_path: PathBuf::from(get_str(data_t, "dataset_path")?),
             batch_size: get_usize(data_t, "batch_size")?,
             seq_len: get_usize(data_t, "seq_len")?,
+            format: if has_key(data_t, "format") {
+                TokenFormat::parse(get_str(data_t, "format")?)?
+            } else {
+                TokenFormat::U32
+            },
+            val_path: if has_key(data_t, "val_path") {
+                Some(PathBuf::from(get_str(data_t, "val_path")?))
+            } else {
+                None
+            },
+            val_fraction: if has_key(data_t, "val_fraction") { get_f32(data_t, "val_fraction")? } else { 0.0 },
         };
+        if !(0.0..1.0).contains(&data.val_fraction) {
+            return Err(ConfigError::ParseValue(format!(
+                "val_fraction: expected a value in [0, 1), got {}", data.val_fraction
+            )));
+        }
 
         let tr_t = get_table(&table, "training")?;
+        let defaults = TrainingConfig::default();
         let training = TrainingConfig {
             epochs: get_usize(tr_t, "epochs")?,
             grad_accum_steps: get_u64(tr_t, "grad_accum_steps")? as u32,
             grad_clip_norm: get_f32(tr_t, "grad_clip_norm")?,
             checkpoint_every_steps: get_u64(tr_t, "checkpoint_every_steps")?,
             log_every_steps: get_u64(tr_t, "log_every_steps")?,
+            seed: if has_key(tr_t, "seed") { get_u64(tr_t, "seed")? } else { defaults.seed },
+            max_steps: if has_key(tr_t, "max_steps") { get_u64(tr_t, "max_steps")? } else { defaults.max_steps },
+            val_every: if has_key(tr_t, "val_every") { get_u64(tr_t, "val_every")? } else { defaults.val_every },
+            out_dir: if has_key(tr_t, "out_dir") {
+                Some(PathBuf::from(get_str(tr_t, "out_dir")?))
+            } else {
+                None
+            },
+            rope_base: if has_key(tr_t, "rope_base") { get_f32(tr_t, "rope_base")? } else { defaults.rope_base },
         };
 
         let hw_t = get_table(&table, "hardware")?;
@@ -454,6 +552,10 @@ fn find_value<'a>(table: &'a [(String, TomlValue)], key: &str) -> Result<&'a Tom
     Err(ConfigError::MissingKey(key.to_string()))
 }
 
+fn has_key(table: &[(String, TomlValue)], key: &str) -> bool {
+    table.iter().any(|(k, _)| k == key)
+}
+
 fn get_usize(table: &[(String, TomlValue)], key: &str) -> Result<usize, ConfigError> {
     match find_value(table, key)? {
         TomlValue::Integer(v) => {
@@ -550,6 +652,9 @@ mod tests {
                 dataset_path: PathBuf::from("/media/llm-data/datasets/train.bin"),
                 batch_size: 16,
                 seq_len: 512,
+                format: TokenFormat::Bytes,
+                val_path: Some(PathBuf::from("/media/llm-data/datasets/val.bin")),
+                val_fraction: 0.0,
             },
             training: TrainingConfig {
                 epochs: 3,
@@ -557,6 +662,11 @@ mod tests {
                 grad_clip_norm: 1.0,
                 checkpoint_every_steps: 500,
                 log_every_steps: 10,
+                seed: 7,
+                max_steps: 300,
+                val_every: 25,
+                out_dir: Some(PathBuf::from("/media/llm-data/universe-runs/x")),
+                rope_base: 1000000.0,
             },
             hardware: HardwareConfig {
                 gpu_arch: String::from("gfx1030"),
@@ -599,6 +709,13 @@ mod tests {
 
         assert_eq!(parsed.hardware.gpu_arch, "gfx1030");
         assert!(parsed.hardware.mixed_precision);
+        assert_eq!(parsed.data.format, TokenFormat::Bytes);
+        assert_eq!(parsed.data.val_path, Some(PathBuf::from("/media/llm-data/datasets/val.bin")));
+        assert_eq!(parsed.training.seed, 7);
+        assert_eq!(parsed.training.max_steps, 300);
+        assert_eq!(parsed.training.val_every, 25);
+        assert_eq!(parsed.training.out_dir, Some(PathBuf::from("/media/llm-data/universe-runs/x")));
+        assert_eq!(parsed.training.rope_base, 1000000.0);
     }
 
     #[test]
@@ -664,6 +781,14 @@ mixed_precision = false
         assert_eq!(cfg.model.n_layers, 2);
         assert_eq!(cfg.model.d_model, 128);
         assert!(!cfg.hardware.mixed_precision);
+        // Optional keys absent: defaults.
+        assert_eq!(cfg.data.format, TokenFormat::U32);
+        assert_eq!(cfg.data.val_path, None);
+        assert_eq!(cfg.data.val_fraction, 0.0);
+        assert_eq!(cfg.training.seed, 42);
+        assert_eq!(cfg.training.max_steps, 0);
+        assert_eq!(cfg.training.out_dir, None);
+        assert_eq!(cfg.training.rope_base, 10000.0);
     }
 
     #[test]

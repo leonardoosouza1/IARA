@@ -398,6 +398,43 @@ impl Attention {
         seq_len: usize,
         gpu: &mut GpuContext,
     ) {
+        self.backward_with_rope(
+            x, q_buf, k_exp, v_exp, attn_scores, attn_buf, dy, dx,
+            d_q, d_k_exp, d_v_exp, d_attn, d_scores, dk_reduced, dv_reduced,
+            batch, seq_len, None, gpu,
+        );
+    }
+
+    /// Backward pass that also differentiates through RoPE.
+    ///
+    /// The forward rotates Q and K after projection, so dQ/dK computed from
+    /// the attention scores are gradients w.r.t. the ROTATED vectors; they
+    /// must be rotated back (`rope_bwd`) before the projection backward.
+    /// `rope = Some((cos, sin))` (the caches used in forward) does this;
+    /// `None` reproduces [`backward`](Self::backward), which skips it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_with_rope(
+        &self,
+        x: TensorView<'_>,
+        q_buf: TensorView<'_>,
+        k_exp: TensorView<'_>,
+        v_exp: TensorView<'_>,
+        attn_scores: TensorView<'_>,
+        attn_buf: TensorView<'_>,
+        dy: TensorView<'_>,
+        dx: TensorView<'_>,
+        d_q: TensorView<'_>,
+        d_k_exp: TensorView<'_>,
+        d_v_exp: TensorView<'_>,
+        d_attn: TensorView<'_>,
+        d_scores: TensorView<'_>,
+        dk_reduced: TensorView<'_>,
+        dv_reduced: TensorView<'_>,
+        batch: usize,
+        seq_len: usize,
+        rope: Option<(GpuPtr, GpuPtr)>,
+        gpu: &mut GpuContext,
+    ) {
         let scale = 1.0 / (self.d_head as f32).sqrt();
 
         // 1. d_attn = out_proj.backward(attn_buf, dy)
@@ -438,6 +475,19 @@ impl Attention {
             )
         }
         .expect("Attention::backward: attn_bwd_dk failed");
+
+        // 5b. RoPE backward: rotate dQ and dK (expanded heads share the
+        //     rotation of their position, so this commutes with reduce_kv).
+        if let Some((rope_cos, rope_sin)) = rope {
+            unsafe {
+                gpu.rope_bwd(vptr(d_q), rope_cos, rope_sin,
+                             batch, seq_len, self.n_heads, self.d_head)
+                    .expect("Attention::backward: dQ RoPE backward");
+                gpu.rope_bwd(vptr(d_k_exp), rope_cos, rope_sin,
+                             batch, seq_len, self.n_heads, self.d_head)
+                    .expect("Attention::backward: dK RoPE backward");
+            }
+        }
 
         // 6. GQA: reduce dK, dV from expanded heads back to n_kv_heads
         //    For MHA, the expanded buffers ARE the KV-sized buffers
@@ -496,6 +546,18 @@ impl Attention {
                     dv_ptr, pptr(&self.v_proj.weight), vptr(dx),
                     n, in_dim, kv_dim, 1.0, 1.0, false, false,
                 ).expect("Attention::backward: dx += dV @ W_v");
+            }
+
+            // K/V bias grads: db += col_sum(dK_reduced / dV_reduced).
+            // (Linear::backward does this for q/out and for the MHA branch;
+            // the GQA branch bypasses it, so it is done here. No-op without bias.)
+            if let Some(ref b) = self.k_proj.bias {
+                unsafe { gpu.col_sum(dk_ptr, gptr(b), n, kv_dim) }
+                    .expect("Attention::backward: db_k");
+            }
+            if let Some(ref b) = self.v_proj.bias {
+                unsafe { gpu.col_sum(dv_ptr, gptr(b), n, kv_dim) }
+                    .expect("Attention::backward: db_v");
             }
         } else {
             // MHA: d_k_exp and d_v_exp are already KV-sized

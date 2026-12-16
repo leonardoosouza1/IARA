@@ -181,8 +181,14 @@ impl Linear {
                             .expect("Linear::forward: gemv_dequant_q8");
                     },
                 }
+            } else if k <= 5120 {
+                // F32 GEMV with shared memory for x (covers d_model and intermediate).
+                unsafe {
+                    gpu.gemv_shmem_f32(vptr(x), pptr(&self.weight), bias_ptr, vptr(y), m, k)
+                        .expect("Linear::forward: gemv_shmem");
+                }
             } else {
-                // F32 GEMV path.
+                // F32 GEMV fallback for very large K.
                 unsafe {
                     gpu.gemv_f32(vptr(x), pptr(&self.weight), bias_ptr, vptr(y), m, k)
                         .expect("Linear::forward: gemv");

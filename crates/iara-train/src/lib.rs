@@ -23,7 +23,7 @@ pub mod trainer;
 // ── Convenience re-exports ──────────────────────────────────────────────
 
 pub use config::{
-    ConfigError, DataConfig, HardwareConfig, LrScheduleConfig, TrainConfig, TrainingConfig,
+    ConfigError, DataConfig, HardwareConfig, LrScheduleConfig, TokenFormat, TrainConfig, TrainingConfig,
 };
 pub use hf_config::HfModelConfig;
 pub use hf_loader::HfLoader;
@@ -33,4 +33,4 @@ pub use init::{
 };
 pub use metrics::Metrics;
 pub use model::{KvCache, ModelBuffers, TransformerModel};
-pub use trainer::{TrainError, TrainResult, Trainer};
+pub use trainer::{LogRecord, TrainError, TrainResult, Trainer};
