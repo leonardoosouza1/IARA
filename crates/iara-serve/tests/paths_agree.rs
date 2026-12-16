@@ -24,6 +24,14 @@ fn check(path: &str, format: Option<&str>) {
     let ids = server.tokenizer().encode(&text);
     let m = server.quant_mut().unwrap();
     let groups = m.step_groups;
+
+    // A two-token prompt: both tokens must count.
+    m.reset().unwrap();
+    let pair = m.feed(&ids[..2]);
+    m.reset().unwrap();
+    m.feed(&ids[..1]);
+    assert_eq!(pair, m.feed(&ids[1..2]), "two-token feed");
+
     for n in [40usize, 700, 1100, 1900] {
         let at = |m: &mut iara_serve::QuantModel, split: usize, groups: usize| {
             m.step_groups = groups;

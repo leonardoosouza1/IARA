@@ -182,127 +182,50 @@ pub fn generate_speculative(
             &mut prefill_logits,
             config.temperature, config.top_k, config.top_p, &mut rng,
         ) as u32;
+        if config.stop_token == Some(first_token) {
+            return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
+        }
         sequence.push(first_token);
         generated.push(first_token);
-        if let Some(eos) = config.stop_token {
-            if first_token == eos {
-                return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
-            }
-        }
     }
 
-    while generated.len() < config.max_tokens {
-        let remaining = config.max_tokens - generated.len();
-        let draft_count = n_draft.min(remaining);
-        if draft_count == 0 { break; }
+    while generated.len() < config.max_tokens && sequence.len() <= model.context_len() {
+        let draft_count = n_draft.min(config.max_tokens - generated.len() - 1);
 
-        // ── Draft phase: generate N candidates using early-exit ──────
-        let cache_before_draft = model.cache_len();
-        let mut draft_tokens: Vec<u32> = Vec::with_capacity(draft_count);
-
+        // Draft with the first layers only, then drop their K/V entries: the full model
+        // writes its own.
+        let cached = model.cache_len();
+        let mut drafts: Vec<u32> = Vec::with_capacity(draft_count);
         for _ in 0..draft_count {
             let logits = model.forward_early_exit(&sequence, draft_layers);
-            let mut logits_mut = logits;
-            let token = sampling::sample_token(
-                &mut logits_mut,
-                0.0, // greedy draft for maximum acceptance
-                0,
-                1.0,
-                &mut rng,
-            ) as u32;
-
-            if let Some(eos) = config.stop_token {
-                if token == eos { break; }
-            }
-
-            draft_tokens.push(token);
+            let token = sampling::argmax(&logits) as u32;
+            drafts.push(token);
             sequence.push(token);
         }
-        total_drafted += draft_tokens.len();
+        model.rewind_cache(cached);
+        total_drafted += drafts.len();
 
-        if draft_tokens.is_empty() { break; }
-
-        // Rewind KV cache to before drafting — the early-exit path
-        // wrote partial KV entries that we need to overwrite with
-        // the full model's values.
-        model.rewind_cache(cache_before_draft);
-        // Also undo the draft tokens from sequence for validation.
-        sequence.truncate(sequence.len() - draft_tokens.len());
-
-        // ── Validate phase: run full model on all draft tokens at once ──
-        // Append draft tokens back and validate.
-        for &dt in &draft_tokens {
-            sequence.push(dt);
-        }
+        // Full model over the last known token and all drafts: entry i of the result
+        // predicts what follows draft i - 1.
         let all_logits = model.forward_validate(&sequence);
-        // all_logits[i] = logits at position (cache_before_draft + i),
-        // predicting what should come at position (cache_before_draft + i + 1).
+        sequence.truncate(sequence.len() - drafts.len());
 
-        // ── Accept/reject: compare draft vs full model ──────────────
-        let mut accepted = 0;
-        for i in 0..draft_tokens.len() {
-            // Sample from the FULL model's distribution at this position.
-            let mut full_logits = all_logits[i].clone();
-            let full_token = sampling::sample_token(
-                &mut full_logits,
-                config.temperature,
-                config.top_k,
-                config.top_p,
-                &mut rng,
+        for (i, mut logits) in all_logits.into_iter().enumerate() {
+            let token = sampling::sample_token(
+                &mut logits, config.temperature, config.top_k, config.top_p, &mut rng,
             ) as u32;
-
-            if full_token == draft_tokens[i] {
-                // Draft matches full model — accept!
-                accepted += 1;
-            } else {
-                // Reject: use the full model's token instead.
-                // Rewind sequence to accepted prefix + this token.
-                let keep_len = prompt_tokens.len() + generated.len() + accepted;
-                sequence.truncate(keep_len);
-                sequence.push(full_token);
-                generated.push(full_token);
-
-                // Rewind KV cache: keep only positions 0..keep_len.
-                // The full_token was sampled from validation logits but its
-                // KV entry hasn't been computed — the next forward call will
-                // process it as the new token.
-                model.rewind_cache(keep_len);
-
-                if let Some(eos) = config.stop_token {
-                    if full_token == eos {
-                        total_accepted += accepted;
-                        return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
-                    }
-                }
-                break;
+            if config.stop_token == Some(token) {
+                return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
             }
-        }
-
-        if accepted == draft_tokens.len() {
-            // All drafts accepted.
-            generated.extend_from_slice(&draft_tokens);
-            // Sequence already has all draft tokens appended from validation.
-            // The last logits entry predicts position after the last draft.
-            // Sample one bonus token from it.
-            if let Some(bonus_logits) = all_logits.last() {
-                let mut bl = bonus_logits.clone();
-                let bonus = sampling::sample_token(
-                    &mut bl,
-                    config.temperature, config.top_k, config.top_p, &mut rng,
-                ) as u32;
-                sequence.push(bonus);
-                generated.push(bonus);
-                if let Some(eos) = config.stop_token {
-                    if bonus == eos {
-                        total_accepted += accepted;
-                        return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
-                    }
-                }
+            sequence.push(token);
+            generated.push(token);
+            if drafts.get(i) != Some(&token) {
+                break; // correction, or the bonus token after the last draft
             }
-        } else {
-            // Partial acceptance handled in the reject branch above.
+            total_accepted += 1;
         }
-        total_accepted += accepted;
+        // The newest token is never in the cache; everything after it was a wrong draft.
+        model.rewind_cache(sequence.len() - 1);
     }
 
     SpeculativeResult { tokens: generated, total_drafted, total_accepted }
@@ -394,6 +317,80 @@ mod tests {
         }
 
         fn reset(&mut self) {}
+    }
+
+    /// Deterministic toy model with a real token cache. The draft (early exit) is
+    /// wrong at every third position, so steps end in full, partial and no acceptance.
+    struct CachedModel {
+        cache: Vec<u32>,
+    }
+
+    impl CachedModel {
+        fn next(seq: &[u32]) -> u32 {
+            seq.iter().rev().take(5).enumerate().map(|(i, t)| (t + 1) * (i as u32 + 3)).sum::<u32>() % 11
+        }
+
+        fn logits(token: u32) -> Vec<f32> {
+            (0..11).map(|i| if i == token { 5.0 } else { 0.0 }).collect()
+        }
+
+        fn extend(&mut self, tokens: &[u32]) -> usize {
+            let from = self.cache.len();
+            assert!(from < tokens.len(), "no new tokens");
+            assert_eq!(self.cache, tokens[..from], "stale cache entries");
+            self.cache = tokens.to_vec();
+            from
+        }
+    }
+
+    impl ForwardPass for CachedModel {
+        fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+            self.extend(tokens);
+            Self::logits(Self::next(tokens))
+        }
+        fn vocab_size(&self) -> usize {
+            11
+        }
+        fn reset(&mut self) {
+            self.cache.clear();
+        }
+    }
+
+    impl SpeculativeForwardPass for CachedModel {
+        fn forward_early_exit(&mut self, tokens: &[u32], _n_layers: usize) -> Vec<f32> {
+            self.extend(tokens);
+            let t = Self::next(tokens);
+            Self::logits(if tokens.len() % 3 == 0 { (t + 1) % 11 } else { t })
+        }
+        fn forward_validate(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
+            let from = self.extend(tokens);
+            (from..tokens.len()).map(|i| Self::logits(Self::next(&tokens[..=i]))).collect()
+        }
+        fn rewind_cache(&mut self, len: usize) {
+            self.cache.truncate(len);
+        }
+        fn cache_len(&self) -> usize {
+            self.cache.len()
+        }
+        fn n_layers(&self) -> usize {
+            4
+        }
+    }
+
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        for prompt in [vec![1u32, 2, 3], vec![4, 4], vec![9, 0, 7, 5, 2]] {
+            for max_tokens in [1, 2, 7, 40] {
+                for stop_token in [None, Some(6)] {
+                    for n_draft in [1, 2, 3, 5] {
+                        let config = GenerateConfig { max_tokens, temperature: 0.0, stop_token, ..Default::default() };
+                        let plain = generate(&mut CachedModel { cache: vec![] }, &prompt, &config);
+                        let spec = generate_speculative(&mut CachedModel { cache: vec![] }, &prompt, &config, n_draft, 1);
+                        assert_eq!(spec.tokens, plain, "prompt {prompt:?} max {max_tokens} stop {stop_token:?} draft {n_draft}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

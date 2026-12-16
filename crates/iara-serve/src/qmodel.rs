@@ -945,6 +945,10 @@ impl QuantModel {
     pub fn feed(&mut self, tokens: &[u32]) -> u32 {
         assert!(!tokens.is_empty(), "feed needs at least one token");
         assert!(self.len + tokens.len() <= self.max_seq, "context of {} tokens is full", self.max_seq);
+        if (2..self.min_batch).contains(&tokens.len()) {
+            // One at a time: a step writes its argmax where the next token goes.
+            return tokens.iter().fold(0, |_, t| self.feed(std::slice::from_ref(t)));
+        }
         let mut keys = Vec::with_capacity(tokens.len() * STEP_BYTES);
         for &t in tokens {
             assert!((t as usize) < self.cfg.vocab, "token {t} outside the vocabulary");
@@ -954,11 +958,7 @@ impl QuantModel {
         // SAFETY: `steps` has max_seq + 1 slots and the range was checked above.
         unsafe { self.gpu.copy_h2d_bytes(&keys, offset(self.steps, self.len * STEP_BYTES)).expect("token upload") };
         if tokens.len() < self.min_batch {
-            let mut next = 0;
-            for _ in tokens {
-                next = self.decode_step();
-            }
-            return next;
+            return self.decode_step();
         } else {
             let mut left = tokens.len();
             while left > 0 {
