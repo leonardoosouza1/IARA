@@ -490,6 +490,17 @@ fn run_info(args: &BrasaInfoArgs) {
     println!("╚═══════════════════════════════════════════════════╝");
     println!();
 
+    if let Some(path) = &args.config {
+        let shape = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| BrasaConfig::from_json(&t)).unwrap_or_else(|e| {
+            eprintln!("error: model shape '{path}': {e}");
+            std::process::exit(1);
+        });
+        let model = BrasaModel::new(shape);
+        println!("{}", model.summary());
+        println!("parameters: {}", model.n_params());
+        return;
+    }
+
     let show_all = args.preset.is_none();
     let show_tiny = show_all || args.preset.as_deref() == Some("tiny");
     let show_medium = show_all || args.preset.as_deref() == Some("medium");

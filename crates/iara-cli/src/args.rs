@@ -353,6 +353,8 @@ pub struct BrasaBenchArgs {
 pub struct BrasaInfoArgs {
     /// Preset to show info for ("tiny" or "small"). Default: both.
     pub preset: Option<String>,
+    /// Model shape (JSON) to show instead.
+    pub config: Option<String>,
 }
 
 // ── Help text ──────────────────────────────────────────────────────────────
@@ -673,13 +675,14 @@ const BRASA_INFO_HELP: &str = "\
 iara brasa info -- show BRASA model info
 
 USAGE:
-    iara brasa info [--preset tiny|small]
+    iara brasa info [--preset tiny|small | --config FILE]
 
 Shows model configuration, parameter count breakdown, and architecture
 details. Without --preset, shows both tiny and small configurations.
 
 OPTIONS:
     --preset <NAME>     Show only this preset (tiny or small)
+    --config <FILE>     Show the model of this JSON shape and its exact parameter count
     --help              Show this help message";
 
 // ── Parser implementation ──────────────────────────────────────────────────
@@ -1608,10 +1611,12 @@ fn parse_brasa_info(args: &[String]) -> Cli {
     }
 
     let mut preset: Option<String> = None;
+    let mut config: Option<String> = None;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--config" => config = Some(take_val(args, &mut i, "--config")),
             "--preset" => {
                 i += 1;
                 if i >= args.len() {
@@ -1637,5 +1642,5 @@ fn parse_brasa_info(args: &[String]) -> Cli {
         i += 1;
     }
 
-    Cli::Brasa(BrasaArgs::Info(BrasaInfoArgs { preset }))
+    Cli::Brasa(BrasaArgs::Info(BrasaInfoArgs { preset, config }))
 }

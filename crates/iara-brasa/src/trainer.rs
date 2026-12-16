@@ -1162,6 +1162,10 @@ impl BrasaTrainer {
             (if recompute { lean } else { stored }) as f64 / 1e9);
         // Everything the loop needs is allocated here, once.
         self.model.ensure_batch(bsz, seq_len, MAX_WINDOW, gpu);
+        if self.model.arch.is_some() {
+            let (free, _) = iara_hip::mem_info().map_err(|e| format!("VRAM query: {e}"))?;
+            println!("  device memory taken for them: {:.2} GB", (total - free).saturating_sub(used) as f64 / 1e9);
+        }
         if let Some(l) = resumed { l.upload_scalars(&mut self.model, gpu); }
         let mut writer = crate::resume::CheckpointWriter::new(&self.config.ckpt_dir, self.config.keep_last);
         if let Some(path) = self.config.counts_from.clone() {
