@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::config::{ArchConfig, Copier};
+use crate::config::{ArchConfig, Copier, Hippo};
 pub use crate::config::Cut;
 use crate::surprise::SurpriseTable;
 
@@ -47,14 +47,14 @@ pub struct Layout {
     pub t: usize,
     /// Candidates present.
     pub copy: bool,
-    /// Levels above the bytes.
+    /// Levels above the bytes (the hippocampus needs the first one).
     pub coarse: usize,
 }
 
 impl Layout {
     /// Layout that `arch` needs for windows of `t` bytes.
     pub fn new(arch: &ArchConfig, t: usize) -> Self {
-        Self { t, copy: arch.copier != Copier::Off, coarse: arch.coarse }
+        Self { t, copy: arch.copier != Copier::Off, coarse: arch.coarse.max((arch.hippo != Hippo::Off) as usize) }
     }
     fn blocks_at(&self) -> usize {
         if self.copy { CANDIDATES * self.t } else { 0 }

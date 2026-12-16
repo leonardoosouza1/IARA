@@ -634,6 +634,7 @@ impl BrasaTrainer {
         let t_val = Instant::now();
         let loss = self.evaluate_file("val", self.val_dev, self.val_len, gpu);
         self.evaluate_file("val2", self.val2_dev, self.val2_len, gpu);
+        if let Some(l) = self.model.hippo_stats(gpu) { println!("  {l}"); }
         if let Some(l) = loss { self.last_val_bpb = l / std::f64::consts::LN_2; }
         self.last_val_step = self.global_step;
         // Keep training throughput (bytes/s) free of eval time.
@@ -681,7 +682,8 @@ impl BrasaTrainer {
     /// Whether this run can be continued bit for bit: the baseline and liquid
     /// models with the plain loss.
     fn resumable(&self) -> bool {
-        self.model.memory.is_none() && !self.config.garimpo_enabled && self.config.twins.is_none()
+        // The entries of the hippocampus are not saved.
+        self.model.arch.as_ref().is_none_or(|a| a.hippo.is_none()) && self.model.memory.is_none() && !self.config.garimpo_enabled && self.config.twins.is_none()
             && self.config.stress_mode == crate::stress::StressMode::Off
     }
 

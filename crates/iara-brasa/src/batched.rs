@@ -1138,7 +1138,9 @@ impl BrasaModel {
             gemm_plan::fwd(gpu, m.prec, tp(&s.n_final), self.mat(m.prec, &self.head.weight), tp(&s.logits), m.n, v, m.d, m.parts[HEAD].fwd);
             if let Some(mem) = &self.memory { mem.add_to_logits(io, ctl, tp(&s.n_final), tp(&s.logits), gpu); }
             let d_logits = if training { tp(&s.d_logits) } else { null };
-            if let Some(gate) = self.arch.as_ref().and_then(|a| a.copy.as_ref()) {
+            if self.arch.as_ref().is_some_and(|a| a.hippo.is_some()) {
+                self.recall(m.prec, io, tp(&s.n_final), tp(&s.logits), ctl, side, tp(&s.loss_rows), d_logits, s.ls(m), m.wave, gpu);
+            } else if let Some(gate) = self.arch.as_ref().and_then(|a| a.copy.as_ref()) {
                 self.copier_mix(gate, m.prec, io, tp(&s.logits), ctl, side, tp(&s.loss_rows), d_logits, s.ls(m), m.wave, gpu);
             } else {
                 let mut a = Args::new()
@@ -1165,6 +1167,8 @@ impl BrasaModel {
                     .expect("bb_scale_by_sample_f32");
             }
         }
+        // The batch is answered and scored: the hippocampus may write from it now.
+        self.memorise(io, training, ctl, tp(&s.loss_rows), gpu);
         // The batch is scored: its bytes may enter the counts now.
         if let (true, Some(mem)) = (training, &self.memory) {
             if !mem.frozen { mem.add_counts(io, ctl, gpu); }
@@ -1241,6 +1245,7 @@ impl BrasaModel {
 
         if self.arch.is_some() {
             self.copier_backward(&io, if self.last_weighted { tp(&s.weights) } else { null }, gpu);
+            self.recall_backward(&io, if self.last_weighted { tp(&s.weights) } else { null }, gpu);
         }
         // ── Head and final norm ─────────────────────────────────────
         unsafe {

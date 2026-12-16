@@ -24,6 +24,18 @@ pub enum Cut {
     Random,
 }
 
+/// Memory of block states and what followed them (`hippo.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Hippo {
+    /// No memory.
+    #[default]
+    Off,
+    /// Writes the passages that surprised the model.
+    Stress,
+    /// Control: writes as many passages, picked at random.
+    Random,
+}
+
 /// Architecture pieces on top of F0. All off by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ArchConfig {
@@ -45,6 +57,13 @@ pub struct ArchConfig {
     pub no_positions: bool,
     /// Rule of the word boundaries.
     pub cut: Cut,
+    /// Hippocampus: how it chooses what to write.
+    pub hippo: Hippo,
+    /// Entries it holds (88 bytes each, allocated once).
+    pub hippo_entries: usize,
+    /// Surprise that gets a passage written: this many thousandths of a standard
+    /// deviation above the mean of its batch.
+    pub hippo_stress: i32,
 }
 
 impl ArchConfig {
@@ -63,6 +82,9 @@ impl ArchConfig {
     /// Error if the pieces do not fit a model of `n` blocks and windows of `t` bytes.
     pub fn check(&self, n: usize, t: usize) -> Result<(), String> {
         if n < 64 && self.liquid_parallel >> n != 0 { return Err(format!("liquid_parallel names a block past {n}")); }
+        if self.hippo != Hippo::Off && (self.hippo_entries == 0 || self.hippo_entries > 1 << 30) {
+            return Err(format!("{} hippocampus entries: expected 1 to 2^30", self.hippo_entries));
+        }
         if self.coarse == 0 {
             return if self.byte_window == 0 { Ok(()) } else { Err("byte_window needs scales >= 2".into()) };
         }
@@ -221,8 +243,9 @@ impl BrasaConfig {
             }
         }
 
-        const KNOWN: [&str; 21] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
-            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions", "boundaries", "surprise_table"];
+        const KNOWN: [&str; 24] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
+            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions", "boundaries", "surprise_table",
+            "hippocampus", "hippocampus_entries", "hippocampus_stress"];
         for (k, part) in json.split('"').enumerate() {
             let is_key = k % 2 == 1 && json.split('"').nth(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
             if is_key && !KNOWN.contains(&part) { return Err(format!("unknown field '{part}'")); }
@@ -268,6 +291,15 @@ impl BrasaConfig {
         };
         if let Some(v) = get_val(json, "surprise_table") { c.surprise_table = v.to_string(); }
         if a.cut != Cut::Fixed && c.surprise_table.is_empty() { return Err("these boundaries need 'surprise_table'".into()); }
+        a.hippo = match get_val(json, "hippocampus") {
+            None | Some("off") => Hippo::Off,
+            Some("stress") => Hippo::Stress,
+            Some("random") => Hippo::Random,
+            Some(v) => return Err(format!("'hippocampus': expected off, stress or random, got '{v}'")),
+        };
+        if a.hippo != Hippo::Off { (a.hippo_entries, a.hippo_stress) = (1 << 19, 1000); }
+        if let Some(v) = get_usize(json, "hippocampus_entries")? { a.hippo_entries = v; }
+        if let Some(v) = get_f32(json, "hippocampus_stress")? { a.hippo_stress = (v * 1000.0).round() as i32; }
         match get_val(json, "positions") {
             None => {}
             Some("table") => a.no_positions = false,

@@ -46,6 +46,7 @@ pub mod data;
 pub mod garimpo;
 pub mod gemm_plan;
 pub mod generate;
+pub mod hippo;
 pub mod memory;
 pub mod memory_eval;
 pub mod precision;

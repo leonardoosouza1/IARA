@@ -99,9 +99,11 @@ pub struct Arch {
     pub liquid: Vec<Option<ParallelLiquid>>,
     /// Table of the adaptive and random boundaries.
     pub surprise: Option<std::sync::Arc<crate::surprise::SurpriseTable>>,
+    /// Memory of block states.
+    pub hippo: Option<crate::hippo::Hippocampus>,
     channels: usize,
     // Copier: per-row records and partial sums.
-    record: Tensor,
+    pub(crate) record: Tensor,
     copy_part: Tensor,
     // Parallel liquid layers: activations per block (one set in recompute mode),
     // then the transients of the backward, shared by all blocks.
@@ -180,6 +182,7 @@ impl Arch {
             })).collect(),
             surprise: (c.arch.cut != Cut::Fixed).then(|| std::sync::Arc::new(
                 crate::surprise::SurpriseTable::load(std::path::Path::new(&c.surprise_table)).unwrap_or_else(|e| panic!("architecture pieces: {e}")))),
+            hippo: crate::hippo::Hippocampus::new(&c.arch),
             channels: s,
             record: zeros(1), copy_part: zeros(1),
             liquid_bufs: Vec::new(), d_out: zeros(1), d_zga: zeros(1), d_in: zeros(1), d_bias: zeros(1),
@@ -189,7 +192,7 @@ impl Arch {
 
     /// Trainable parameters, in arena order.
     pub fn params(&self) -> Vec<&Param> {
-        let mut p: Vec<&Param> = self.copy.iter().collect();
+        let mut p: Vec<&Param> = self.copy.iter().chain(self.hippo.iter().map(|h| &h.gate)).collect();
         for k in &self.links { p.extend([&k.up, &k.up_norm, &k.down, &k.down_norm]); }
         for q in self.liquid.iter().flatten() { p.extend([&q.input, &q.bias, &q.output, &q.gain_attn, &q.gain_liquid]); }
         p
@@ -197,7 +200,7 @@ impl Arch {
 
     /// See [`params`](Self::params).
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
-        let mut p: Vec<&mut Param> = self.copy.iter_mut().collect();
+        let mut p: Vec<&mut Param> = self.copy.iter_mut().chain(self.hippo.iter_mut().map(|h| &mut h.gate)).collect();
         for k in &mut self.links { p.extend([&mut k.up, &mut k.up_norm, &mut k.down, &mut k.down_norm]); }
         for q in self.liquid.iter_mut().flatten() { p.extend([&mut q.input, &mut q.bias, &mut q.output, &mut q.gain_attn, &mut q.gain_liquid]); }
         p
@@ -213,6 +216,7 @@ impl Arch {
             w[n - 1] = COPY_BIAS;
             return Some(w);
         }
+        if name == "brasa.hippo.gate" { return Some(crate::hippo::initial_gate(rng)); }
         let (block, what) = name.strip_prefix("brasa.layer.")?.split_once(".parallel.")?;
         match what {
             "bias" => {
@@ -224,7 +228,7 @@ impl Arch {
         }
     }
 
-    fn layout(&self, t: usize) -> Layout { Layout::new(&self.cfg, t) }
+    pub(crate) fn layout(&self, t: usize) -> Layout { Layout::new(&self.cfg, t) }
 
     /// Device buffers for batches of `b` windows of `t` bytes; `window` batches of training tables.
     #[allow(clippy::too_many_arguments)]
@@ -233,6 +237,7 @@ impl Arch {
             self.record = zeros(b * t * COPY_REC);
             self.copy_part = zeros(COPY_PARTS * COPY_PARAMS);
         }
+        if let Some(h) = &mut self.hippo { h.ensure(b, t, gpu); }
         let half = |len: usize| if prec == Precision::F32 { zeros(1) } else { zeros_in(prec, len) };
         for (l, k) in self.links.iter_mut().enumerate() {
             let (n0, n1) = (b * level_rows(t, l), b * level_rows(t, l + 1));
@@ -271,7 +276,8 @@ impl Arch {
         let rows = (0..n).filter(|&i| self.liquid[i].is_some()).map(|i| b * level_rows(t, self.cfg.level_of(i, n)));
         let widest = rows.clone().max().unwrap_or(0);
         let stored = if recompute { widest } else { rows.sum() };
-        copy + links + stored * s * (4 * p + 4) + widest * p * (4 * s + d) + window * b * self.layout(t).len() * 2
+        let hippo = self.hippo.as_ref().map_or(0, |h| h.bytes(b, t));
+        copy + hippo + links + stored * s * (4 * p + 4) + widest * p * (4 * s + d) + window * b * self.layout(t).len() * 2
     }
 
     /// Tables of the batch `io`: the training window's with `ctl`, else those
@@ -579,7 +585,7 @@ fn scan(name: &'static str, m: &Dims, c: usize, a: &mut Args, gpu: &mut GpuConte
     unsafe { gpu.launch_module_kernel(LIQUID, name, (m.b * c.div_ceil(m.wave)) as u32, BLOCK as u32, 0, a) }.unwrap_or_else(|e| panic!("{name}: {e}"));
 }
 
-fn by_format(prec: Precision, names: [&'static str; 3]) -> &'static str {
+pub(crate) fn by_format(prec: Precision, names: [&'static str; 3]) -> &'static str {
     match prec { Precision::F32 => names[0], Precision::Fp16 => names[1], Precision::Bf16 => names[2] }
 }
 

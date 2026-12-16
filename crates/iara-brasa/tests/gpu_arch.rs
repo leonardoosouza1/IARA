@@ -8,7 +8,8 @@
 use std::ffi::c_void;
 
 use iara_brasa::batched::{BatchInput, StepCtl, StressArgs};
-use iara_brasa::config::{ArchConfig, Copier, Cut};
+use iara_brasa::config::{ArchConfig, Copier, Cut, Hippo};
+use iara_brasa::hippo::{HeldOut, HippoCounters};
 use iara_brasa::gemm_plan::GemmPlan;
 use iara_brasa::generate::Generator;
 use iara_brasa::model::SimpleRng;
@@ -61,9 +62,22 @@ fn cases() -> Vec<(&'static str, BrasaConfig)> {
         ("two scales, adaptive", arch(ArchConfig { cut: Cut::Adaptive, ..two }, 3)),
         ("two scales, random cuts", arch(ArchConfig { cut: Cut::Random, ..two }, 3)),
         ("three scales, adaptive, copier", arch(ArchConfig { cut: Cut::Adaptive, copier: Copier::On, ..three }, 5)),
+        ("hippocampus", arch(hippo(none), 2)),
+        ("hippocampus, copier, adaptive scales", arch(ArchConfig { copier: Copier::On, cut: Cut::Adaptive, ..hippo(two) }, 3)),
         ("two scales, copier, liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b1111, ..two }, 4)),
         ("three scales, copier, some liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b10101, ..three }, 5)),
     ]
+}
+
+/// A small hippocampus that writes every new passage.
+fn hippo(a: ArchConfig) -> ArchConfig { ArchConfig { hippo: Hippo::Stress, hippo_entries: 4096, hippo_stress: -100_000, ..a } }
+
+/// Entries of the very text that is read afterwards, and of another one.
+fn fill_from(m: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, b: usize, t: usize, gpu: &mut GpuContext) {
+    if m.hippo_mut().is_none() { return; }
+    train(m, &text(b * (t + 1), 123), dev, b, t, gpu);
+    train(m, bytes, dev, b, t, gpu);
+    train(m, bytes, dev, b, t, gpu);
 }
 
 /// Text with many repeated words and phrases of irregular length.
@@ -93,10 +107,11 @@ fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
     let mut rng = SimpleRng::new(99);
     for p in m.params_mut() {
         let name = p.name().to_string();
-        if !(name.contains("parallel.gain") || name.contains("parallel.bias") || name.contains("scale.") && name.ends_with("norm") || name.contains("copy.gate")) { continue; }
+        if !(name.contains("parallel.gain") || name.contains("parallel.bias") || name.contains("scale.") && name.ends_with("norm") || name.contains("copy.gate") || name.contains("hippo.gate")) { continue; }
         let mut w: Vec<f32> = p.weight().to_host_f32().unwrap().iter().map(|x| x + uniform(&mut rng, -0.2, 0.2)).collect();
         // A gate that is neither shut nor open.
         if name.contains("copy.gate") { *w.last_mut().unwrap() = -0.5; }
+        if name.contains("hippo.gate") { (w[64], w[66]) = (-0.5, 0.4); }
         unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).unwrap(); }
     }
     m
@@ -133,6 +148,11 @@ fn gradients_match_finite_differences() {
             let dev = gpu.alloc_bytes(bytes.len()).unwrap();
             let mut m = model(&cfg, &mut gpu);
             m.set_recompute_blocks(recompute);
+            fill_from(&mut m, &bytes, dev, b, t, &mut gpu);
+            // The lookup is a constant of the backward: keep it fixed for the differences too.
+            m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
+            m.forward_eval(&io(dev, b, t), &mut gpu);
+            if let Some(h) = m.hippo_mut() { h.hold_lookup = true; }
             let (_, grads) = train(&mut m, &bytes, dev, b, t, &mut gpu);
             m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
             let ptrs: Vec<(GpuPtr, Vec<f32>)> = m.params().iter().map(|p| (GpuPtr(p.weight().ptr() as *mut c_void), p.weight().to_host_f32().unwrap())).collect();
@@ -198,6 +218,7 @@ fn no_look_ahead() {
     let dev = gpu.alloc_bytes(bytes.len()).unwrap();
     for (name, cfg) in cases() {
         let mut m = model(&cfg, &mut gpu);
+        fill_from(&mut m, &bytes, dev, b, t, &mut gpu);
         let before = logits(&mut m, &bytes, dev, b, t, &mut gpu);
         let mut later = 0;
         for k in [0usize, 1, 5, 6, 7, 31, 32, 63, 64, 65, 90, 127, 128, 150, 190] {
@@ -230,11 +251,9 @@ fn evaluation_and_generation_equal_training() {
     let dev = gpu.alloc_bytes(bytes.len()).unwrap();
     for (name, cfg) in cases() {
         let mut m = model(&cfg, &mut gpu);
-        let (loss, _) = train(&mut m, &bytes, dev, b, t, &mut gpu);
-        let rows = m.row_losses(b * t);
+        fill_from(&mut m, &bytes, dev, b, t, &mut gpu);
         let all = logits(&mut m, &bytes, dev, b, t, &mut gpu);
-        assert!(m.sample_losses(b) == loss, "{name}: evaluation differs from training");
-        assert!(m.row_losses(b * t) == rows, "{name}: rows differ");
+        let (loss, rows) = (m.sample_losses(b), m.row_losses(b * t));
         let mut worst = 0.0f64;
         let mut generator = Generator::new(&mut m, &mut gpu);
         for s in 0..b {
@@ -249,6 +268,9 @@ fn evaluation_and_generation_equal_training() {
             }
         }
         generator.free(&mut m, &mut gpu);
+        // Last: a training step writes to the hippocampus once it has answered.
+        assert!(train(&mut m, &bytes, dev, b, t, &mut gpu).0 == loss, "{name}: evaluation differs from training");
+        assert!(m.row_losses(b * t) == rows, "{name}: rows differ");
         println!("{name}: loss {:.4}, generation against training {worst:.1e} nats", loss[0] / t as f32);
         assert!(worst < 1e-4, "{name}: {worst}");
         m.forget_windows(dev, &mut gpu);
@@ -329,4 +351,123 @@ fn sixteen_bit_gradients_agree_with_f32() {
         }
         m.precision = Precision::F32;
     }
+}
+
+fn hippo_model(a: ArchConfig, prec: Precision, gpu: &mut GpuContext) -> BrasaModel {
+    let mut m = model(&arch(a, 2), gpu);
+    m.precision = prec;
+    m
+}
+
+fn counters(m: &mut BrasaModel, gpu: &mut GpuContext) -> HippoCounters { m.hippo_mut().unwrap().counters(gpu) }
+
+/// A passage is held once: meeting it again raises its count. Full memories drop the
+/// oldest entries. Readers never write.
+#[test]
+fn hippocampus_holds_every_passage_once() {
+    let mut gpu = ctx();
+    let (b, t) = (4usize, 192usize);
+    let bytes = text(b * (t + 1), 31);
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    for prec in [Precision::F32, Precision::Fp16, Precision::Bf16] {
+        let mut m = hippo_model(hippo(ArchConfig::default()), prec, &mut gpu);
+        // Distinct passages: the 8 bytes before and after every block end that 16 bytes follow.
+        let rec = records(&m, &bytes, b, t);
+        let len = m.side_len(t);
+        let mut distinct = std::collections::HashSet::new();
+        let mut after = std::collections::HashSet::new();
+        let mut blocks = 0;
+        for s in 0..b {
+            let w = &bytes[s * (t + 1)..][..t + 1];
+            for &e in rec[s * len + t..][..t / 4].iter().filter(|e| **e != u16::MAX && **e as usize + 16 <= t) {
+                let e = e as usize;
+                blocks += 1;
+                let head: Vec<u16> = (0..8).map(|q| if e + q >= 7 { w[e + q - 7] as u16 } else { 256 }).collect();
+                distinct.insert((head, w[e + 1..e + 9].to_vec()));
+                after.insert(w[e + 1..e + 17].to_vec());
+            }
+        }
+        train(&mut m, &bytes, dev, b, t, &mut gpu);
+        let c = counters(&mut m, &mut gpu);
+        assert_eq!(c, HippoCounters { held: distinct.len(), written: distinct.len(), known: 0, last: distinct.len(), blocks }, "{}", prec.name());
+        let mut met = 0;
+        for i in 0..c.held {
+            let (v, n) = m.hippo_mut().unwrap().entry(i, &mut gpu);
+            assert!(after.contains(&v.to_vec()) && n == 1, "entry {i}: {v:?} x {n}");
+        }
+        // The weights did not change: every passage is recognised.
+        train(&mut m, &bytes, dev, b, t, &mut gpu);
+        let d = counters(&mut m, &mut gpu);
+        assert_eq!((d.held, d.known, d.last), (c.held, blocks, 0), "{}", prec.name());
+        for i in 0..d.held { met += m.hippo_mut().unwrap().entry(i, &mut gpu).1 as usize; }
+        assert_eq!(met, d.held + blocks);
+        // Reading, validation and generation leave it as it is.
+        m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
+        m.eval_batches(dev, io(dev, b, t).target, t + 1, t, b, b, &mut gpu);
+        let mut g = Generator::new(&mut m, &mut gpu);
+        g.next_logits(&mut m, &bytes[..50], &mut gpu);
+        g.free(&mut m, &mut gpu);
+        assert_eq!(counters(&mut m, &mut gpu), d);
+        m.forget_windows(dev, &mut gpu);
+        println!("{}: {blocks} blocks, {} distinct passages, held once", prec.name(), c.held);
+    }
+    let mut m = hippo_model(ArchConfig { hippo_entries: 50, ..hippo(ArchConfig::default()) }, Precision::F32, &mut gpu);
+    for s in 0..4 { train(&mut m, &text(b * (t + 1), 200 + s), dev, b, t, &mut gpu); }
+    let c = counters(&mut m, &mut gpu);
+    assert!(c.held == 50 && c.last <= 50 && c.written > 50, "{c:?}");
+}
+
+/// Stress writes what surprised most; the random control writes as many, others.
+#[test]
+fn hippocampus_controls() {
+    let mut gpu = ctx();
+    let (b, t) = (4usize, 192usize);
+    let train_text = text(4 * b * (t + 1), 41);
+    let held = text(6 * (t + 1), 42);
+    let dev = gpu.alloc_bytes(held.len()).unwrap();
+    let none = HeldOut::new(&[]);
+    let cfg = |mode| ArchConfig { hippo: mode, hippo_stress: 700, ..hippo(ArchConfig::default()) };
+    let mut loss = |m: &mut BrasaModel, gpu: &mut GpuContext| -> f32 {
+        m.upload_windows(&held, dev, t + 1, 6, t, gpu).unwrap();
+        m.eval_batches(dev, io(dev, 6, t).target, t + 1, t, 6, 6, gpu)
+    };
+    let mut m = hippo_model(cfg(Hippo::Stress), Precision::F32, &mut gpu);
+    let empty = loss(&mut m, &mut gpu);
+    // An empty memory gives the model without one.
+    let mut plain = model(&arch(ArchConfig { no_positions: false, copier: Copier::Off, liquid_parallel: 0, ..ArchConfig::default() }, 2), &mut gpu);
+    let base = loss(&mut plain, &mut gpu);
+    assert!((empty - base).abs() < 1e-5 * base, "{empty} against {base}");
+    let (writes, skipped) = m.fill_memory(&train_text, &none, b, None, &mut gpu).unwrap();
+    let full = loss(&mut m, &mut gpu);
+    let c = counters(&mut m, &mut gpu);
+    assert!(skipped == 0 && writes.len() == 4 && writes[0] > 0 && c.written < c.blocks / 2, "{writes:?} {c:?}");
+    m.hippo_mut().unwrap().shuffled = true;
+    let shuffled = loss(&mut m, &mut gpu);
+    let mut r = hippo_model(cfg(Hippo::Random), Precision::F32, &mut gpu);
+    let (w2, _) = r.fill_memory(&train_text, &none, b, Some(&writes), &mut gpu).unwrap();
+    let random = loss(&mut r, &mut gpu);
+    assert_eq!(writes, w2, "the random control wrote another number");
+    println!("untrained gate: empty {empty:.4}, filled {full:.4}, shuffled {shuffled:.4}, random writes {random:.4} | writes {writes:?}");
+    assert!(full != empty && shuffled != full && random != full);
+    // Its own choice writes as many as stress would pick from the same batch.
+    let one = &train_text[..b * (t + 1)];
+    let mut a = hippo_model(cfg(Hippo::Stress), Precision::F32, &mut gpu);
+    let mut z = hippo_model(cfg(Hippo::Random), Precision::F32, &mut gpu);
+    train(&mut a, one, dev, b, t, &mut gpu);
+    train(&mut z, one, dev, b, t, &mut gpu);
+    assert_eq!(counters(&mut a, &mut gpu).last, counters(&mut z, &mut gpu).last);
+    // Windows that share a passage with held-out text stay out.
+    let known = HeldOut::new(&[&train_text[10..90]]);
+    let (w, skipped) = m.fill_memory(&train_text, &known, b, None, &mut gpu).unwrap();
+    assert!(skipped >= 1 && w.len() == 3, "{skipped} skipped, {} batches", w.len());
+    // Writing from the text being read helps later windows only, and leaves nothing.
+    m.hippo_mut().unwrap().shuffled = false;
+    let twice = [&held[..2 * (t + 1)], &held[..2 * (t + 1)]].concat();
+    let rows = m.read_and_write(&twice, &mut gpu).unwrap();
+    let part = |k: usize| rows[k * t..(k + 1) * t].iter().sum::<f32>() / t as f32;
+    plain.upload_windows(&held, dev, t + 1, 6, t, &mut gpu).unwrap();
+    plain.forward_eval(&io(dev, 6, t), &mut gpu);
+    assert!((part(0) - plain.sample_losses(1)[0] / t as f32).abs() < 1e-4, "the first window saw a memory");
+    assert!(part(2) < part(0) && part(3) < part(1), "{} {} {} {}", part(0), part(1), part(2), part(3));
+    assert_eq!(counters(&mut m, &mut gpu), HippoCounters::default());
 }
