@@ -176,6 +176,32 @@ fn gradients_agree_with_f32_at_initialisation_and_after_training() {
     }
 }
 
+/// bf16 attention on the matrix cores (CDNA3 builds) is as close to the F32 gradients
+/// as the F32 attention between bf16 products, for both head widths, stored and recomputed.
+#[test]
+fn matrix_core_attention_is_as_accurate_as_f32_attention() {
+    let mut gpu = ctx();
+    let b = 4;
+    let dev = corpus(b, &mut gpu);
+    for (heads, kv) in [(8, 4), (4, 2), (8, 8)] {
+        let mut m = BrasaModel::new(BrasaConfig { n_heads: heads, n_kv_heads: kv, ..BrasaConfig::medium() });
+        m.init_weights(3, &mut gpu);
+        m.init_rope_cache(10000.0, &mut gpu);
+        m.init_adam(&mut gpu);
+        let r = f32_grads(&mut m, dev, b, &mut gpu);
+        for recompute in [false, true] {
+            m.set_recompute_blocks(recompute);
+            let mut e = [0.0; 2];
+            for cores in [false, true] {
+                m.matrix_cores = cores;
+                e[cores as usize] = compare(if cores { "mfma" } else { "f32 " }, &mut m, &r, Precision::Bf16, dev, b, true, None, &mut gpu);
+            }
+            assert!(e[1] < 1.5 * e[0] + 1e-3, "heads {heads}/{kv}: {:.2e} against {:.2e}", e[1], e[0]);
+        }
+        m.set_recompute_blocks(false);
+    }
+}
+
 /// An overflowing step must leave weights, moments and the Adam counter alone
 /// and halve the scale: skipped step + good step == good step, bit for bit.
 #[test]
@@ -208,4 +234,72 @@ fn overflow_skips_the_step_and_halves_the_scale() {
         after
     };
     assert!(run(false, &mut gpu) == run(true, &mut gpu), "a skipped step left a trace");
+}
+
+// ── Liquid blocks and byte-addressed tables ─────────────────────────
+
+fn combined(seed: u64, trust: iara_brasa::memory::Trust, gpu: &mut GpuContext) -> BrasaModel {
+    use iara_brasa::{KeyKind, MemoryConfig};
+    let cfg = BrasaConfig { liquid_layers: 0b1010_1010, ..BrasaConfig::medium() };
+    let mem = MemoryConfig { keys: KeyKind::Words, trust, trust_k: 8.0, slots_log2: Some(20), table_lr_mult: 7.5, gate_init: 1.0, ..Default::default() };
+    let mut m = BrasaModel::with_memory(cfg, mem);
+    m.init_weights(seed, gpu);
+    m.init_rope_cache(10000.0, gpu);
+    m.init_adam(gpu);
+    m
+}
+
+/// Gradients of every parameter and of the tables with 16-bit products against
+/// F32, at initialisation and after training; the loss scale must not reach the tables.
+#[test]
+fn liquid_and_table_gradients_agree_with_f32() {
+    let mut gpu = ctx();
+    let (b, steps) = (2usize, 60usize);
+    let dev = corpus((steps + 1) * b, &mut gpu);
+    // Full trust: evidence counts grow with every pass, so two passes would differ by design.
+    let mut m = combined(1, iara_brasa::memory::Trust::Full, &mut gpu);
+    let tables = |m: &BrasaModel| m.memory.as_ref().unwrap().debug_table_grad();
+    // A learning rate of 0 clears the table gradient and moves no weight.
+    let clear = |m: &mut BrasaModel, gpu: &mut GpuContext| m.optimizer_step_batch(0.9, 0.999, 1e-8, 0.0, gpu);
+    for (tag, train) in [("init   ", 0), ("trained", steps)] {
+        m.precision = Precision::F32;
+        m.gemm_plan = GemmPlan::default();
+        m.ensure_batch(b, T, 1, &mut gpu);
+        for k in 0..train {
+            step(&mut m, dev, b, k * b + b, 3e-4 * ((k + 1) as f32 / 30.0).min(1.0), true, &mut gpu);
+        }
+        let r = f32_grads(&mut m, dev, b, &mut gpu);
+        let t = tables(&m);
+        clear(&mut m, &mut gpu);
+        for (p, planned, recompute, tol) in [(Precision::Fp16, true, false, 2e-2), (Precision::Fp16, false, true, 2e-2), (Precision::Bf16, true, false, 6e-2)] {
+            m.set_recompute_blocks(recompute);
+            let e = compare(tag, &mut m, &r, p, dev, b, planned, None, &mut gpu);
+            let et = agree(tables(&m).iter(), t.iter()).0;
+            clear(&mut m, &mut gpu);
+            m.set_recompute_blocks(false);
+            println!("{tag} {:<4} tables: gradient rel L2 error {et:.2e}", p.name());
+            assert!(e < tol && et < tol, "{tag} {}: {e:.2e}, tables {et:.2e}", p.name());
+        }
+    }
+}
+
+/// A step whose products overflow changes neither the tables nor the weights.
+#[test]
+fn overflow_leaves_the_tables_alone() {
+    let mut gpu = ctx();
+    let b = 2;
+    let dev = corpus(3 * b, &mut gpu);
+    let mut m = combined(3, iara_brasa::memory::Trust::Evidence, &mut gpu);
+    m.precision = Precision::Fp16;
+    m.gemm_plan = plan(&m, Precision::Fp16, b * T);
+    m.ensure_batch(b, T, 1, &mut gpu);
+    step(&mut m, dev, b, 0, 1e-3, true, &mut gpu);
+    step(&mut m, dev, b, b, 1e-3, true, &mut gpu);
+    let table = |m: &BrasaModel| m.memory.as_ref().unwrap().tables.as_ref().unwrap().table.to_host_f32().unwrap();
+    let (w, t) = (state(&m), table(&m));
+    assert!(t.iter().any(|x| *x != 0.0), "the tables did not train");
+    m.set_loss_scale((2.0f32).powi(40));
+    step(&mut m, dev, b, 0, 1e-3, true, &mut gpu);
+    assert!(state(&m) == w && table(&m) == t, "a skipped step changed the model");
+    assert!(m.memory.as_ref().unwrap().debug_table_grad().iter().all(|g| *g == 0.0), "a skipped step left a table gradient");
 }

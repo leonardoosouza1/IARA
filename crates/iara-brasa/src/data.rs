@@ -35,6 +35,8 @@ pub struct ByteBatch {
 pub struct ByteDataset {
     ptr: *const u8,
     len: usize,
+    /// Set when the bytes were built in memory instead of mapped.
+    owned: Option<Vec<u8>>,
 }
 
 unsafe impl Send for ByteDataset {}
@@ -75,7 +77,12 @@ impl ByteDataset {
             libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_SEQUENTIAL);
         }
 
-        Ok(Self { ptr: ptr as *const u8, len })
+        Ok(Self { ptr: ptr as *const u8, len, owned: None })
+    }
+
+    /// A dataset over bytes built in memory.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { ptr: bytes.as_ptr(), len: bytes.len(), owned: Some(bytes) }
     }
 
     /// Total number of bytes in the dataset.
@@ -187,7 +194,7 @@ impl ByteDataset {
 
 impl Drop for ByteDataset {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
+        if self.owned.is_none() && !self.ptr.is_null() && self.len > 0 {
             unsafe {
                 libc::munmap(self.ptr as *mut libc::c_void, self.len);
             }

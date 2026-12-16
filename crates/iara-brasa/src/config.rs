@@ -27,6 +27,13 @@ pub struct BrasaConfig {
     /// Dimension of the byte embedding lookup table (before bit features).
     /// Default: 64. Combined with 8 bit features gives 72 -> projected to d_model.
     pub byte_embed_dim: usize,
+    /// Blocks whose attention is replaced by a liquid layer (bit `i` = block `i`).
+    pub liquid_layers: u64,
+    /// Keep the liquid gates at their initial per-channel constants (control arm).
+    pub liquid_frozen: bool,
+    /// Start the liquid gates with random input weights (logit standard deviation
+    /// about 1) instead of zero: they depend on the input from the first step.
+    pub liquid_gate_random: bool,
 }
 
 impl BrasaConfig {
@@ -47,6 +54,9 @@ impl BrasaConfig {
             conv_kernels: vec![3, 5, 7],
             norm_eps: 1e-6,
             byte_embed_dim: 64,
+            liquid_layers: 0,
+            liquid_frozen: false,
+            liquid_gate_random: false,
         }
     }
 
@@ -62,6 +72,9 @@ impl BrasaConfig {
             conv_kernels: vec![3, 5, 7],
             norm_eps: 1e-6,
             byte_embed_dim: 64,
+            liquid_layers: 0,
+            liquid_frozen: false,
+            liquid_gate_random: false,
         }
     }
 
@@ -77,7 +90,37 @@ impl BrasaConfig {
             conv_kernels: vec![3, 5, 7],
             norm_eps: 1e-6,
             byte_embed_dim: 64,
+            liquid_layers: 0,
+            liquid_frozen: false,
+            liquid_gate_random: false,
         }
+    }
+
+    /// Whether block `i` is a liquid layer.
+    pub fn is_liquid(&self, i: usize) -> bool {
+        i < 64 && self.liquid_layers >> i & 1 == 1
+    }
+
+    /// Number of channels S of a liquid layer.
+    ///
+    /// A liquid layer has four weight matrices and no other parameter: value
+    /// `z`, output gate `g` and time gate `a`, `[S, d_model]` each, and output
+    /// `[d_model, S]`. S is chosen so that the `4 * S * d_model` weights are
+    /// exactly the `d_model * (2 * d_model + 2 * kv_dim)` of the attention it
+    /// replaces (medium: S = 192, 196,608 weights). The gate bias `b` takes no
+    /// extra parameter: the three input projections read a constant 1 in place of
+    /// input channel 0, so column 0 of `a` is `b`.
+    pub fn liquid_dim(&self) -> usize {
+        (self.d_model + self.n_kv_heads * (self.d_model / self.n_heads)) / 2
+    }
+
+    /// Initial gate logit of liquid channel `s`: time constants from 1 to
+    /// `max_seq_len` steps, log-uniform over the channels, `a = 1 - exp(-1 / tau)`.
+    pub fn liquid_bias(&self, s: usize) -> f32 {
+        let last = (self.liquid_dim() - 1).max(1) as f64;
+        let tau = (self.max_seq_len as f64).powf(s as f64 / last);
+        // logit(1 - e^-x) = ln(e^x - 1)
+        (1.0 / tau).exp_m1().ln() as f32
     }
 
     /// Total input dimension after byte embedding + bit features.

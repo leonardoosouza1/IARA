@@ -45,12 +45,18 @@ pub mod data;
 pub mod garimpo;
 pub mod gemm_plan;
 pub mod generate;
+pub mod memory;
+pub mod memory_eval;
 pub mod precision;
 pub mod model;
+pub mod probe;
+pub mod resume;
 pub mod stress;
 pub mod trainer;
+pub mod twins;
 
 pub use config::BrasaConfig;
 pub use data::{ByteBatch, ByteDataset, ByteLoader};
+pub use memory::{KeyKind, MemoryConfig};
 pub use model::BrasaModel;
 pub use trainer::{BrasaTrainConfig, BrasaTrainer, BrasaMetrics};

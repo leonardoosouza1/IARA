@@ -67,6 +67,8 @@ pub(crate) enum Key {
     Kernel(usize),
     /// Library call or memory operation.
     Label(&'static str),
+    /// Matrix product: element type, transposes and sizes as passed to hipBLAS, batch count.
+    Gemm { ty: i32, ta: bool, tb: bool, m: i32, n: i32, k: i32, batch: i32 },
 }
 
 struct Row {
@@ -144,6 +146,11 @@ pub(crate) fn measure<R>(key: Key, op: impl FnOnce() -> R) -> R {
 fn name_of(key: Key) -> String {
     match key {
         Key::Label(s) => s.to_string(),
+        Key::Gemm { ty, ta, tb, m, n, k, batch } => {
+            let t = |t: bool| if t { 'T' } else { 'N' };
+            let ty = match ty { ffi::HIP_R_16F => "fp16", ffi::HIP_R_16BF => "bf16", _ => "f32" };
+            format!("gemm {ty} {}{} {m}x{n}x{k} b{batch}", t(ta), t(tb))
+        }
         Key::Kernel(f) => {
             let p = unsafe { ffi::hipKernelNameRef(f as ffi::hipFunction_t) };
             if p.is_null() {
@@ -179,13 +186,18 @@ pub fn report() -> String {
 
     let mut s = String::new();
     let _ = writeln!(s, "\n[kprof] GPU work by kernel (synchronised around every launch: wall time is inflated; each GPU time includes ~6 us of overhead)");
-    let _ = writeln!(s, "{:<36} {:>9} {:>11} {:>6} {:>10} {:>11} {:>9}",
-        "kernel", "launches", "gpu ms", "gpu %", "gpu us/ea", "host ms", "host us/ea");
+    let _ = writeln!(s, "{:<36} {:>9} {:>11} {:>6} {:>10} {:>11} {:>9} {:>8}",
+        "kernel", "launches", "gpu ms", "gpu %", "gpu us/ea", "host ms", "host us/ea", "TFLOPS");
     for r in &rows {
         let n = r.count as f64;
-        let _ = writeln!(s, "{:<36} {:>9} {:>11.2} {:>6.1} {:>10.1} {:>11.2} {:>9.1}",
+        let speed = match r.key {
+            Key::Gemm { m, n: cols, k, batch, .. } if r.gpu_ms > 0.0 =>
+                format!("{:.1}", 2e-9 * m as f64 * cols as f64 * k as f64 * batch as f64 * n / r.gpu_ms),
+            _ => String::new(),
+        };
+        let _ = writeln!(s, "{:<36} {:>9} {:>11.2} {:>6.1} {:>10.1} {:>11.2} {:>9.1} {:>8}",
             r.name, r.count, r.gpu_ms, r.gpu_ms / gpu.max(1e-12) * 100.0,
-            r.gpu_ms * 1e3 / n, r.host_us * 1e-3, r.host_us / n);
+            r.gpu_ms * 1e3 / n, r.host_us * 1e-3, r.host_us / n, speed);
     }
     let _ = writeln!(s, "{:<36} {:>9} {:>11.2} {:>6.1} {:>10} {:>11.2}   (profiled wall {:.0} ms)",
         "total", count, gpu, 100.0, "", host * 1e-3, wall);

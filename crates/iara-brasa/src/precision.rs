@@ -57,6 +57,17 @@ impl Precision {
         }
     }
 
+    /// Host value of one stored 16-bit number.
+    pub(crate) fn widen(self, h: u16) -> f32 {
+        if self == Self::Bf16 { return f32::from_bits((h as u32) << 16); }
+        let (sign, e, m) = ((h as u32 & 0x8000) << 16, (h as u32 >> 10) & 31, h as u32 & 0x3FF);
+        match e {
+            0 => f32::from_bits(sign | (m as f32 * 2f32.powi(-24)).to_bits()),
+            31 => f32::from_bits(sign | 0x7F80_0000 | m << 13),
+            _ => f32::from_bits(sign | (e + 112) << 23 | m << 13),
+        }
+    }
+
     /// Bytes per element of the matrix-product operands.
     pub fn bytes(self) -> usize {
         if self == Self::F32 { 4 } else { 2 }
@@ -85,6 +96,16 @@ impl Precision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widen_known_values() {
+        for (h, x) in [(0x3C00u16, 1.0f32), (0xC000, -2.0), (0x7BFF, 65504.0), (0x0001, 5.960_464_5e-8), (0x8400, -6.103_515_6e-5), (0x3555, 0.333_251_95)] {
+            assert_eq!(Precision::Fp16.widen(h), x);
+        }
+        assert_eq!(Precision::Fp16.widen(0xFC00), f32::NEG_INFINITY);
+        assert!(Precision::Fp16.widen(0x7E00).is_nan());
+        assert_eq!(Precision::Bf16.widen(0xBF80), -1.0);
+    }
 
     #[test]
     fn names_round_trip() {

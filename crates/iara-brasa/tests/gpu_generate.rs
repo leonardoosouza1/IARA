@@ -47,12 +47,22 @@ fn logits_match_without_the_batched_forward() {
     check(cfg, &[max, 1, 29, 100]);
 }
 
+/// 16-bit logits are widened on the host (they used to be refused).
 #[test]
-#[should_panic(expected = "logits_row needs F32 buffers")]
-fn sixteen_bit_logits_are_refused() {
+fn sixteen_bit_logits_are_close_to_f32() {
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
-    let mut m = BrasaModel::new(BrasaConfig::tiny());
-    m.precision = iara_brasa::precision::Precision::Fp16;
-    m.ensure_batch(1, 32, 1, &mut gpu);
-    m.logits_row(0, &mut [0.0; 256], &mut gpu);
+    let text: Vec<u8> = (0..64u32).map(|i| (i * 7 % 96 + 32) as u8).collect();
+    let mut rows = Vec::new();
+    for prec in [iara_brasa::precision::Precision::F32, iara_brasa::precision::Precision::Fp16] {
+        let mut m = BrasaModel::new(BrasaConfig::tiny());
+        m.init_weights(3, &mut gpu);
+        m.init_rope_cache(10000.0, &mut gpu);
+        m.precision = prec;
+        let mut g = Generator::new(&mut m, &mut gpu);
+        rows.push(g.next_logits(&mut m, &text, &mut gpu).to_vec());
+        g.free(&mut gpu);
+    }
+    let gap = rows[0].iter().zip(&rows[1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("largest F32 - fp16 logit gap {gap:.5}");
+    assert!(gap < 0.05, "{gap}");
 }

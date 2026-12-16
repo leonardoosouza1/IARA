@@ -100,6 +100,39 @@ pub enum BrasaArgs {
     Bench(BrasaBenchArgs),
     /// Show BRASA model info.
     Info(BrasaInfoArgs),
+    /// Measure a checkpoint on broken text and sample from it.
+    Probe(BrasaProbeArgs),
+    /// Evaluate a checkpoint with byte-addressed memories.
+    MemoryEval(BrasaTrainArgs),
+}
+
+/// Arguments for `iara brasa probe`.
+#[derive(Debug, Default)]
+pub struct BrasaProbeArgs {
+    /// Path to checkpoint file.
+    pub checkpoint: String,
+    /// Held-out byte file.
+    pub data: String,
+    /// Preset name.
+    pub preset: String,
+    /// Blocks that are liquid layers (bit mask).
+    pub liquid_layers: u64,
+    /// Liquid gates frozen at their initial constants.
+    pub liquid_frozen: bool,
+    /// Address tables the checkpoint was trained with (as in training).
+    pub memory_keys: Option<String>,
+    /// Addresses never met in training read nothing, and the training file that tells which were met.
+    pub memory_keys_seen: bool,
+    pub memory_trust: Option<String>,
+    pub seen_in: Option<String>,
+    /// Broken versions per window and kind.
+    pub draws: usize,
+    /// Seed of the corruptions and of the sampling.
+    pub seed: u64,
+    /// Texts to continue (0 = none).
+    pub samples: usize,
+    /// Bytes generated per text.
+    pub sample_bytes: usize,
 }
 
 /// Arguments for `iara brasa train`.
@@ -143,6 +176,24 @@ pub struct BrasaTrainArgs {
     pub seed: Option<u64>,
     /// Stop after N optimizer steps.
     pub max_steps: Option<u64>,
+    /// Newest checkpoints to keep besides one per hour (0 = all).
+    pub keep_last: usize,
+    /// Continue from the newest checkpoint of this directory.
+    pub resume: Option<String>,
+    /// Local clock time `HH:MM` at which the run ends with a checkpoint.
+    pub stop_at: Option<String>,
+    /// File whose appearance ends the run (default: `STOP` in the output directory).
+    pub stop_file: Option<String>,
+    /// Second held-out file and how many of its bytes to use.
+    pub val_data2: Option<String>,
+    pub val_data2_bytes: Option<usize>,
+    /// Continue the fixed prompts every N steps, M bytes each.
+    pub sample_every: usize,
+    pub sample_bytes: Option<usize>,
+    /// Length of the run in steps: cosine horizon and end.
+    pub total_steps: Option<u64>,
+    /// Linear warm-up steps (default: total / 20, between 10 and 200).
+    pub warmup_steps: Option<u64>,
     /// Held-out byte file.
     pub val_data: Option<String>,
     /// Evaluate held-out loss every N steps (0 = only at the end).
@@ -177,10 +228,83 @@ pub struct BrasaTrainArgs {
     pub garimpo_check: Option<bool>,
     /// GEMM plan file: read if it exists, tuned once and written otherwise.
     pub gemm_plan: Option<String>,
+    /// Blocks whose attention becomes a liquid layer (bit mask).
+    pub liquid_layers: u64,
+    /// Keep the liquid gates at their initial constants.
+    pub liquid_frozen: bool,
+    /// Start the liquid gates with random input weights.
+    pub liquid_gate_random: bool,
+    /// Cohesion loss: kind of twin (see `twins.rs`).
+    pub twins: Option<String>,
+    /// Cohesion loss: weight lambda.
+    pub twin_lambda: Option<f32>,
+    /// Cohesion loss: margin in nats per window.
+    pub twin_margin: Option<f32>,
+    /// Address tables: off | pins | ngram, and the wrong-address control.
+    pub memory_keys: Option<String>,
+    pub memory_keys_wrong: bool,
+    pub memory_keys_checked: bool,
+    pub memory_keys_seen: bool,
+    /// Trust in looked-up rows: full | evidence | garimpo | garimpo-rows, and k of evidence.
+    pub memory_trust: Option<String>,
+    pub memory_trust_k: Option<f32>,
+    /// log2 of the evidence slots per table.
+    pub memory_slots_log2: Option<usize>,
+    /// Weight decay of touched rows; fraction of training samples that read nothing.
+    pub memory_row_decay: Option<f32>,
+    pub memory_drop: Option<f32>,
+    /// Second held-out file, scored once after training; both are dumped per position.
+    pub extra_val: Option<String>,
+    /// Learning rate of the tables relative to the model (default 10).
+    pub memory_lr_mult: Option<f32>,
+    /// Initial gate of the tables (default 1).
+    pub memory_gate_init: Option<f32>,
+    /// Count memory in the logits, its wrong-context control and initial coefficient.
+    pub count_memory: bool,
+    pub count_memory_wrong: bool,
+    /// Contexts of the counts: raw (default) | pins | ngram | words.
+    pub count_keys: Option<String>,
+    pub count_alpha_init: Option<f32>,
+    /// Skip contexts never met; let the coefficient see the memory features.
+    pub count_met: bool,
+    pub count_features: bool,
+    /// Start from the weights of a checkpoint.
+    pub init_from: Option<String>,
+    /// Build the counts from this file, then freeze them.
+    pub counts_from: Option<String>,
+    /// Train only the count coefficient.
+    pub fit_mixer: bool,
+    /// memory-eval: write the per-position losses here (f32).
+    pub dump: Option<String>,
+    /// memory-eval: training file for the seen/unseen split (default: --counts-from).
+    pub seen_in: Option<String>,
+    /// memory-eval: the count memory alone, without the network.
+    pub count_alone: bool,
+    /// memory-eval: the counts keep learning from the held-out windows already scored.
+    pub count_online: bool,
+    /// memory-eval: split by which table addresses occur in the --seen-in file.
+    pub address_report: bool,
+    /// memory-eval: per-position losses (--dump) of another arm.
+    pub compare: Option<String>,
+    /// memory-eval: bytes to sample after each built-in prompt.
+    pub sample: usize,
+    /// memory-eval: scoring batch (default: --batch-size).
+    pub eval_batch: Option<usize>,
     /// Format of the matrix products: f32 (default), fp16 or bf16.
     pub precision: Option<String>,
     /// Launch every kernel on every step instead of replaying a recorded step.
     pub no_recorded_step: bool,
+}
+
+/// Block list such as `1,3,5,7` as a bit mask.
+fn parse_layer_mask(list: &str) -> u64 {
+    list.split(',').fold(0, |m, s| match s.trim().parse::<u32>() {
+        Ok(i) if i < 64 => m | 1 << i,
+        _ => {
+            eprintln!("error: bad block index '{s}' in --liquid-layers");
+            process::exit(1);
+        }
+    })
 }
 
 /// Take the value after flag `args[*i]`, parsed as `T`, or exit with an error.
@@ -404,6 +528,17 @@ OPTIONS:
     --max-grad-norm <V> Global-norm gradient clipping (0 or absent = no clipping)
     --seed <N>          Seed for weight init and all PRNGs (default: 42)
     --max-steps <N>     Stop after N steps (cosine horizon unchanged)
+    --keep-last <N>     Keep the N newest checkpoints and the first of every hour (default 0 = keep all)
+    --resume <DIR>      Continue from the newest checkpoint in DIR (baseline and liquid runs); same flags as
+                        the first run: bit-identical to a run that was never interrupted
+    --stop-at <HH:MM>   End at this local clock time with a final checkpoint (the schedule keeps its length)
+    --stop-file <PATH>  End when this file appears (default: STOP in --output)
+    --val-data2 <PATH>  Second held-out file, logged as 'val2 step'
+    --val-data2-bytes <N>  Use only its first N bytes
+    --sample-every <N>  Every N steps continue 3 fixed prompts into samples.txt in --output (0 = never)
+    --sample-bytes <N>  Bytes per continuation (default 200)
+    --total-steps <N>   Length of the run: cosine horizon and end (default: all the data)
+    --warmup-steps <N>  Linear warm-up (default: total / 20, between 10 and 200)
     --val-data <PATH>   Held-out byte file (non-overlapping windows, forward only)
     --val-every <N>     Held-out eval every N steps (0 = only at the end)
 
@@ -439,12 +574,56 @@ OPTIONS:
     --garimpo-log <FILE>    write per-evaluation per-layer frozen counts
     --garimpo-replay <FILE> controls: counts from a ric run's --garimpo-log
     --garimpo-check         verify frozen rows are bit-identical between evaluations
+    --liquid-layers <LIST>  blocks whose attention is replaced by a liquid layer, e.g. 1,3,5,7
+                            (same number of weights)
+    --liquid-frozen         control: the time gates stay at their initial constants
+    --liquid-gate-random    start the time gates with random input weights instead of zero
+    --twins <KIND>          cohesion loss: every window trains with a broken twin; loss =
+                            NLL_real + lambda * softplus(margin - (NLL_twin - NLL_real)).
+                            swap | shuffle-words | foreign-sentence | agreement | other-window
+    --twin-lambda <L>       weight of the cohesion term (needed with --twins)
+    --twin-margin <M>       margin in nats per window (needed with --twins)
     --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
     --precision <P>         f32 (default) | fp16 | bf16: format of the matrix products. Weights,
                             AdamW, norms, softmax, loss and sums stay F32. fp16 uses dynamic
                             loss scaling; bf16 is for CDNA3 (slow on RDNA2)
     --no-recorded-step      launch every kernel on every step (default: record the step once,
                             replay it with one call; same results)
+
+  Memories (whole-batch step only):
+    --memory-keys <K>       off | pins | ngram | words | board | mix24 | mix4: three trained tables addressed by the bytes so far
+    --memory-keys-wrong     control: addresses of another window of the batch
+    --memory-keys-seen      an address never met in an earlier batch reads zeros (memory-eval: needs --seen-in)
+    --memory-trust <T>      full (default) | evidence: row x n/(n+k) | garimpo: row used only if the mean benefit of its
+                            address beats 2 ln(M) x variance of the mean | garimpo-rows: the same, one record per row
+    --memory-trust-k <V>    k of evidence (default 8)
+    --memory-slots-log2 <N> evidence slots per table = 2^N, 4 bytes each, 3 tables (default 25; addresses that
+                            share a slot add up their counts: long corpora need more slots)
+    --memory-row-decay <V>  weight decay of touched rows (default 0)
+    --memory-drop <P>       fraction of training samples that read nothing from the tables (default 0)
+    --extra-val <file>      second held-out file scored after training; both files dumped per position
+    --memory-keys-checked   a row answers only to the address that owns it (majority vote), others read zeros
+    --memory-lr-mult <V>    learning rate of the tables relative to --lr (default 10)
+    --memory-gate-init <V>  initial per-channel gate (default 1; tables start at zero)
+    --count-memory          add alpha(h) * log p of online next-byte counts (orders 3, 4, 6) to the logits
+    --count-memory-wrong    control: counts queried with the contexts of another window
+    --count-keys <K>        contexts of the counts: raw (default) | pins | ngram | words | board | mix24 | mix4
+    --count-met             skip contexts never met in an earlier batch (they read another context sharing the row)
+    --count-features        alpha also sees the evidence per order and how the memory did on the last 32 bytes
+    --count-alpha-init <V>  initial alpha (default 0)
+    --init-from <ckpt>      start from the weights of a checkpoint
+    --counts-from <file>    build the counts from this training file, then keep them frozen
+    --fit-mixer             train only alpha (needs --init-from and --counts-from)
+
+  iara brasa memory-eval (same model flags, --init-from, --counts-from, --val-data):
+    --dump <file>           per-position losses (f32, nats)
+    --seen-in <file>        split positions by whether their last 6 bytes occur in this file
+    --count-alone           the count memory without the network
+    --address-report        split by which table addresses occur in the --seen-in file
+    --compare <file>        losses (--dump) of another arm, shown next to the address report
+    --count-online          add each scored held-out batch to the counts (score first)
+    --sample <N>            sample N bytes after each built-in prompt
+    --eval-batch <N>        scoring batch (default: --batch-size, which also sets the count replay)
     --help              Show this help message
 
 EXAMPLES:
@@ -877,8 +1056,13 @@ fn parse_brasa(args: &[String]) -> Cli {
     match sub {
         "train" => parse_brasa_train(&args[1..]),
         "generate" => parse_brasa_generate(&args[1..]),
+        "memory-eval" => match parse_brasa_train(&args[1..]) {
+            Cli::Brasa(BrasaArgs::Train(a)) => Cli::Brasa(BrasaArgs::MemoryEval(a)),
+            other => other,
+        },
         "bench" => parse_brasa_bench(&args[1..]),
         "info" => parse_brasa_info(&args[1..]),
+        "probe" => parse_brasa_probe(&args[1..]),
         other => {
             eprintln!("error: unknown brasa subcommand '{other}'");
             eprintln!();
@@ -1026,8 +1210,72 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                 // Alias of --stress-mode scale.
                 stress_guided = Some(true);
             }
+            "--memory-keys" => {
+                let m: String = take_val(args, &mut i, "--memory-keys");
+                if !matches!(m.as_str(), "off" | "pins" | "ngram" | "words" | "board" | "mix24" | "mix4") {
+                    eprintln!("error: --memory-keys must be off, pins, ngram, words, board, mix24 or mix4");
+                    process::exit(1);
+                }
+                extra.memory_keys = Some(m);
+            }
+            "--memory-keys-wrong" => extra.memory_keys_wrong = true,
+            "--memory-trust" => {
+                let m: String = take_val(args, &mut i, "--memory-trust");
+                if !matches!(m.as_str(), "full" | "evidence" | "garimpo" | "garimpo-rows") {
+                    eprintln!("error: --memory-trust must be full, evidence, garimpo or garimpo-rows");
+                    process::exit(1);
+                }
+                extra.memory_trust = Some(m);
+            }
+            "--memory-trust-k" => extra.memory_trust_k = Some(take_val(args, &mut i, "--memory-trust-k")),
+            "--memory-row-decay" => extra.memory_row_decay = Some(take_val(args, &mut i, "--memory-row-decay")),
+            "--memory-drop" => extra.memory_drop = Some(take_val(args, &mut i, "--memory-drop")),
+            "--extra-val" => extra.extra_val = Some(take_val(args, &mut i, "--extra-val")),
+            "--memory-keys-seen" => extra.memory_keys_seen = true,
+            "--memory-keys-checked" => extra.memory_keys_checked = true,
+            "--memory-lr-mult" => extra.memory_lr_mult = Some(take_val(args, &mut i, "--memory-lr-mult")),
+            "--memory-gate-init" => extra.memory_gate_init = Some(take_val(args, &mut i, "--memory-gate-init")),
+            "--count-memory" => extra.count_memory = true,
+            "--count-memory-wrong" => {
+                extra.count_memory = true;
+                extra.count_memory_wrong = true;
+            }
+            "--count-keys" => {
+                let m: String = take_val(args, &mut i, "--count-keys");
+                if !matches!(m.as_str(), "raw" | "pins" | "ngram" | "words" | "board" | "mix24" | "mix4") {
+                    eprintln!("error: --count-keys must be raw, pins, ngram, words, board, mix24 or mix4");
+                    process::exit(1);
+                }
+                extra.count_memory = true;
+                extra.count_keys = Some(m);
+            }
+            "--count-met" => extra.count_met = true,
+            "--count-features" => extra.count_features = true,
+            "--count-alpha-init" => extra.count_alpha_init = Some(take_val(args, &mut i, "--count-alpha-init")),
+            "--init-from" => extra.init_from = Some(take_val(args, &mut i, "--init-from")),
+            "--counts-from" => extra.counts_from = Some(take_val(args, &mut i, "--counts-from")),
+            "--fit-mixer" => extra.fit_mixer = true,
+            "--dump" => extra.dump = Some(take_val(args, &mut i, "--dump")),
+            "--seen-in" => extra.seen_in = Some(take_val(args, &mut i, "--seen-in")),
+            "--address-report" => extra.address_report = true,
+            "--compare" => extra.compare = Some(take_val(args, &mut i, "--compare")),
+            "--count-online" => extra.count_online = true,
+            "--count-alone" => extra.count_alone = true,
+            "--eval-batch" => extra.eval_batch = Some(take_val(args, &mut i, "--eval-batch")),
+            "--sample" => extra.sample = take_val(args, &mut i, "--sample"),
             "--seed" => extra.seed = Some(take_val(args, &mut i, "--seed")),
             "--max-steps" => extra.max_steps = Some(take_val(args, &mut i, "--max-steps")),
+            "--keep-last" => extra.keep_last = take_val(args, &mut i, "--keep-last"),
+            "--resume" => extra.resume = Some(take_val(args, &mut i, "--resume")),
+            "--stop-at" => extra.stop_at = Some(take_val(args, &mut i, "--stop-at")),
+            "--stop-file" => extra.stop_file = Some(take_val(args, &mut i, "--stop-file")),
+            "--val-data2" => extra.val_data2 = Some(take_val(args, &mut i, "--val-data2")),
+            "--val-data2-bytes" => extra.val_data2_bytes = Some(take_val(args, &mut i, "--val-data2-bytes")),
+            "--sample-every" => extra.sample_every = take_val(args, &mut i, "--sample-every"),
+            "--sample-bytes" => extra.sample_bytes = Some(take_val(args, &mut i, "--sample-bytes")),
+            "--total-steps" => extra.total_steps = Some(take_val(args, &mut i, "--total-steps")),
+            "--warmup-steps" => extra.warmup_steps = Some(take_val(args, &mut i, "--warmup-steps")),
+            "--memory-slots-log2" => extra.memory_slots_log2 = Some(take_val(args, &mut i, "--memory-slots-log2")),
             "--val-data" => extra.val_data = Some(take_val(args, &mut i, "--val-data")),
             "--val-every" => extra.val_every = Some(take_val(args, &mut i, "--val-every")),
             "--stress-mode" => {
@@ -1069,6 +1317,12 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--garimpo-log" => extra.garimpo_log = Some(take_val(args, &mut i, "--garimpo-log")),
             "--garimpo-replay" => extra.garimpo_replay = Some(take_val(args, &mut i, "--garimpo-replay")),
             "--garimpo-check" => extra.garimpo_check = Some(true),
+            "--liquid-layers" => extra.liquid_layers = parse_layer_mask(&take_val::<String>(args, &mut i, "--liquid-layers")),
+            "--liquid-frozen" => extra.liquid_frozen = true,
+            "--liquid-gate-random" => extra.liquid_gate_random = true,
+            "--twins" => extra.twins = Some(take_val(args, &mut i, "--twins")),
+            "--twin-lambda" => extra.twin_lambda = Some(take_val(args, &mut i, "--twin-lambda")),
+            "--twin-margin" => extra.twin_margin = Some(take_val(args, &mut i, "--twin-margin")),
             "--gemm-plan" => extra.gemm_plan = Some(take_val(args, &mut i, "--gemm-plan")),
             "--precision" => extra.precision = Some(take_val(args, &mut i, "--precision")),
             "--no-recorded-step" => extra.no_recorded_step = true,
@@ -1291,6 +1545,60 @@ fn parse_brasa_bench(args: &[String]) -> Cli {
 
     let prompt = prompt.unwrap_or_else(|| BenchArgs::DEFAULT_PROMPT.to_string());
     Cli::Brasa(BrasaArgs::Bench(BrasaBenchArgs { model_path, prompt }))
+}
+
+const BRASA_PROBE_HELP: &str = "\
+iara brasa probe -- surprise of a checkpoint on broken held-out text, and samples
+
+USAGE:
+    iara brasa probe --checkpoint <path> --data <held-out file> [OPTIONS]
+
+OPTIONS:
+    --preset <NAME>         Model preset (default: medium)
+    --liquid-layers <LIST>  as in training
+    --liquid-frozen         as in training
+    --memory-keys <K>       as in training
+    --memory-keys-seen      as in training; needs --seen-in <training file>
+    --memory-trust <T>      as in training (k = 8); evidence needs --seen-in <training file>
+    --draws <N>             broken versions per window and kind (default: 2; 0 = loss only)
+    --seed <N>              corruption and sampling seed (default: 1)
+    --samples <N>           continue N held-out prompts of 256 bytes (default: 0)
+    --sample-bytes <N>      bytes per continuation (default: 400)";
+
+fn parse_brasa_probe(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_PROBE_HELP}");
+        process::exit(0);
+    }
+    let mut a = BrasaProbeArgs { preset: "medium".into(), draws: 2, seed: 1, sample_bytes: 400, ..Default::default() };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--checkpoint" => a.checkpoint = take_val(args, &mut i, "--checkpoint"),
+            "--data" => a.data = take_val(args, &mut i, "--data"),
+            "--preset" => a.preset = take_val(args, &mut i, "--preset"),
+            "--liquid-layers" => a.liquid_layers = parse_layer_mask(&take_val::<String>(args, &mut i, "--liquid-layers")),
+            "--liquid-frozen" => a.liquid_frozen = true,
+            "--memory-keys-seen" => a.memory_keys_seen = true,
+            "--memory-trust" => a.memory_trust = Some(take_val(args, &mut i, "--memory-trust")),
+            "--seen-in" => a.seen_in = Some(take_val(args, &mut i, "--seen-in")),
+            "--memory-keys" => a.memory_keys = Some(take_val(args, &mut i, "--memory-keys")),
+            "--draws" => a.draws = take_val(args, &mut i, "--draws"),
+            "--seed" => a.seed = take_val(args, &mut i, "--seed"),
+            "--samples" => a.samples = take_val(args, &mut i, "--samples"),
+            "--sample-bytes" => a.sample_bytes = take_val(args, &mut i, "--sample-bytes"),
+            other => {
+                eprintln!("error: unknown option '{other}' for brasa probe\n\n{BRASA_PROBE_HELP}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if a.checkpoint.is_empty() || a.data.is_empty() {
+        eprintln!("error: brasa probe needs --checkpoint and --data\n\n{BRASA_PROBE_HELP}");
+        process::exit(1);
+    }
+    Cli::Brasa(BrasaArgs::Probe(a))
 }
 
 fn parse_brasa_info(args: &[String]) -> Cli {

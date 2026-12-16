@@ -53,29 +53,44 @@ FT_INLINE void ft_order(int idx, int B, int heads, int nt, int& slot, int& rank)
     rank = r / n;
 }
 
+// Two neighbouring channels: one packed instruction on CDNA3 (v_pk_fma_f32), two
+// plain ones elsewhere. Spelling the pairs out keeps them next to each other in
+// the registers, as the loads deliver them; left to itself the compiler pairs
+// (0, 2) and (1, 3) and spends a third of the loop on moves.
+typedef float ft2 __attribute__((ext_vector_type(2)));
+
 // dot(v, s) with four independent partial sums (shorter dependency chains).
 // v lives in vector registers, s is a uniform row.
 template <int DH>
-FT_INLINE float ft_dot(const float (&v)[DH], const float* __restrict__ s) {
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+FT_INLINE float ft_dot(const ft2 (&v)[DH / 2], const ft2* __restrict__ s) {
+    ft2 a = {0.f, 0.f}, b = {0.f, 0.f};
 #pragma unroll
-    for (int c = 0; c < DH; c += 4) {
-        a0 += v[c] * s[c];
-        a1 += v[c + 1] * s[c + 1];
-        a2 += v[c + 2] * s[c + 2];
-        a3 += v[c + 3] * s[c + 3];
+    for (int c = 0; c < DH / 2; c += 2) {
+        a += v[c] * s[c];
+        b += v[c + 1] * s[c + 1];
     }
-    return (a0 + a1) + (a2 + a3);
+    return (a.x + a.y) + (b.x + b.y);
 }
+
+// v += w * s for one uniform row.
+template <int DH>
+FT_INLINE void ft_axpy(ft2 (&v)[DH / 2], float w, const ft2* __restrict__ s) {
+    const ft2 ww = {w, w};
+#pragma unroll
+    for (int c = 0; c < DH / 2; c++) v[c] += ww * s[c];
+}
+
+FT_INLINE const ft2* ft_row(const float* p) { return (const ft2*)p; }
 
 // Inverse RoPE rotation of one head row (halves convention, see rope.hip).
 template <int DH>
-FT_INLINE void ft_unrotate(float (&g)[DH], const float* __restrict__ cs, const float* __restrict__ sn) {
+FT_INLINE void ft_unrotate(ft2 (&g)[DH / 2], const float* __restrict__ cos_row, const float* __restrict__ sin_row) {
+    const ft2 *cs = ft_row(cos_row), *sn = ft_row(sin_row);
 #pragma unroll
-    for (int c = 0; c < DH / 2; c++) {
-        float g0 = g[c], g1 = g[c + DH / 2];
+    for (int c = 0; c < DH / 4; c++) {
+        ft2 g0 = g[c], g1 = g[c + DH / 4];
         g[c]          =  g0 * cs[c] + g1 * sn[c];
-        g[c + DH / 2] = -g0 * sn[c] + g1 * cs[c];
+        g[c + DH / 4] = -g0 * sn[c] + g1 * cs[c];
     }
 }
 
@@ -100,9 +115,9 @@ FT_INLINE void ft_fwd(const float* __restrict__ X, float* __restrict__ O, float*
     const float* Vh = Kh + KV * DH;
     const float* qr = Xb + (size_t)rc * ld + h * DH;
 
-    float q[DH], o[DH];
+    ft2 q[DH / 2], o[DH / 2];
 #pragma unroll
-    for (int c = 0; c < DH; c++) { q[c] = qr[c] * scale; o[c] = 0.f; }
+    for (int c = 0; c < DH / 2; c++) { q[c] = ft_row(qr)[c] * scale; o[c] = 0.f; }
 
     float m = -INFINITY, l = 0.f;
     for (int j0 = 0; j0 < jend; j0 += FT_TILE) {
@@ -112,31 +127,29 @@ FT_INLINE void ft_fwd(const float* __restrict__ X, float* __restrict__ O, float*
         for (int t = 0; t < FT_TILE; t++) {
             int j = j0 + t;
             int jc = j < T ? j : T - 1;
-            float d = ft_dot<DH>(q, Kh + (size_t)jc * ld);
+            float d = ft_dot<DH>(q, ft_row(Kh + (size_t)jc * ld));
             s[t] = (j <= rc && j < T) ? d : -INFINITY;
             mn = fmaxf(mn, s[t]);
         }
         float corr = __expf(m - mn);
         l *= corr;
 #pragma unroll
-        for (int c = 0; c < DH; c++) o[c] *= corr;
+        for (int c = 0; c < DH / 2; c++) o[c] *= corr;
 #pragma unroll
         for (int t = 0; t < FT_TILE; t++) {
             int j = j0 + t;
             int jc = j < T ? j : T - 1;
-            const float* v = Vh + (size_t)jc * ld;
             float p = __expf(s[t] - mn);
             l += p;
-#pragma unroll
-            for (int c = 0; c < DH; c++) o[c] += p * v[c];
+            ft_axpy<DH>(o, p, ft_row(Vh + (size_t)jc * ld));
         }
         m = mn;
     }
     if (row < T) {
         float inv = 1.f / l;
-        float* out = O + (base + row) * (H * DH) + h * DH;
+        ft2* out = (ft2*)(O + (base + row) * (H * DH) + h * DH);
 #pragma unroll
-        for (int c = 0; c < DH; c++) out[c] = o[c] * inv;
+        for (int c = 0; c < DH / 2; c++) out[c] = o[c] * inv;
         lse[(size_t)bh * T + row] = m + logf(l);
     }
 }
@@ -165,34 +178,34 @@ FT_INLINE void ft_bwd_row(const float* __restrict__ X, const float* __restrict__
     const float* qr = Xb + (size_t)rc * ld + h * DH;
     const size_t oo = (base + rc) * (H * DH) + h * DH;
 
-    float q[DH], g[DH], dq[DH];
+    ft2 q[DH / 2], g[DH / 2], dq[DH / 2];
     float r = 0.f;
 #pragma unroll
-    for (int c = 0; c < DH; c++) {
-        q[c] = qr[c] * scale;
-        g[c] = dO[oo + c];
-        r += g[c] * O[oo + c];
+    for (int c = 0; c < DH / 2; c++) {
+        q[c] = ft_row(qr)[c] * scale;
+        g[c] = ft_row(dO + oo)[c];
+        const ft2 x = ft_row(O + oo)[c];
+        r += g[c].x * x.x;
+        r += g[c].y * x.y;
         dq[c] = 0.f;
     }
     const float ls = lse[(size_t)bh * T + rc];
 
     for (int j = 0; j < jend; j++) {
         const float* k = Kh + (size_t)j * ld;
-        const float* v = k + KV * DH;
-        float s = ft_dot<DH>(q, k);
-        float d = ft_dot<DH>(g, v);
+        float s = ft_dot<DH>(q, ft_row(k));
+        float d = ft_dot<DH>(g, ft_row(k + KV * DH));
         float e = __expf(s - ls);
         float w = (j <= rc ? e : 0.f) * (d - r);
-#pragma unroll
-        for (int c = 0; c < DH; c++) dq[c] += w * k[c];
+        ft_axpy<DH>(dq, w, ft_row(k));
     }
     if (row < T) {
 #pragma unroll
-        for (int c = 0; c < DH; c++) dq[c] *= scale;
+        for (int c = 0; c < DH / 2; c++) dq[c] *= scale;
         ft_unrotate<DH>(dq, rcos + (size_t)row * (DH / 2), rsin + (size_t)row * (DH / 2));
-        float* out = dX + (base + row) * ld + h * DH;
+        ft2* out = (ft2*)(dX + (base + row) * ld + h * DH);
 #pragma unroll
-        for (int c = 0; c < DH; c++) out[c] = dq[c];
+        for (int c = 0; c < DH / 2; c++) out[c] = dq[c];
         rdot[(size_t)bh * T + row] = r;
     }
 }
@@ -219,11 +232,11 @@ FT_INLINE void ft_bwd_col(const float* __restrict__ X, const float* __restrict__
     const size_t ko = (size_t)cc * ld + (H + hk) * DH;
 
     const float* Xb = X + base * ld;
-    float k[DH], v[DH], dk[DH], dv[DH];
+    ft2 k[DH / 2], v[DH / 2], dk[DH / 2], dv[DH / 2];
 #pragma unroll
-    for (int c = 0; c < DH; c++) {
-        k[c] = Xb[ko + c] * scale;
-        v[c] = Xb[ko + KV * DH + c];
+    for (int c = 0; c < DH / 2; c++) {
+        k[c] = ft_row(Xb + ko)[c] * scale;
+        v[c] = ft_row(Xb + ko + KV * DH)[c];
         dk[c] = 0.f;
         dv[c] = 0.f;
     }
@@ -234,24 +247,22 @@ FT_INLINE void ft_bwd_col(const float* __restrict__ X, const float* __restrict__
         const float* lh = lse + ((size_t)b * H + h) * T;
         const float* rh = rdot + ((size_t)b * H + h) * T;
         for (int i = istart; i < T; i++, q += ld, g += H * DH) {
-            float s = ft_dot<DH>(k, q);
-            float d = ft_dot<DH>(v, g);
+            float s = ft_dot<DH>(k, ft_row(q));
+            float d = ft_dot<DH>(v, ft_row(g));
             float e = __expf(s - lh[i]);
             float a = i >= col ? e : 0.f;
             float w = a * (d - rh[i]);
-#pragma unroll
-            for (int c = 0; c < DH; c++) dk[c] += w * q[c];
-#pragma unroll
-            for (int c = 0; c < DH; c++) dv[c] += a * g[c];
+            ft_axpy<DH>(dk, w, ft_row(q));
+            ft_axpy<DH>(dv, a, ft_row(g));
         }
     }
     if (col < T) {
 #pragma unroll
-        for (int c = 0; c < DH; c++) dk[c] *= scale;
+        for (int c = 0; c < DH / 2; c++) dk[c] *= scale;
         ft_unrotate<DH>(dk, rcos + (size_t)col * (DH / 2), rsin + (size_t)col * (DH / 2));
-        float* out = dX + base * ld + ko;
+        ft2* out = (ft2*)(dX + base * ld + ko);
 #pragma unroll
-        for (int c = 0; c < DH; c++) { out[c] = dk[c]; out[KV * DH + c] = dv[c]; }
+        for (int c = 0; c < DH / 2; c++) { out[c] = dk[c]; out[KV * DH / 2 + c] = dv[c]; }
     }
 }
 

@@ -802,7 +802,7 @@ pub unsafe fn hipblasGemmEx(
         )
     };
     if kprof::enabled() {
-        return kprof::measure(kprof::Key::Label("[hipblasGemmEx]"), op);
+        return kprof::measure(kprof::Key::Gemm { ty: a_type as i32, ta: trans_a != HIPBLAS_OP_N, tb: trans_b != HIPBLAS_OP_N, m, n, k, batch: 1 }, op);
     }
     op()
 }
@@ -842,7 +842,7 @@ pub unsafe fn hipblasSgemmStridedBatched(
         )
     };
     if kprof::enabled() {
-        return kprof::measure(kprof::Key::Label("[hipblasSgemmStridedBatched]"), op);
+        return kprof::measure(kprof::Key::Gemm { ty: HIP_R_32F as i32, ta: trans_a != HIPBLAS_OP_N, tb: trans_b != HIPBLAS_OP_N, m, n, k, batch: batch_count }, op);
     }
     op()
 }

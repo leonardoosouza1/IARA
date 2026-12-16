@@ -20,6 +20,17 @@ use crate::precision::Precision;
 
 // ── Training config ──────────────────────────────────────────────────────
 
+/// Cohesion loss: every real window is trained together with a twin.
+#[derive(Clone, Copy, Debug)]
+pub struct TwinConfig {
+    /// How the twins are made.
+    pub kind: crate::twins::Corruption,
+    /// Weight of the cohesion term.
+    pub lambda: f32,
+    /// Wanted gap between twin and real window, in nats per window.
+    pub margin: f32,
+}
+
 /// Configuration for a BRASA training run.
 #[derive(Clone, Debug)]
 pub struct BrasaTrainConfig {
@@ -45,6 +56,20 @@ pub struct BrasaTrainConfig {
     pub ckpt_every: usize,
     /// Checkpoint output directory.
     pub ckpt_dir: PathBuf,
+    /// Keep this many newest checkpoints plus the first of every clock hour (0 = keep all).
+    pub keep_last: usize,
+    /// Continue from the newest checkpoint of this directory.
+    pub resume: Option<PathBuf>,
+    /// End early, with a final checkpoint, at a time or when a file appears.
+    pub stop: crate::resume::StopRule,
+    /// Second held-out file, evaluated with the first one, and how many of its bytes to use.
+    pub val2_path: Option<PathBuf>,
+    /// Bytes of `val2_path` to use (`None` = all).
+    pub val2_bytes: Option<usize>,
+    /// Every N steps continue three fixed prompts into `samples.txt` of the output directory (0 = never).
+    pub sample_every: usize,
+    /// Bytes per continuation.
+    pub sample_bytes: usize,
     /// Maximum gradient norm for clipping.
     pub max_grad_norm: f32,
     /// Gradient accumulation steps.
@@ -64,6 +89,9 @@ pub struct BrasaTrainConfig {
     /// Stop after this many optimizer steps (None = full epochs). The cosine
     /// horizon is still computed from the full dataset.
     pub max_steps: Option<u64>,
+    /// Length of the run in optimizer steps: cosine horizon and stopping point
+    /// (None = the whole dataset times `epochs`).
+    pub total_steps: Option<u64>,
     /// Held-out byte file (consecutive non-overlapping windows).
     pub val_path: Option<PathBuf>,
     /// Evaluate on the held-out file every N steps (0 = only at the end).
@@ -107,6 +135,19 @@ pub struct BrasaTrainConfig {
     /// Debug: verify at every evaluation that frozen rows did not change
     /// since the previous evaluation (hash of their weights; eval-only D2H).
     pub garimpo_check: bool,
+    /// Cohesion loss (the batch then holds `batch_size` real windows and as many twins).
+    pub twins: Option<TwinConfig>,
+    /// Byte-addressed memories (all off = plain BRASA).
+    pub memory: crate::memory::MemoryConfig,
+    /// Start from the weights of this checkpoint (optimizer state and step start fresh).
+    pub init_from: Option<PathBuf>,
+    /// Build the counts from this file first (batches as in training) and then keep them frozen.
+    pub counts_from: Option<PathBuf>,
+    /// After training: also score this file, and write the per-position losses
+    /// of both held-out files next to the checkpoint (`val.f32`, `extra.f32`).
+    pub extra_val: Option<PathBuf>,
+    /// Train only the count coefficient; needs `init_from` and `counts_from`.
+    pub fit_mixer: bool,
 }
 
 impl BrasaTrainConfig {
@@ -124,6 +165,13 @@ impl BrasaTrainConfig {
             log_every: 10,
             ckpt_every: 0,
             ckpt_dir: PathBuf::from("/media/llm-data/models/brasa-ckpt"),
+            keep_last: 0,
+            resume: None,
+            stop: Default::default(),
+            val2_path: None,
+            val2_bytes: None,
+            sample_every: 0,
+            sample_bytes: 200,
             max_grad_norm: 0.0,
             grad_accum_steps: 1,
             profile: false,
@@ -132,6 +180,7 @@ impl BrasaTrainConfig {
             recorded_step: true,
             seed: 42,
             max_steps: None,
+            total_steps: None,
             val_path: None,
             val_every: 0,
             stress_mode: crate::stress::StressMode::Off,
@@ -153,6 +202,12 @@ impl BrasaTrainConfig {
             garimpo_log: None,
             garimpo_replay: None,
             garimpo_check: false,
+            twins: None,
+            memory: Default::default(),
+            init_from: None,
+            counts_from: None,
+            extra_val: None,
+            fit_mixer: false,
         }
     }
 
@@ -259,6 +314,11 @@ pub struct BrasaTrainer {
     /// Held-out data on device (whole file, uploaded once) and its length.
     val_dev: GpuPtr,
     val_len: usize,
+    val2_dev: GpuPtr,
+    val2_len: usize,
+    last_val_bpb: f64,
+    last_sample_step: u64,
+    last_ckpt_step: u64,
     /// Step at which val was last evaluated.
     last_val_step: u64,
     /// garimpo-check state: per-layer hash of frozen rows at the previous evaluation.
@@ -282,6 +342,9 @@ pub struct BrasaTrainer {
     last_grad_norm: f32,
     /// G5 stop test state (if enabled).
     ric_stop: Option<crate::garimpo::RicStop>,
+    /// Cohesion loss, sums over the logging interval: pair gap (nats per
+    /// window), gate g, mean twin loss, pairs.
+    interval_twins: [f64; 4],
 }
 
 /// FNV-1a hash of selected rows of a `[n_out, fan_in]` matrix (rows where
@@ -369,7 +432,7 @@ impl Drop for Corpus<'_> {
 impl BrasaTrainer {
     /// Create a new trainer from configuration.
     pub fn new(config: BrasaTrainConfig) -> Self {
-        let model = BrasaModel::new(config.model.clone());
+        let model = BrasaModel::with_memory(config.model.clone(), config.memory);
 
         println!("BRASA trainer initialized:");
         println!("  {}", model.summary());
@@ -377,6 +440,9 @@ impl BrasaTrainer {
         println!("  batch_size={}, seq_len={}, epochs={}",
             config.batch_size, config.model.max_seq_len, config.epochs);
         println!("  tokens_per_step={}", config.tokens_per_step());
+        if let Some(m) = &model.memory {
+            println!("  memory: {:?} | {} trained parameters on top of the model", m.cfg, m.n_params());
+        }
 
         Self {
             model,
@@ -404,6 +470,11 @@ impl BrasaTrainer {
             skipped_steps: 0,
             val_dev: GpuPtr::null(),
             val_len: 0,
+            val2_dev: GpuPtr::null(),
+            val2_len: 0,
+            last_val_bpb: f64::NAN,
+            last_sample_step: u64::MAX,
+            last_ckpt_step: u64::MAX,
             last_val_step: u64::MAX,
             check_prev: Vec::new(),
             check_buf: Vec::new(),
@@ -418,6 +489,7 @@ impl BrasaTrainer {
             overflow_skips_logged: 0,
             last_grad_norm: f32::NAN,
             ric_stop: None,
+            interval_twins: [0.0; 4],
             config,
         }
     }
@@ -443,6 +515,10 @@ impl BrasaTrainer {
         self.model.init_rope_cache(10000.0, gpu);
         println!("  initializing Adam optimizer state...");
         self.model.init_adam(gpu);
+        if let Some(path) = &self.config.init_from {
+            let missing = self.model.load_weights(path, gpu).expect("--init-from");
+            println!("  weights from {} | not in the file: {missing:?}", path.display());
+        }
         // Per-step stats buffer + random-mode mask (allocated once).
         // Layout: see the `stats_dev` field and `stress_s2_weight_f32` ([6..11) S2 slots).
         self.stats_dev = gpu.alloc_f32(16).expect("alloc stats");
@@ -552,24 +628,109 @@ impl BrasaTrainer {
     /// Forward-only loss over consecutive non-overlapping windows of the
     /// held-out file, in whole batches. One scalar D2H. Prints a `val step ...` line.
     pub fn evaluate_val(&mut self, gpu: &mut GpuContext) -> Option<f64> {
-        if self.val_dev.is_null() { return None; }
-        let seq_len = self.config.model.max_seq_len;
-        let window = seq_len + 1;
-        let n_win = self.val_len / window;
-        if n_win == 0 { return None; }
         let t_val = Instant::now();
-        let target = GpuPtr((self.val_dev.0 as usize + 1) as *mut c_void);
-        let sum = self.model.eval_batches(
-            self.val_dev, target, window, seq_len, n_win, self.config.batch_size.max(1), gpu);
-        let loss = sum as f64 / n_win as f64;
-        println!("val step {} | loss {:.6} | bpb {:.6} | windows {}",
-            self.global_step, loss, loss / std::f64::consts::LN_2, n_win);
-        use std::io::Write;
-        std::io::stdout().flush().ok();
+        let loss = self.evaluate_file("val", self.val_dev, self.val_len, gpu);
+        self.evaluate_file("val2", self.val2_dev, self.val2_len, gpu);
+        if let Some(l) = loss { self.last_val_bpb = l / std::f64::consts::LN_2; }
         self.last_val_step = self.global_step;
         // Keep training throughput (bytes/s) free of eval time.
         self.interval_start += t_val.elapsed();
+        loss
+    }
+
+    fn evaluate_file(&mut self, name: &str, dev: GpuPtr, len: usize, gpu: &mut GpuContext) -> Option<f64> {
+        if dev.is_null() { return None; }
+        let seq_len = self.config.model.max_seq_len;
+        let window = seq_len + 1;
+        let n_win = len / window;
+        if n_win == 0 { return None; }
+        let target = GpuPtr((dev.0 as usize + 1) as *mut c_void);
+        let sum = self.model.eval_batches(dev, target, window, seq_len, n_win, self.config.batch_size.max(1), gpu);
+        let loss = sum as f64 / n_win as f64;
+        println!("{name} step {} | loss {:.6} | bpb {:.6} | windows {}",
+            self.global_step, loss, loss / std::f64::consts::LN_2, n_win);
+        use std::io::Write;
+        std::io::stdout().flush().ok();
         Some(loss)
+    }
+
+    /// Append continuations of the fixed prompts to `samples.txt`.
+    fn write_samples(&mut self, gpu: &mut GpuContext) -> Result<(), String> {
+        use std::io::Write;
+        let t = Instant::now();
+        let text = crate::resume::continue_prompts(&mut self.model, self.config.batch_size, self.config.seed, self.global_step, self.config.sample_bytes, gpu)?;
+        let path = self.config.ckpt_dir.join("samples.txt");
+        let mut out = format!("=== step {} | {:.2} GB read | last val bpb {:.4} ===\n", self.global_step,
+            self.global_step as f64 * self.config.tokens_per_step() as f64 / 1e9, self.last_val_bpb);
+        for s in text { out += &format!("- {}\n", s.replace('\n', " / ")); }
+        let r = std::fs::create_dir_all(&self.config.ckpt_dir)
+            .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+            .and_then(|mut f| f.write_all((out + "\n").as_bytes()));
+        match r {
+            Ok(()) => println!("samples step {} | {} | {:.1} s", self.global_step, path.display(), t.elapsed().as_secs_f64()),
+            Err(e) => println!("SAMPLES FAILED, the run goes on: {}: {e}", path.display()),
+        }
+        self.last_sample_step = self.global_step;
+        self.interval_start += t.elapsed();
+        Ok(())
+    }
+
+    /// Whether this run can be continued bit for bit: the baseline and liquid
+    /// models with the plain loss.
+    fn resumable(&self) -> bool {
+        self.model.memory.is_none() && !self.config.garimpo_enabled && self.config.twins.is_none()
+            && self.config.stress_mode == crate::stress::StressMode::Off
+    }
+
+    /// Settings that a resumed run must share with the saved one: (must match, may change).
+    fn run_settings(&self, data_len: usize) -> [Vec<(&'static str, String)>; 2] {
+        let c = &self.config;
+        [vec![
+            ("model", format!("{:?}", c.model)), ("precision", c.precision.name().into()), ("data_bytes", data_len.to_string()),
+            ("batch", c.batch_size.to_string()), ("seed", c.seed.to_string()),
+        ], vec![
+            ("total_steps", self.total_steps.to_string()), ("lr", c.lr.to_string()), ("lr_min", c.lr_min.to_string()),
+            ("warmup", c.warmup_steps.to_string()), ("weight_decay", c.weight_decay.to_string()),
+            ("clip", c.max_grad_norm.to_string()), ("arch", format!("{} wave{}", iara_kernels::GPU_ARCH, iara_kernels::WAVE_SIZE)),
+        ]]
+    }
+
+    /// State of the host side at the current step.
+    fn state_header(&self, data_len: usize) -> crate::resume::Header {
+        let mut h = crate::resume::Header::default();
+        for (k, v) in self.run_settings(data_len).into_iter().flatten() { h.set(k, v); }
+        h.set("recompute", self.model.recompute_blocks);
+        h.set("gemm_plan", self.model.gemm_plan.to_text());
+        h.set("accum_count", self.accum_count);
+        h.set_f64("accum_loss", self.accum_loss);
+        h.set_f64("last_grad_norm", self.last_grad_norm as f64);
+        h.set_f64("last_val_bpb", self.last_val_bpb);
+        h.set("skips", self.overflow_skips);
+        h.set("skips_logged", self.overflow_skips_logged);
+        h
+    }
+
+    /// Take over the host side of a saved state.
+    fn apply_header(&mut self, l: &crate::resume::Loaded, data_len: usize) -> Result<(), String> {
+        let [must, may] = self.run_settings(data_len);
+        for (k, v) in must {
+            let old = l.header.get(k)?;
+            if old != v { return Err(format!("--resume: {k} was '{old}', now '{v}'")); }
+        }
+        for (k, v) in may {
+            let old = l.header.get(k)?;
+            if old != v { println!("  WARNING: {k} was '{old}', now '{v}': the run continues, but not as the uninterrupted one"); }
+        }
+        self.model.gemm_plan = crate::gemm_plan::GemmPlan::parse(&l.header.get("gemm_plan")?.replace(';', "\n"))?;
+        self.accum_count = l.header.num("accum_count")?;
+        self.accum_loss = l.header.f64("accum_loss")?;
+        self.last_grad_norm = l.header.f64("last_grad_norm")? as f32;
+        self.last_val_bpb = l.header.f64("last_val_bpb")?;
+        self.overflow_skips = l.header.num("skips")?;
+        self.overflow_skips_logged = l.header.num("skips_logged")?;
+        self.global_step = l.step;
+        self.last_ckpt_step = l.step;
+        Ok(())
     }
 
     /// Upload the held-out file once and set up stress logging/replay.
@@ -582,6 +743,15 @@ impl BrasaTrainer {
             self.val_len = data.len();
             println!("  val: {} ({} bytes, {} windows of {})", path.display(), data.len(),
                 data.len() / (self.config.model.max_seq_len + 1), self.config.model.max_seq_len + 1);
+        }
+        if let Some(path) = &self.config.val2_path {
+            let mut data = std::fs::read(path).map_err(|e| format!("cannot read second val data: {e}"))?;
+            data.truncate(self.config.val2_bytes.unwrap_or(usize::MAX));
+            let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val2: {e}"))?;
+            unsafe { gpu.copy_h2d_bytes(&data, ptr).map_err(|e| format!("H2D val2: {e}"))?; }
+            self.val2_dev = ptr;
+            self.val2_len = data.len();
+            println!("  val2: {} (first {} bytes, {} windows)", path.display(), data.len(), data.len() / (self.config.model.max_seq_len + 1));
         }
         use crate::stress::StressMode;
         let mode = self.config.stress_mode;
@@ -630,6 +800,9 @@ impl BrasaTrainer {
     fn stress_args(&self) -> crate::batched::StressArgs {
         use crate::stress::{Normalisation, StressMode};
         let c = &self.config;
+        if let Some(t) = &c.twins {
+            return crate::batched::StressArgs::cohesion(t.lambda, t.margin);
+        }
         let mode = c.stress_mode;
         if mode == StressMode::Off {
             return crate::batched::StressArgs::OFF;
@@ -661,7 +834,7 @@ impl BrasaTrainer {
         }
         let g = self.global_step;
         let mut w = MAX_WINDOW as u64;
-        for every in [self.config.log_every as u64, self.config.val_every as u64, self.config.ckpt_every as u64] {
+        for every in [self.config.log_every, self.config.val_every, self.config.ckpt_every, self.config.sample_every].map(|e| e as u64) {
             if every > 0 { w = w.min(every - g % every); }
         }
         w.min(max_steps - g).min(full_batches_left as u64).max(1) as usize
@@ -861,16 +1034,55 @@ impl BrasaTrainer {
         println!("  dataset: {} bytes ({:.1} MB)",
             dataset.len(), dataset.len() as f64 / 1e6);
 
+        // Cohesion loss: the batch becomes [real windows | their twins], built
+        // once here. Steps, learning rates and real windows stay the same.
+        let mut bsz = self.config.batch_size.max(1);
+        let dataset = match self.config.twins {
+            None => dataset,
+            Some(tw) => {
+                if self.config.stress_mode != crate::stress::StressMode::Off || self.config.garimpo_enabled {
+                    return Err("twins cannot be combined with stress or garimpo arms".into());
+                }
+                let window = self.config.model.max_seq_len + 1;
+                let (bytes, changed) = crate::twins::twin_corpus(dataset.as_slice(), window, bsz, tw.kind, self.config.seed);
+                println!("  twins: {} | lambda {} | margin {} nats per window | {changed}/{} windows have a twin",
+                    tw.kind.name(), tw.lambda, tw.margin, bytes.len() / window / 2);
+                bsz *= 2;
+                ByteDataset::from_bytes(bytes)
+            }
+        };
+        // Physical windows per real window.
+        let copies = bsz / self.config.batch_size.max(1);
+
         let n_params = self.model.n_params();
         let seq_len = self.config.model.max_seq_len;
         let stride = seq_len + 1;
-        let bsz = self.config.batch_size.max(1);
         let n_samples = dataset.num_samples(seq_len);
         let batches_per_epoch = dataset.num_batches(bsz, seq_len);
 
         // Total training steps for the cosine decay horizon.
         self.total_steps = batches_per_epoch as u64 * self.config.epochs as u64;
+        if let Some(n) = self.config.total_steps {
+            if n == 0 || n > self.total_steps {
+                return Err(format!("--total-steps {n}: the data gives {} steps in {} epoch(s)", self.total_steps, self.config.epochs));
+            }
+            self.total_steps = n;
+        }
         println!("  total_steps={} (cosine decay horizon)", self.total_steps);
+
+        // Resume: weights and moments now, the small device blocks after the buffers exist.
+        let data_len = dataset.len();
+        let resumed = match self.config.resume.clone() {
+            None => None,
+            Some(dir) => {
+                if !self.resumable() { return Err("--resume works for baseline and liquid runs only (no tables, garimpo, stress or twins)".into()); }
+                let t = Instant::now();
+                let l = crate::resume::Loaded::newest(&dir, &self.model)?;
+                l.upload_buffers(&self.model, gpu)?;
+                println!("  resume: step {} of {} from {} ({:.1} s)", l.step, self.total_steps, dir.display(), t.elapsed().as_secs_f64());
+                Some(l)
+            }
+        };
 
         let mut last_metrics = BrasaMetrics {
             step: 0,
@@ -882,12 +1094,13 @@ impl BrasaTrainer {
             active_params: n_params,
         };
 
+        if let Some(l) = &resumed { self.apply_header(l, data_len)?; }
         // Parts per matrix product: built-in table, or the given file (tuned
         // and written on first use, then only read: same file, same results).
         {
             let n = bsz * seq_len;
             let shapes = self.model.gemm_shapes();
-            if let Some(path) = &self.config.gemm_plan {
+            if let Some(path) = self.config.gemm_plan.as_ref().filter(|_| resumed.is_none()) {
                 let mut plan = match std::fs::read_to_string(path) {
                     Ok(t) => crate::gemm_plan::GemmPlan::parse(&t)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
@@ -922,7 +1135,11 @@ impl BrasaTrainer {
         let parts = self.model.plan_bytes(bsz * seq_len);
         let stored = self.model.batch_bytes(bsz, seq_len, false).saturating_add(parts);
         let lean = self.model.batch_bytes(bsz, seq_len, true).saturating_add(parts);
-        let recompute = used + stored > budget;
+        // A resumed run keeps the choice of the first one: the two modes round differently.
+        let recompute = match &resumed {
+            Some(l) => l.header.num("recompute")?,
+            None => used + stored > budget,
+        };
         if recompute && used + lean > budget {
             return Err(format!("batch {bsz} needs {:.1} GB of activations even with recompute; 80 % of VRAM leaves {:.1} GB",
                 lean as f64 / 1e9, budget.saturating_sub(used) as f64 / 1e9));
@@ -933,6 +1150,16 @@ impl BrasaTrainer {
             (if recompute { lean } else { stored }) as f64 / 1e9);
         // Everything the loop needs is allocated here, once.
         self.model.ensure_batch(bsz, seq_len, MAX_WINDOW, gpu);
+        if let Some(l) = resumed { l.upload_scalars(&mut self.model, gpu); }
+        let mut writer = crate::resume::CheckpointWriter::new(&self.config.ckpt_dir, self.config.keep_last);
+        if let Some(path) = self.config.counts_from.clone() {
+            let t = Instant::now();
+            let n = self.model.build_counts(&path, bsz, gpu)?;
+            println!("  counts: {n} batches of {} replayed in {:.1} s, frozen from here", path.display(), t.elapsed().as_secs_f64());
+        }
+        if self.config.fit_mixer && (self.config.init_from.is_none() || self.config.counts_from.is_none()) {
+            return Err("--fit-mixer needs --init-from and --counts-from".into());
+        }
         let stress = self.stress_args();
         let is_s2 = self.config.stress_mode.is_s2();
         let needs_replay = self.config.stress_mode.needs_replay();
@@ -954,13 +1181,18 @@ impl BrasaTrainer {
 
         self.interval_start = Instant::now();
 
-        let max_steps = self.config.max_steps.unwrap_or(u64::MAX);
+        let max_steps = self.config.max_steps.unwrap_or(u64::MAX).min(self.total_steps);
         let mut stopped_early = false;
-        'epochs: for epoch in 0..self.config.epochs {
+        let mut stopped: Option<String> = None;
+        let (epoch0, batch0) = match batches_per_epoch as u64 {
+            0 => (0, 0),
+            n => ((self.global_step / n) as usize, (self.global_step % n) as usize),
+        };
+        'epochs: for epoch in epoch0..self.config.epochs {
             println!("epoch {}/{}: {} batches",
                 epoch + 1, self.config.epochs, batches_per_epoch);
 
-            let mut batch_idx = 0usize;
+            let mut batch_idx = if epoch == epoch0 { batch0 } else { 0 };
             while batch_idx < batches_per_epoch {
                 if self.global_step >= max_steps {
                     break 'epochs;
@@ -1026,8 +1258,8 @@ impl BrasaTrainer {
 
                 // ── 5. Bookkeeping, step by step ────────────────────
                 for rec in records[..k * STATE_WORDS].chunks_exact(STATE_WORDS) {
-                    self.record_step(rec, b)?;
-                    self.interval_bytes += b * seq_len;
+                    self.record_step(rec, b / copies)?;
+                    self.interval_bytes += b / copies * seq_len;
                     self.global_step += 1;
                 }
                 batch_idx += k;
@@ -1064,7 +1296,15 @@ impl BrasaTrainer {
                 if self.config.ckpt_every > 0
                     && self.global_step % self.config.ckpt_every as u64 == 0
                 {
-                    self.save_checkpoint()?;
+                    self.checkpoint(&mut writer, data_len, gpu)?;
+                }
+                if self.config.sample_every > 0 && self.global_step % self.config.sample_every as u64 == 0 {
+                    self.write_samples(gpu)?;
+                }
+                stopped = self.config.stop.check();
+                if let Some(why) = &stopped {
+                    println!("stopping at step {} of {}: {why}", self.global_step, self.total_steps);
+                    break 'epochs;
                 }
                 if stopped_early {
                     break 'epochs;
@@ -1087,17 +1327,37 @@ impl BrasaTrainer {
             self.evaluate_val(gpu);
         }
 
-        // Final checkpoint.
-        if self.config.ckpt_every > 0 {
-            self.save_checkpoint()?;
+        if let Some(extra) = self.config.extra_val.clone() {
+            std::fs::create_dir_all(&self.config.ckpt_dir).map_err(|e| format!("cannot create output dir: {e}"))?;
+            for (path, name) in self.config.val_path.clone().iter().map(|p| (p, "val.f32")).chain([(&extra, "extra.f32")]) {
+                let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let loss = self.model.position_losses(&bytes, bsz, None, gpu)?;
+                let (bpb, n) = crate::memory_eval::bits_where(&loss, |_| true);
+                println!("{} step {} | bpb {bpb:.6} | positions {n}", if name == "val.f32" { "dumped val" } else { "extra val" }, self.global_step);
+                let raw: Vec<u8> = loss.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(self.config.ckpt_dir.join(name), raw).map_err(|e| format!("cannot write {name}: {e}"))?;
+            }
         }
+
+        // Final checkpoint.
+        if self.config.sample_every > 0 && self.last_sample_step != self.global_step {
+            self.write_samples(gpu)?;
+        }
+        if self.config.ckpt_every > 0 || stopped.is_some() {
+            self.checkpoint(&mut writer, data_len, gpu)?;
+        }
+        writer.wait();
 
         // Final metrics.
         if self.accum_count > 0 {
             last_metrics = self.emit_metrics(self.config.epochs.saturating_sub(1));
         }
 
-        println!("\ntraining complete: {} steps", self.global_step);
+        match &stopped {
+            None => println!("\ntraining complete: {} steps", self.global_step),
+            Some(why) => println!("\ntraining stopped: {} of {} steps ({why}); continue with --resume {}",
+                self.global_step, self.total_steps, self.config.ckpt_dir.display()),
+        }
         if prec != Precision::F32 {
             println!("{}: {} of {} steps skipped after an overflow, final loss scale {}",
                 prec.name(), self.overflow_skips, self.global_step, self.last_loss_scale);
@@ -1152,6 +1412,10 @@ impl BrasaTrainer {
         let t0 = Instant::now();
         let mut mark = [std::time::Duration::ZERO; 3];
         self.model.forward_batch(io, stress, gpu);
+        if self.config.fit_mixer {
+            self.model.mixer_step_batch(0.9, 0.999, 1e-8, self.config.weight_decay, gpu);
+            return;
+        }
         if profiling { gpu.synchronize().ok(); mark[0] = t0.elapsed(); }
         self.model.backward_batch(false, gpu);
         if profiling { gpu.synchronize().ok(); mark[1] = t0.elapsed(); }
@@ -1227,6 +1491,9 @@ impl BrasaTrainer {
         self.interval_selected += count;
         self.interval_samples += bsz as u64;
         self.cum_contrib += count;
+        if self.config.twins.is_some() {
+            for (sum, v) in self.interval_twins.iter_mut().zip([rec[6], rec[9], rec[10], rec[1]]) { *sum += v as f64; }
+        }
         if is_s2 {
             self.interval_gated += gated;
             self.interval_signal += rec[6] as f64;
@@ -1295,6 +1562,12 @@ impl BrasaTrainer {
                 w.flush().ok();
             }
         }
+        if self.config.twins.is_some() {
+            let [gap, g, twin, n] = self.interval_twins;
+            println!("twins step {} | gap {:.4} nats/window | g {:.4} | twin loss {:.4}",
+                self.global_step, gap / n, g / n, twin / n);
+            self.interval_twins = [0.0; 4];
+        }
         self.interval_selected = 0;
         self.interval_samples = 0;
         self.interval_gated = 0;
@@ -1339,12 +1612,24 @@ impl BrasaTrainer {
         m
     }
 
+    /// Save the current step: the resumable format where it applies.
+    fn checkpoint(&mut self, writer: &mut crate::resume::CheckpointWriter, data_len: usize, gpu: &mut GpuContext) -> Result<(), String> {
+        if !self.resumable() { return self.save_checkpoint(); }
+        if self.last_ckpt_step == self.global_step { return Ok(()); }
+        let t = Instant::now();
+        writer.save(self.global_step, self.state_header(data_len), &self.model, gpu)?;
+        self.last_ckpt_step = self.global_step;
+        self.interval_start += t.elapsed();
+        Ok(())
+    }
+
     /// Save a checkpoint of model weights and optimizer state.
     ///
     /// Writes the safetensors file for model weights, plus a companion
     /// `.optstate` file with Adam m/v moments so training can resume
     /// without losing momentum.
     fn save_checkpoint(&self) -> Result<(), String> {
+        // Arms with state that the resumable format does not hold.
         let dir = &self.config.ckpt_dir;
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create checkpoint dir: {e}"))?;
@@ -1361,9 +1646,18 @@ impl BrasaTrainer {
             writer.write_tensor(
                 p.name(),
                 &data,
-                p.weight().shape(),
+                &crate::resume::stored_shape(p.name(), p.weight().shape()),
                 iara_ckpt::SfDType::F32,
             );
+        }
+        if let Some(t) = self.model.memory.as_ref().and_then(|m| m.tables.as_ref()) {
+            let data = t.table.to_host_raw().map_err(|e| format!("D2H failed for the address tables: {e}"))?;
+            writer.write_tensor(crate::memory::TABLE_NAME, &data, t.table.shape(), iara_ckpt::SfDType::F32);
+            if self.config.memory.keys_checked {
+                // u32 tags, stored bit for bit.
+                let data = t.owner.to_host_raw().map_err(|e| format!("D2H failed for the row owners: {e}"))?;
+                writer.write_tensor(crate::memory::OWNER_NAME, &data, t.owner.shape(), iara_ckpt::SfDType::F32);
+            }
         }
 
         writer.finish()
@@ -1490,7 +1784,7 @@ impl Drop for BrasaTrainer {
         if !self.batch_target_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.batch_target_dev.0); }
         }
-        for p in [self.stats_dev, self.mask_dev, self.val_dev, self.ref_dev] {
+        for p in [self.stats_dev, self.mask_dev, self.val_dev, self.val2_dev, self.ref_dev] {
             if !p.is_null() {
                 unsafe { iara_hip::ffi::hipFree(p.0); }
             }
@@ -1566,5 +1860,67 @@ mod tests {
         let trainer = BrasaTrainer::new(cfg);
         let summary = trainer.model().summary();
         assert!(summary.contains("BRASA F0"));
+    }
+}
+
+/// Windows far inside large files, on the real device.
+#[cfg(all(test, feature = "gpu-tests"))]
+mod large_file_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    /// A sparse file of 17.5 GB with known text at a few places: the segment
+    /// loader must put the right bytes on the device and the model must give them
+    /// the loss it gives the same bytes at the start of a small file.
+    #[test]
+    fn windows_past_4_and_16_gb() {
+        let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
+        let (b, stride) = (2usize, 1025usize);
+        let text = std::fs::read("/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt")
+            .or_else(|_| std::fs::read("/root/work/data/brasa-e1-5mb.txt")).expect("corpus");
+        let dir = std::env::var("IARA_TEST_DIR").expect("set IARA_TEST_DIR to a folder with sparse-file support");
+        let path = std::path::Path::new(&dir).join("iara_sparse.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(17_500_000_000).unwrap();
+        let total = 17_500_000_000usize / stride;
+        // Window numbers around 2^31 and 2^32 bytes, beyond 16 GB, and the last ones.
+        let places: Vec<usize> = [0usize, 1 << 31, 1 << 32, 16 << 30].iter().map(|x| x / stride).chain([total - b]).collect();
+        for (i, w) in places.iter().enumerate() {
+            f.seek(SeekFrom::Start((w * stride) as u64)).unwrap();
+            f.write_all(&text[i * 4 * stride..(i * 4 + b) * stride]).unwrap();
+        }
+        f.sync_all().unwrap();
+        let data = ByteDataset::open(&path).unwrap();
+        assert_eq!(data.num_samples(stride - 1), total);
+        let mut model = BrasaModel::new(BrasaConfig::tiny());
+        model.init_weights(1, &mut gpu);
+        model.init_rope_cache(10000.0, &mut gpu);
+        model.init_adam(&mut gpu);
+        let seq = model.config.max_seq_len;
+        model.ensure_batch(b, seq, 1, &mut gpu);
+        let mut loss = |input: GpuPtr, sample0: usize, gpu: &mut GpuContext| {
+            model.begin_window(&[StepCtl { lr: 0.0, clip: 1.0, sample0, ..Default::default() }], None, None, gpu);
+            let target = GpuPtr((input.0 as usize + 1) as *mut c_void);
+            model.forward_batch(&BatchInput { input, target, stride, batch: b, seq_len: seq }, &crate::batched::StressArgs::OFF, gpu);
+            model.sample_losses(b)
+        };
+        let small = gpu.alloc_bytes(b * stride).unwrap();
+        let mut corpus = Corpus::new(&data, stride, 64 * b, &mut gpu).unwrap();
+        for (i, &w) in places.iter().enumerate() {
+            let want = &text[i * 4 * stride..(i * 4 + b) * stride];
+            let base = corpus.ensure(w, b, &mut gpu).unwrap();
+            let mut got = vec![0.0f32; b * stride / 4];
+            let at = GpuPtr((corpus.dev.0 as usize + (w - base) * stride) as *mut c_void);
+            unsafe { gpu.copy_d2h(at, &mut got).unwrap(); }
+            let got: Vec<u8> = got.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert!(got[..] == want[..got.len()], "wrong bytes at window {w}");
+            unsafe { gpu.copy_h2d_bytes(want, small).unwrap(); }
+            let (big, reference) = (loss(corpus.dev, w - base, &mut gpu), loss(small, 0, &mut gpu));
+            println!("window {w} (byte {}): loss sums {big:?}", w * stride);
+            assert_eq!(big, reference, "window {w}");
+        }
+        drop(corpus);
+        // The file stays sparse (a few blocks on disk); it is emptied here.
+        std::fs::File::create(&path).unwrap();
     }
 }

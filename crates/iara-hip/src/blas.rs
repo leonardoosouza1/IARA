@@ -324,7 +324,7 @@ pub unsafe fn gemm_half_strided_batched(
             batch_count, ffi::HIPBLAS_COMPUTE_32F, ffi::HIPBLAS_GEMM_DEFAULT)
     };
     let status = if crate::kprof::enabled() {
-        crate::kprof::measure(crate::kprof::Key::Label("[hipblasGemmStridedBatchedEx]"), call)
+        crate::kprof::measure(crate::kprof::Key::Gemm { ty: ty as i32, ta: trans_b, tb: trans_a, m: n, n: m, k, batch: batch_count }, call)
     } else {
         call()
     };
