@@ -25,7 +25,7 @@ fn check(path: &str, format: Option<&str>) {
     let m = server.quant_mut().unwrap();
     let groups = m.step_groups;
     for n in [40usize, 700, 1100, 1900] {
-        let mut at = |m: &mut iara_serve::QuantModel, split: usize, groups: usize| {
+        let at = |m: &mut iara_serve::QuantModel, split: usize, groups: usize| {
             m.step_groups = groups;
             m.reset().unwrap();
             m.feed(&ids[..split]);
