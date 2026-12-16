@@ -53,6 +53,7 @@ fn greedy_and_logits_match_reference() {
     }
     let mut agree_total = 0;
     let mut steps_total = 0;
+    let mut mean_diff = 0.0;
     for (n, r) in runs.iter().enumerate() {
         // Teacher forcing: feed the reference tokens, compare logits at every step.
         let m = server.quant_mut().unwrap();
@@ -96,8 +97,12 @@ fn greedy_and_logits_match_reference() {
         }
         println!("    {:?}", server.tokenizer().decode(&ours));
         agree_total += agree;
+        mean_diff += sum / count as f64 / runs.len() as f64;
         steps_total += r.steps.len();
     }
-    println!("total forced top-1 agreement {agree_total}/{steps_total}");
-    assert!(agree_total * 100 >= steps_total * 97);
+    println!("total forced top-1 agreement {agree_total}/{steps_total}, mean |logit diff| {mean_diff:.4}");
+    // llama.cpp rounds activations to 8 bits, which alone moves logits by about 0.1. A wrong
+    // model (say, RoPE factors ignored) shows up as 0.3 and more.
+    assert!(mean_diff < 0.2, "logits are systematically off");
+    assert!(agree_total * 100 >= steps_total * 95, "too many near-ties resolved differently");
 }

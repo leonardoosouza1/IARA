@@ -109,6 +109,10 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<iara_data::BpeTokenizer, Stri
     let pre = f.meta("tokenizer.ggml.pre").and_then(|v| v.as_str()).unwrap_or("");
     iara_data::BpeTokenizer::from_gguf_parts(
         tokens, &merges, &types, pre, id("tokenizer.ggml.bos_token_id"), id("tokenizer.ggml.eos_token_id"),
+        match f.meta("tokenizer.ggml.add_bos_token") {
+            Some(GgufValue::Bool(b)) => Some(*b),
+            _ => None,
+        },
     )
     .map_err(|e| e.to_string())
 }
@@ -206,6 +210,14 @@ impl WeightSource {
         dequantize_to_f32(raw, t, raw.len() / w).map_err(|e| e.to_string())
     }
 
+    /// llama.cpp stores Q and K of `llama` models with the rows of each head reordered
+    /// for a RoPE that rotates neighbours (0,1), (2,3), ...; the kernels rotate
+    /// (i, i + d_head/2) as the original checkpoints do.
+    fn permuted_rows(&self, name: &str) -> bool {
+        matches!(self, Self::Gguf(f) if f.architecture() == Some("llama"))
+            && (name.contains(".attn_q.") || name.contains(".attn_k."))
+    }
+
     /// A tensor as f32 (norm weights and biases).
     fn vector(&self, name: &str, len: usize) -> Result<Vec<f32>, String> {
         let v = match self {
@@ -284,6 +296,19 @@ impl WeightSource {
     }
 }
 
+/// Undo the row order of [`WeightSource::permuted_rows`]: row `2j + b` of a head goes to
+/// `b * d_head/2 + j`. `row` is the size of one row in elements of `data`.
+fn unpermute_rows<T: Copy>(data: &[T], row: usize, d_head: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(data.len());
+    for head in data.chunks_exact(d_head * row) {
+        for r in 0..d_head {
+            let from = 2 * (r % (d_head / 2)) + r / (d_head / 2);
+            out.extend_from_slice(&head[from * row..(from + 1) * row]);
+        }
+    }
+    out
+}
+
 /// A packed matrix in device memory.
 #[derive(Clone, Copy, Debug)]
 struct DevMatrix {
@@ -355,6 +380,40 @@ struct BatchBuffers {
     /// f16 multiply input and its column sums.
     xb: GpuPtr,
     xs: GpuPtr,
+}
+
+/// Tokens per verification step (`K` of the `qv_step_*` kernels).
+pub const VERIFY_TOKENS: usize = 4;
+
+/// State of the multi-token step: what `qi_step` uses, times [`VERIFY_TOKENS`].
+#[derive(Clone, Copy, Debug)]
+struct VerifyBuffers {
+    /// Step records: the tokens, then their argmax results.
+    steps: GpuPtr,
+    x: GpuPtr,
+    nb: GpuPtr,
+    qkv: GpuPtr,
+    att: GpuPtr,
+    att16: GpuPtr,
+    h: GpuPtr,
+    h16: GpuPtr,
+    logits: GpuPtr,
+    part: GpuPtr,
+    desc: GpuPtr,
+}
+
+impl VerifyBuffers {
+    fn sizes(c: &QuantConfig, max_seq: usize, wave: usize) -> [usize; 11] {
+        let (d, q, k) = (c.d_model, c.n_heads * c.d_head, c.n_kv_heads * c.d_head);
+        let nb = (d + d / 16 + d.div_ceil(wave)).next_multiple_of(16);
+        let per_token = [2 * STEP_BYTES, d * 4, nb * 4, (q + 2 * k) * 4, q * 4, q / 4, c.d_ff * 4, c.d_ff / 4,
+                         c.vocab.next_multiple_of(wave) * 4, part_bytes(c, max_seq)];
+        let mut s = [DESC_HEAD + c.n_layers * DESC_LAYER; 11];
+        for (s, b) in s.iter_mut().zip(per_token) {
+            *s = b * VERIFY_TOKENS;
+        }
+        s
+    }
 }
 
 /// Tokens per batched forward pass (prompt processing).
@@ -431,13 +490,20 @@ pub struct QuantModel {
     rope: GpuPtr,
     kv: GpuPtr,
     batch: BatchBuffers,
+    verify: VerifyBuffers,
+    /// Step records at or beyond this index are zero.
+    dirty: usize,
     /// Variants of the single-launch step for this model's encodings and head size:
     /// for short and for long contexts.
     step_kernel: [&'static str; 2],
+    /// The same for the multi-token step.
+    verify_kernel: [&'static str; 2],
     /// Workgroups of the single-launch step (0 = separate kernels).
     pub step_groups: usize,
     /// Typical duration of a single-launch step, to sleep instead of spinning.
     step_seconds: f64,
+    /// The same for a step of [`VERIFY_TOKENS`] tokens.
+    verify_seconds: f64,
     /// Position from which the long-context variant of the step is used.
     pub long_context: usize,
     /// Steps that fell back to separate kernels because the single-launch step
@@ -457,22 +523,32 @@ const STEP_BYTES: usize = 16;
 const DESC_HEAD: usize = 15 * 8 + 12 * 4;
 const DESC_LAYER: usize = 14 * 8 + 4 * 4;
 
-/// `qi_step_*` kernel that covers every encoding the model uses.
-fn step_kernel_for(layers: &[QLayer], embed: DevMatrix, head: DevMatrix, d_head: usize) -> [&'static str; 2] {
+/// `qi_step_*` and `qv_step_*` kernels (short, long context) that cover every encoding the model uses.
+fn step_kernels_for(layers: &[QLayer], embed: DevMatrix, head: DevMatrix, d_head: usize) -> [[&'static str; 2]; 2] {
     let mut used: Vec<QType> = layers.iter().flat_map(|l| [l.q.q, l.k.q, l.v.q, l.o.q, l.gate.q, l.up.q, l.down.q]).collect();
     used.extend([embed.q, head.q]);
     let only = |set: &[QType]| used.iter().all(|q| set.contains(q));
-    let big = d_head == 128;
+    macro_rules! names {
+        ($n:literal) => {
+            if d_head == 128 {
+                [[concat!("qi_", $n, "_128"), concat!("qi_", $n, "_128_long")],
+                 [concat!("qv_", $n, "_128"), concat!("qv_", $n, "_128_long")]]
+            } else {
+                [[concat!("qi_", $n, "_64"), concat!("qi_", $n, "_64_long")],
+                 [concat!("qv_", $n, "_64"), concat!("qv_", $n, "_64_long")]]
+            }
+        };
+    }
     if only(&[QType::Q4K, QType::Q6K]) {
-        if big { ["qi_step_k_128", "qi_step_k_128_long"] } else { ["qi_step_k_64", "qi_step_k_64_long"] }
+        names!("step_k")
     } else if only(&[QType::Q4_0]) {
-        if big { ["qi_step_q4_0_128", "qi_step_q4_0_128_long"] } else { ["qi_step_q4_0_64", "qi_step_q4_0_64_long"] }
+        names!("step_q4_0")
     } else if only(&[QType::Q8_0]) {
-        if big { ["qi_step_q8_0_128", "qi_step_q8_0_128_long"] } else { ["qi_step_q8_0_64", "qi_step_q8_0_64_long"] }
+        names!("step_q8_0")
     } else if only(&[QType::BF16]) {
-        if big { ["qi_step_bf16_128", "qi_step_bf16_128_long"] } else { ["qi_step_bf16_64", "qi_step_bf16_64_long"] }
+        names!("step_bf16")
     } else {
-        if big { ["qi_step_any_128", "qi_step_any_128_long"] } else { ["qi_step_any_64", "qi_step_any_64_long"] }
+        names!("step_any")
     }
 }
 
@@ -491,6 +567,26 @@ fn part_bytes(c: &QuantConfig, max_seq: usize) -> usize {
     let sets = c.n_kv_heads * (c.n_heads / c.n_kv_heads).div_ceil(ATTN_HEADS_PER_JOB);
     let jobs = (sets * max_seq.div_ceil(ATTN_POS_PER_JOB)).max(MAX_STEP_GROUPS);
     (ATTN_COUNTERS + jobs * ATTN_HEADS_PER_JOB * (c.d_head + 2)) * 4
+}
+
+/// Step record holding a known token (the key is the inverted token, see `qi_embed`).
+fn token_record(t: u32) -> [u8; STEP_BYTES] {
+    let mut r = [0u8; STEP_BYTES];
+    r[..8].copy_from_slice(&((1u64 << 32) | (!t) as u64).to_le_bytes());
+    r
+}
+
+/// HIP waits by spinning: sleep through most of a step that typically takes `seconds`.
+fn nap(seconds: f64) {
+    let s = seconds * 0.85 - 2e-4;
+    if s > 1e-3 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(s));
+    }
+}
+
+/// Track the typical (near-minimum) duration of a step.
+fn typical(old: f64, new: f64) -> f64 {
+    if old == 0.0 { new } else { new.min(old * 1.02) }
 }
 
 /// Host threads used for repacking at load.
@@ -523,7 +619,8 @@ impl QuantModel {
             + [d * 4, nb * 4, (q + 2 * k) * 4, q * 4, q / 4, ff.next_multiple_of(wave) * 4, ff.div_ceil(16) * 4,
                cfg.vocab.next_multiple_of(wave) * 4, (max_seq + 1) * STEP_BYTES, DESC_HEAD + cfg.n_layers * DESC_LAYER, max_seq * cfg.d_head * 4, part_bytes(cfg, max_seq)]
                 .iter().map(|b| round4k(*b)).sum::<usize>()
-            + BatchBuffers::sizes(cfg).iter().map(|b| round4k(*b)).sum::<usize>();
+            + BatchBuffers::sizes(cfg).iter().map(|b| round4k(*b)).sum::<usize>()
+            + VerifyBuffers::sizes(cfg, max_seq, wave).iter().map(|b| round4k(*b)).sum::<usize>();
         Ok((w, s))
     }
 
@@ -543,7 +640,7 @@ impl QuantModel {
         let gpu = GpuContext::new(0, modules, wave_size).map_err(err)?;
         let max_seq = max_seq.min(cfg.max_context);
         let (d, q, k, ff) = (cfg.d_model, cfg.n_heads * cfg.d_head, cfg.n_kv_heads * cfg.d_head, cfg.d_ff);
-        if cfg.d_head != 64 && cfg.d_head != 128 || d % wave != 0 || ff % 16 != 0 {
+        if !matches!(cfg.d_head, 64 | 128) || d % wave != 0 || ff % 16 != 0 || cfg.n_heads % cfg.n_kv_heads != 0 || cfg.n_heads > 255 {
             return Err(format!("unsupported dimensions: {cfg:?}"));
         }
         let (weight_bytes, state_bytes) = Self::required_bytes(&cfg, src, max_seq, wave)?;
@@ -568,7 +665,10 @@ impl QuantModel {
             Ok(p)
         };
         let put_matrix = |a: &mut Arena, name: &str, r: usize, c: usize| -> Result<DevMatrix, String> {
-            let m = src.matrix(name, r, c)?;
+            let mut m = src.matrix(name, r, c)?;
+            if src.permuted_rows(name) {
+                m.bytes = unpermute_rows(&m.bytes, m.bytes.len() / r, cfg.d_head).into();
+            }
             let packed = qpack::pack_matrix(m.q, &m.bytes, r, c, wave, PACK_THREADS);
             let ptr = a.take(packed.len() * 4);
             // SAFETY: plain u32 data viewed as bytes; `take` reserved the space.
@@ -590,8 +690,12 @@ impl QuantModel {
         for l in 0..cfg.n_layers {
             let n = |s: &str| format!("blk.{l}.{s}");
             let bias = if src.has(&n("attn_q.bias")) {
-                let mut b = src.vector(&n("attn_q.bias"), q)?;
-                b.extend(src.vector(&n("attn_k.bias"), k)?);
+                let part = |name: &str, len: usize| -> Result<Vec<f32>, String> {
+                    let v = src.vector(&n(name), len)?;
+                    Ok(if src.permuted_rows(&n(name)) { unpermute_rows(&v, 1, cfg.d_head) } else { v })
+                };
+                let mut b = part("attn_q.bias", q)?;
+                b.extend(part("attn_k.bias", k)?);
                 b.extend(src.vector(&n("attn_v.bias"), k)?);
                 put_f32(&mut wa, &b)?
             } else {
@@ -621,10 +725,12 @@ impl QuantModel {
 
         // RoPE table: [position][d_head / 2][cos, sin].
         let half = cfg.d_head / 2;
+        // Llama 3.1 and later stretch the low frequencies by per-dimension factors.
+        let factors = if src.has("rope_freqs.weight") { src.vector("rope_freqs.weight", half)? } else { vec![1.0; half] };
         let mut rope_table = Vec::with_capacity(max_seq * cfg.d_head);
         for p in 0..max_seq {
             for i in 0..half {
-                let a = p as f64 * (cfg.rope_base as f64).powf(-(2.0 * i as f64) / cfg.d_head as f64);
+                let a = p as f64 * (cfg.rope_base as f64).powf(-(2.0 * i as f64) / cfg.d_head as f64) / factors[i] as f64;
                 rope_table.push(a.cos() as f32);
                 rope_table.push(a.sin() as f32);
             }
@@ -632,9 +738,16 @@ impl QuantModel {
         let rope = put_f32(&mut sa, &rope_table)?;
         let nb = d + d / 16 + d.div_ceil(wave);
         let [bx, bqkv, bq, batt, bgu, bxb, bxs] = BatchBuffers::sizes(&cfg).map(|b| sa.take(b));
-        let step_kernel = step_kernel_for(&layers, embed, head, cfg.d_head);
+        let [vs, vx, vnb, vqkv, vatt, vatt16, vh, vh16, vlogits, vpart, vdesc] =
+            VerifyBuffers::sizes(&cfg, max_seq, wave).map(|b| sa.take(b));
+        let [step_kernel, verify_kernel] = step_kernels_for(&layers, embed, head, cfg.d_head);
         let mut me = Self {
             batch: BatchBuffers { x: bx, qkv: bqkv, q: bq, att: batt, gu: bgu, xb: bxb, xs: bxs },
+            verify: VerifyBuffers {
+                steps: vs, x: vx, nb: vnb, qkv: vqkv, att: vatt, att16: vatt16, h: vh, h16: vh16, logits: vlogits,
+                part: vpart, desc: vdesc,
+            },
+            dirty: max_seq + 1,
             x: sa.take(d * 4),
             nb: sa.take(nb * 4),
             qkv: sa.take((q + 2 * k) * 4),
@@ -662,16 +775,25 @@ impl QuantModel {
             max_seq,
             len: 0,
             step_kernel,
+            verify_kernel,
             step_groups: STEP_GROUPS,
             long_context: 1024,
             step_seconds: 0.0,
+            verify_seconds: 0.0,
             cancelled_steps: 0,
             tuning: WaveTuning::default(),
             min_batch: 3,
             profile: None,
         };
-        // SAFETY: the counters are the first ATTN_COUNTERS words of `part`.
-        unsafe { me.gpu.copy_h2d_bytes(&vec![0u8; ATTN_COUNTERS * 4], me.part).map_err(err)? };
+        // SAFETY: each token's counters are the first ATTN_COUNTERS words of its part buffer.
+        unsafe {
+            let zeros = vec![0u8; ATTN_COUNTERS * 4];
+            me.gpu.copy_h2d_bytes(&zeros, me.part).map_err(err)?;
+            for k in 0..VERIFY_TOKENS {
+                let p = offset(me.verify.part, k * part_bytes(&me.cfg, max_seq));
+                me.gpu.copy_h2d_bytes(&zeros, p).map_err(err)?;
+            }
+        }
         me.upload_descriptor()?;
         me.reset()?;
         Ok(me)
@@ -704,26 +826,39 @@ impl QuantModel {
 
     /// Keep the first `len` cached tokens and drop the rest.
     pub fn rewind(&mut self, len: usize) -> Result<(), String> {
-        let top = self.len.max(len);
         self.len = len;
-        // The argmax of a step is an atomic max: its slots must start at zero.
-        let n = if top == len { self.max_seq + 1 - len } else { top + 1 - len + 1 }.min(self.max_seq + 1 - len);
+        if self.dirty <= len {
+            return Ok(());
+        }
+        // The argmax of a step is an atomic max: its slot must start at zero.
+        let n = self.dirty - len;
+        self.dirty = len;
         let zeros = vec![0u8; n * STEP_BYTES];
         unsafe { self.gpu.copy_h2d_bytes(&zeros, offset(self.steps, len * STEP_BYTES)).map_err(|e| e.to_string()) }
     }
 
-    /// Write the device-side description of the model used by `qi_step`.
+    /// Write the device-side descriptions of the model: one for `qi_step`, one with
+    /// the buffers of the multi-token step.
     fn upload_descriptor(&self) -> Result<(), String> {
+        let v = &self.verify;
+        self.write_descriptor(self.desc, [self.steps, self.x, self.nb, self.qkv, self.att, self.att16, self.h,
+                                          self.h16, self.logits, self.trace, self.part])?;
+        self.write_descriptor(v.desc, [v.steps, v.x, v.nb, v.qkv, v.att, v.att16, v.h, v.h16, v.logits,
+                                       GpuPtr::null(), v.part])
+    }
+
+    /// `s` = `[steps, x, nb, qkv, att, att16, h, h16, logits, trace, part]`.
+    fn write_descriptor(&self, at: GpuPtr, s: [GpuPtr; 11]) -> Result<(), String> {
         let c = &self.cfg;
         let k = c.n_kv_heads * c.d_head;
         let mut b: Vec<u8> = Vec::with_capacity(DESC_HEAD + self.layers.len() * DESC_LAYER);
         let ptrs = |b: &mut Vec<u8>, v: &[GpuPtr]| v.iter().for_each(|p| b.extend((p.0 as u64).to_le_bytes()));
         let ints = |b: &mut Vec<u8>, v: &[usize]| v.iter().for_each(|i| b.extend((*i as u32).to_le_bytes()));
-        ptrs(&mut b, &[self.steps, self.embed.ptr, self.head.ptr, self.layers[0].norm_in, self.x, self.nb, self.qkv,
-                       self.att, self.att16, self.h, self.h16, self.logits, self.rope, self.trace, self.part]);
+        ptrs(&mut b, &[s[0], self.embed.ptr, self.head.ptr, self.layers[0].norm_in, s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                       s[8], self.rope, s[9], s[10]]);
         ints(&mut b, &[self.layers.len(), c.d_model, c.n_heads * c.d_head, k, c.d_ff, c.vocab,
                        c.n_heads | c.n_kv_heads << 8 | c.d_head << 16, self.max_seq, self.embed.q as usize,
-                       self.head.q as usize, c.eps.to_bits() as usize, 0]);
+                       self.head.q as usize, c.eps.to_bits() as usize, part_bytes(c, self.max_seq) / 4]);
         assert_eq!(b.len(), DESC_HEAD);
         let kv_layer = 2 * k * self.max_seq * 2;
         for (l, y) in self.layers.iter().enumerate() {
@@ -734,8 +869,8 @@ impl QuantModel {
             ints(&mut b, &[y.q.q as usize | (y.k.q as usize) << 8 | (y.v.q as usize) << 16, y.o.q as usize,
                            y.gate.q as usize | (y.up.q as usize) << 8, y.down.q as usize]);
         }
-        // SAFETY: `desc` was sized for exactly this layout.
-        unsafe { self.gpu.copy_h2d_bytes(&b, self.desc).map_err(|e| e.to_string()) }
+        // SAFETY: descriptor buffers are sized for exactly this layout.
+        unsafe { self.gpu.copy_h2d_bytes(&b, at).map_err(|e| e.to_string()) }
     }
 
     /// Run `steps` greedy tokens after `token` and return the mean microseconds each
@@ -776,18 +911,13 @@ impl QuantModel {
             let kernel = self.step_kernel[(pos >= self.long_context) as usize];
             self.launch(kernel, "step", self.step_groups, 256, Args::new()
                 .ptr(self.desc.0 as *const u8).dim(pos));
-            // HIP waits by spinning: sleep through most of the step first.
-            let nap = self.step_seconds * 0.85 - 2e-4;
-            if nap > 1e-3 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(nap));
-            }
+            nap(self.step_seconds);
             // Record `pos` (key, barrier counter, state) and the key of `pos + 1`.
             let mut r = [0i32; 6];
             // SAFETY: records pos and pos + 1 exist.
             unsafe { self.gpu.copy_d2h_i32(offset(self.steps, pos * STEP_BYTES), &mut r).expect("step readback") };
             if r[3] == 1 {
-                let s = t0.elapsed().as_secs_f64();
-                self.step_seconds = if self.step_seconds == 0.0 { s } else { s.min(self.step_seconds * 1.02) };
+                self.step_seconds = typical(self.step_seconds, t0.elapsed().as_secs_f64());
                 self.len += 1;
                 return !(r[4] as u32);
             }
@@ -945,29 +1075,77 @@ impl QuantModel {
     pub fn feed(&mut self, tokens: &[u32]) -> u32 {
         assert!(!tokens.is_empty(), "feed needs at least one token");
         assert!(self.len + tokens.len() <= self.max_seq, "context of {} tokens is full", self.max_seq);
-        if (2..self.min_batch).contains(&tokens.len()) {
-            // One at a time: a step writes its argmax where the next token goes.
-            return tokens.iter().fold(0, |_, t| self.feed(std::slice::from_ref(t)));
-        }
-        let mut keys = Vec::with_capacity(tokens.len() * STEP_BYTES);
         for &t in tokens {
             assert!((t as usize) < self.cfg.vocab, "token {t} outside the vocabulary");
-            keys.extend_from_slice(&((1u64 << 32) | (!t) as u64).to_le_bytes());
-            keys.extend_from_slice(&[0u8; 8]);
         }
-        // SAFETY: `steps` has max_seq + 1 slots and the range was checked above.
-        unsafe { self.gpu.copy_h2d_bytes(&keys, offset(self.steps, self.len * STEP_BYTES)).expect("token upload") };
         if tokens.len() < self.min_batch {
-            return self.decode_step();
-        } else {
-            let mut left = tokens.len();
-            while left > 0 {
-                let t = left.min(UBATCH);
-                left -= t;
-                self.queue_batch(t, left == 0);
+            // One at a time: a step writes its argmax where the next token goes.
+            let mut next = 0;
+            for t in tokens {
+                self.put_tokens(std::slice::from_ref(t));
+                next = self.decode_step();
             }
+            return next;
+        }
+        self.put_tokens(tokens);
+        let mut left = tokens.len();
+        while left > 0 {
+            let t = left.min(UBATCH);
+            left -= t;
+            self.queue_batch(t, left == 0);
         }
         self.read_next()
+    }
+
+    /// Write the step records of the next tokens.
+    fn put_tokens(&mut self, tokens: &[u32]) {
+        let records: Vec<u8> = tokens.iter().flat_map(|t| token_record(*t)).collect();
+        self.dirty = self.dirty.max(self.len + tokens.len() + 1);
+        // SAFETY: `steps` has max_seq + 1 records and the callers check the range.
+        unsafe { self.gpu.copy_h2d_bytes(&records, offset(self.steps, self.len * STEP_BYTES)).expect("token upload") };
+    }
+
+    /// Append up to [`VERIFY_TOKENS`] tokens and return the greedy next token after
+    /// each of them. The results are those of feeding the tokens one by one, to the
+    /// bit, at little more than the cost of one; drop rejected ones with
+    /// [`rewind`](Self::rewind).
+    pub fn verify_greedy(&mut self, tokens: &[u32]) -> Vec<u32> {
+        let (n, pos) = (tokens.len(), self.len);
+        assert!((1..=VERIFY_TOKENS).contains(&n), "verify_greedy takes 1 to {VERIFY_TOKENS} tokens");
+        // All tokens of a step share one attention variant and need room in the cache.
+        let last = pos + VERIFY_TOKENS - 1;
+        let long = pos >= self.long_context;
+        if n > 1 && self.step_groups > 0 && last < self.max_seq && long == (last >= self.long_context) {
+            let mut rec: Vec<u8> = (0..VERIFY_TOKENS).flat_map(|k| token_record(*tokens.get(k).unwrap_or(&0))).collect();
+            rec.resize(2 * VERIFY_TOKENS * STEP_BYTES, 0);
+            // SAFETY: `verify.steps` holds 2 * VERIFY_TOKENS records.
+            unsafe { self.gpu.copy_h2d_bytes(&rec, self.verify.steps).expect("token upload") };
+            let t0 = std::time::Instant::now();
+            self.launch(self.verify_kernel[long as usize], "verify", self.step_groups, 256, Args::new()
+                .ptr(self.verify.desc.0 as *const u8).dim(pos));
+            nap(self.verify_seconds);
+            let mut r = [0i32; 2 * VERIFY_TOKENS * STEP_BYTES / 4];
+            // SAFETY: same buffer as above.
+            unsafe { self.gpu.copy_d2h_i32(self.verify.steps, &mut r).expect("verify readback") };
+            if r[3] == 1 {
+                self.verify_seconds = typical(self.verify_seconds, t0.elapsed().as_secs_f64());
+                self.len += n;
+                return (0..n).map(|k| !(r[(VERIFY_TOKENS + k) * STEP_BYTES / 4] as u32)).collect();
+            }
+            self.cancelled_steps += 1;
+        }
+        tokens.iter().map(|t| self.feed(std::slice::from_ref(t))).collect()
+    }
+
+    /// Logits after token `k` of the last [`verify_greedy`](Self::verify_greedy) that
+    /// ran as one step.
+    pub fn read_verify_logits(&mut self, k: usize) -> Vec<f32> {
+        assert!(k < VERIFY_TOKENS);
+        let mut v = vec![0.0f32; self.cfg.vocab];
+        let at = k * self.cfg.vocab.next_multiple_of(self.wave) * 4;
+        // SAFETY: `verify.logits` holds VERIFY_TOKENS padded rows.
+        unsafe { self.gpu.copy_d2h(offset(self.verify.logits, at), &mut v).expect("logits readback") };
+        v
     }
 
     /// Wait for the queued work and read the argmax after the last cached token.
@@ -1005,6 +1183,23 @@ impl Drop for QuantModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpermute_inverts_the_converter() {
+        // The converter's reshape(heads, 2, d_head/2).swapaxes(1, 2) on row numbers.
+        let (heads, dh) = (2, 8);
+        let original: Vec<usize> = (0..heads * dh).collect();
+        let mut stored = Vec::new();
+        for h in 0..heads {
+            for j in 0..dh / 2 {
+                for b in 0..2 {
+                    stored.push(original[h * dh + b * dh / 2 + j]);
+                }
+            }
+        }
+        assert_ne!(stored, original);
+        assert_eq!(unpermute_rows(&stored, 1, dh), original);
+    }
 
     #[test]
     fn hf_names() {

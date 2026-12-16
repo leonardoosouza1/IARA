@@ -307,7 +307,9 @@ ARGUMENTS:
                         or a .gguf file (decode and prompt speed only)
 
 OPTIONS:
-    --prompt <TEXT>      Prompt text for tokenizer benchmark (default: built-in)
+    --prompt <TEXT>      Prompt text for the tokenizer benchmark; on the quantised
+                        engine also compares greedy generation with and without
+                        prompt lookup
     --n-tokens <N>      Tokens to generate in forward pass (default: 128)
     --warmup <N>        Warmup iterations before measurement (default: 3)
     --steps <N>         Measurement iterations (default: 10)

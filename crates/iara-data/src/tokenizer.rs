@@ -492,8 +492,13 @@ pub struct BpeTokenizer {
     special_tokens: Vec<(String, u32)>,
     /// Whether this tokenizer uses byte-level encoding (detected from pre_tokenizer).
     byte_level: bool,
-    /// Whether pre-tokenisation follows the Qwen2 regex (see [`Self::pre_tokenize_qwen`]).
-    qwen_split: bool,
+    /// Digits per token of the GPT-4 style pre-tokeniser: 1 for Qwen2, 3 for Llama 3,
+    /// 0 when the generic splitter is used (see [`Self::pre_tokenize_gpt4`]).
+    digit_group: usize,
+    /// Look a whole word up in the vocabulary before applying merges (Llama 3).
+    whole_words: bool,
+    /// Sequences start with the BOS token.
+    add_bos: bool,
 }
 
 impl BpeTokenizer {
@@ -603,18 +608,23 @@ impl BpeTokenizer {
             _ => false,
         };
 
-        // Qwen2/Qwen3 ship a Split regex whose digit rule is a single `\p{N}`.
-        let qwen_split = match jobj_get(&root, "pre_tokenizer") {
-            Some(JVal::Obj(pt)) => match jobj_get(pt, "pretokenizers") {
-                Some(JVal::Arr(subs)) => subs.iter().any(|sub| {
-                    let JVal::Obj(o) = sub else { return false };
-                    let Some(JVal::Obj(p)) = jobj_get(o, "pattern") else { return false };
-                    matches!(jobj_get(p, "Regex"), Some(JVal::Str(r)) if r.contains(r"|\p{N}|"))
-                }),
-                _ => false,
-            },
-            _ => false,
-        };
+        // Qwen2/Qwen3 and Llama 3 ship the same Split regex up to the digit rule.
+        let mut digit_group = 0;
+        if let Some(JVal::Obj(pt)) = jobj_get(&root, "pre_tokenizer") {
+            if let Some(JVal::Arr(subs)) = jobj_get(pt, "pretokenizers") {
+                for sub in subs {
+                    let JVal::Obj(o) = sub else { continue };
+                    let Some(JVal::Obj(p)) = jobj_get(o, "pattern") else { continue };
+                    if let Some(JVal::Str(r)) = jobj_get(p, "Regex") {
+                        if r.contains(r"|\p{N}|") {
+                            digit_group = 1;
+                        } else if r.contains(r"|\p{N}{1,3}|") {
+                            digit_group = 3;
+                        }
+                    }
+                }
+            }
+        }
 
         // ── Extract special tokens from added_tokens ──────────────────────
         let mut bos_id = None;
@@ -679,7 +689,9 @@ impl BpeTokenizer {
             byte_to_char,
             char_to_byte,
             byte_level,
-            qwen_split,
+            digit_group,
+            whole_words: digit_group == 3,
+            add_bos: false,
         })
     }
 
@@ -694,7 +706,9 @@ impl BpeTokenizer {
         pre: &str,
         bos_id: Option<u32>,
         eos_id: Option<u32>,
+        add_bos: Option<bool>,
     ) -> Result<Self, DataError> {
+        let llama3 = matches!(pre, "llama-bpe" | "llama3" | "llama-v3");
         let mut merge_ranks = HashMap::with_capacity(merges.len());
         for (rank, m) in merges.iter().enumerate() {
             let (a, b) = m.split_once(' ').ok_or_else(|| {
@@ -727,7 +741,9 @@ impl BpeTokenizer {
             byte_to_char,
             char_to_byte,
             byte_level: true,
-            qwen_split: pre == "qwen2",
+            digit_group: if llama3 { 3 } else if pre == "qwen2" { 1 } else { 0 },
+            whole_words: llama3,
+            add_bos: add_bos.unwrap_or(llama3) && bos_id.is_some(),
         })
     }
 
@@ -759,6 +775,11 @@ impl BpeTokenizer {
     /// Whether this tokenizer uses byte-level encoding (GPT-2 convention).
     pub fn is_byte_level(&self) -> bool {
         self.byte_level
+    }
+
+    /// BOS token to put in front of a prompt, for models that expect one.
+    pub fn leading_bos(&self) -> Option<u32> {
+        self.bos_id.filter(|_| self.add_bos)
     }
 
     /// Look up a special token's ID by its string content.
@@ -840,10 +861,19 @@ impl BpeTokenizer {
         if text.is_empty() {
             return;
         }
-        let chunks = if self.qwen_split { Self::pre_tokenize_qwen(text) } else { Self::pre_tokenize(text) };
+        let chunks = match self.digit_group {
+            0 => Self::pre_tokenize(text),
+            n => Self::pre_tokenize_gpt4(text, n),
+        };
 
         for chunk in &chunks {
             let initial = self.initial_tokens(chunk);
+            if self.whole_words {
+                if let Some(id) = self.token_to_id.get(&initial.concat()) {
+                    ids.push(*id);
+                    continue;
+                }
+            }
             let merged = self.apply_merges(initial);
 
             for token in &merged {
@@ -963,13 +993,14 @@ impl BpeTokenizer {
         chunks
     }
 
-    /// Pre-tokenize with the Qwen2 rules, hand-written from the regex
+    /// Pre-tokenize with the rules shared by Qwen2 (`digits` = 1) and Llama 3 (3),
+    /// hand-written from the regex
     ///
     /// ```text
-    /// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}
+    /// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,digits}
     /// | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
     /// ```
-    fn pre_tokenize_qwen(text: &str) -> Vec<String> {
+    fn pre_tokenize_gpt4(text: &str, digits: usize) -> Vec<String> {
         let c: Vec<char> = text.chars().collect();
         let n = c.len();
         let letter = |i: usize| i < n && c[i].is_alphabetic() && !c[i].is_numeric();
@@ -1001,7 +1032,9 @@ impl BpeTokenizer {
                     j += 1;
                 }
             } else if number(i) {
-                j += 1;
+                while number(j) && j - i < digits {
+                    j += 1;
+                }
             } else if symbol(i) || (c[i] == ' ' && symbol(i + 1)) {
                 j += 1;
                 while symbol(j) {
@@ -1498,8 +1531,9 @@ mod tests {
 
     #[test]
     fn qwen_pre_tokenizer_rules() {
-        let split = |s: &str| BpeTokenizer::pre_tokenize_qwen(s);
+        let split = |s: &str| BpeTokenizer::pre_tokenize_gpt4(s, 1);
         assert_eq!(split("It's 2026"), ["It", "'s", " ", "2", "0", "2", "6"]);
+        assert_eq!(BpeTokenizer::pre_tokenize_gpt4("in 12345", 3), ["in", " ", "123", "45"]);
         assert_eq!(split("a  b"), ["a", " ", " b"]);
         assert_eq!(split("x!!\n\ny"), ["x", "!!\n\n", "y"]);
         assert_eq!(split("a \n  b"), ["a", " \n", " ", " b"]);

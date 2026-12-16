@@ -412,6 +412,8 @@ pub enum ChatTemplate {
     /// ChatML without an implicit system message; reasoning can be switched off.
     Qwen3 { thinking: bool },
     Llama,
+    /// Llama 3 header format.
+    Llama3,
     Generic,
 }
 
@@ -424,6 +426,14 @@ impl ChatTemplate {
             "llama" | "mistral" | "mixtral" => ChatTemplate::Llama,
             _ => ChatTemplate::ChatMl,
         }
+    }
+
+    /// Template for a loaded model; Llama 3 is recognised by its header token.
+    pub fn for_model(model: &ModelServer, body: &str) -> Self {
+        if model.special_token_id("<|start_header_id|>").is_some() {
+            return Self::Llama3;
+        }
+        Self::for_request(model.model_type(), body)
     }
 
     /// Template for a chat request: `"enable_thinking": false` in the body turns
@@ -464,6 +474,14 @@ impl ChatTemplate {
                     prompt.insert_str(0, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
                 }
                 prompt.push_str("<|im_start|>assistant\n");
+                prompt
+            }
+            ChatTemplate::Llama3 => {
+                let mut prompt = String::from("<|begin_of_text|>");
+                for (role, content) in messages {
+                    prompt.push_str(&format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", content.trim()));
+                }
+                prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
                 prompt
             }
             ChatTemplate::Llama => {
@@ -552,6 +570,7 @@ fn handle_completions_stream(
         top_p: top_p_val,
         seed,
         stop_token: None,
+        lookup: json_get_bool(body, "lookup").unwrap_or(true),
     };
 
     write_sse_headers(stream)?;
@@ -589,12 +608,10 @@ fn handle_chat_completions_stream(
     let seed = json_get_u64(body, "seed").unwrap_or(42);
 
     let messages = parse_messages(body);
-    let template = ChatTemplate::for_request(model.model_type(), body);
+    let template = ChatTemplate::for_model(model, body);
     let prompt = template.apply(&messages);
 
-    let im_end_id = model.special_token_id("<|im_end|>");
-    let eos_id = model.special_token_id("<|endoftext|>");
-    let stop_token = im_end_id.or(eos_id);
+    let stop_token = model.chat_stop_token();
 
     let config = GenerateConfig {
         max_tokens,
@@ -603,6 +620,7 @@ fn handle_chat_completions_stream(
         top_p: top_p_val,
         seed,
         stop_token,
+        lookup: json_get_bool(body, "lookup").unwrap_or(true),
     };
 
     write_sse_headers(stream)?;
@@ -674,6 +692,7 @@ fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpRespon
         top_p: top_p_val,
         seed,
         stop_token: None,
+        lookup: json_get_bool(body, "lookup").unwrap_or(true),
     };
 
     if let Some(nd) = n_draft {
@@ -763,12 +782,10 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
 
     // Use the same ChatTemplate dispatch as the streaming path.
     let messages = parse_messages(body);
-    let template = ChatTemplate::for_request(model.model_type(), body);
+    let template = ChatTemplate::for_model(model, body);
     let prompt = template.apply(&messages);
 
-    let im_end_id = model.special_token_id("<|im_end|>");
-    let eos_id = model.special_token_id("<|endoftext|>");
-    let stop_token = im_end_id.or(eos_id);
+    let stop_token = model.chat_stop_token();
 
     let config = GenerateConfig {
         max_tokens,
@@ -777,6 +794,7 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
         top_p: top_p_val,
         seed,
         stop_token,
+        lookup: json_get_bool(body, "lookup").unwrap_or(true),
     };
 
     let result = model.complete(&prompt, &config);

@@ -194,6 +194,20 @@ impl ModelServer {
         Ok(GpuInferenceState { model, gpu, _pool: pool })
     }
 
+    /// Tokens of a prompt, with the BOS token in front if the model expects one.
+    pub fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+        let mut ids = self.tokenizer.encode(prompt);
+        if let Some(bos) = self.tokenizer.leading_bos().filter(|b| ids.first() != Some(b)) {
+            ids.insert(0, bos);
+        }
+        ids
+    }
+
+    /// End-of-turn token of the chat format.
+    pub fn chat_stop_token(&self) -> Option<u32> {
+        ["<|im_end|>", "<|eot_id|>", "<|endoftext|>"].iter().find_map(|t| self.special_token_id(t)).or(self.tokenizer.eos_id())
+    }
+
     /// Run `f` on the active forward pass (quantised engine, f32 engine or host).
     fn with_forward<R>(&mut self, f: impl FnOnce(&mut dyn ForwardPass, &BpeTokenizer) -> R) -> R {
         if let Some(q) = self.quant.as_mut() {
@@ -211,7 +225,7 @@ impl ModelServer {
         let t0 = std::time::Instant::now();
 
         // 1. Tokenize.
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let prompt_ids = self.encode_prompt(prompt);
         let prompt_tokens = prompt_ids.len();
 
         // 2. Generate via the ForwardPass trait.
@@ -254,7 +268,7 @@ impl ModelServer {
     {
         let t0 = std::time::Instant::now();
 
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let prompt_ids = self.encode_prompt(prompt);
         let prompt_tokens = prompt_ids.len();
 
         // Accumulate token IDs and decode in bulk to handle multi-byte UTF-8
@@ -307,7 +321,7 @@ impl ModelServer {
     ) -> SpeculativeCompletionResult {
         let t0 = std::time::Instant::now();
 
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let prompt_ids = self.encode_prompt(prompt);
         let prompt_tokens = prompt_ids.len();
 
         let (spec_result, used_speculative) = if let Some(ref mut gpu_state) = self.gpu_fwd {
@@ -582,6 +596,18 @@ impl ForwardPass for QuantModel {
 
     fn context_len(&self) -> usize {
         self.max_seq()
+    }
+
+    fn verify_width(&self) -> usize {
+        qmodel::VERIFY_TOKENS
+    }
+
+    fn verify_greedy(&mut self, tokens: &[u32]) -> Vec<u32> {
+        QuantModel::verify_greedy(self, tokens)
+    }
+
+    fn rewind_to(&mut self, len: usize) {
+        self.rewind(len).expect("rewind");
     }
 }
 

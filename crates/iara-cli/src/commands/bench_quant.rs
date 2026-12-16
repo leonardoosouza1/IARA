@@ -24,6 +24,41 @@ fn cpu_seconds() -> f64 {
     (ticks(11) + ticks(12)) / 100.0
 }
 
+/// Greedy generation from `--prompt`, without and with prompt lookup.
+fn lookup_speed(model: &mut iara_serve::QuantModel, ids: &[u32], args: &BenchArgs) -> Result<String, String> {
+    use iara_serve::generate::{GenerateConfig, generate_lookup};
+    let config = GenerateConfig { max_tokens: args.n_tokens, temperature: 0.0, ..Default::default() };
+    let (mut plain, mut fast, mut stats, mut same) = (Vec::new(), Vec::new(), Default::default(), true);
+    for step in 0..args.warmup_steps + args.bench_steps {
+        // Width 1 never guesses: plain greedy decoding through the same loop.
+        let mut run = |width: usize| -> Result<(Vec<u32>, f64), String> {
+            model.reset()?;
+            let mut first = None;
+            let (out, s) = generate_lookup(model, ids.to_vec(), &config, width, |_| {
+                first.get_or_insert_with(Instant::now);
+                true
+            });
+            stats = s;
+            let seconds = first.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
+            Ok((out, (args.n_tokens - 1) as f64 / seconds))
+        };
+        let (a, p) = run(1)?;
+        let (b, f) = run(iara_serve::qmodel::VERIFY_TOKENS)?;
+        same &= a == b;
+        if step >= args.warmup_steps {
+            plain.push(p);
+            fast.push(f);
+        }
+    }
+    let ((p, ps), (f, fs)) = (mean_sd(&plain), mean_sd(&fast));
+    Ok(format!(
+        "from --prompt             plain {p:.2} +- {ps:.2}, prompt lookup {f:.2} +- {fs:.2} tok/s ({:.2}x), same tokens: {same}\n\
+         \x20                         {} guesses accepted of {} ({:.0} %), {} plain + {} verifying steps",
+        f / p, stats.accepted, stats.guessed, stats.accepted as f64 / stats.guessed.max(1) as f64 * 100.0,
+        stats.plain_steps, stats.verify_steps,
+    ))
+}
+
 /// Run the benchmark and print a short report.
 pub fn run(args: &BenchArgs) -> Result<(), String> {
     let format = args.format.as_deref().or(args.quantize.then_some("q4_0"));
@@ -68,6 +103,7 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
             cpu.push((cpu_seconds() - c0) / s * 100.0);
         }
     }
+    let guided = (args.prompt != BenchArgs::DEFAULT_PROMPT).then(|| lookup_speed(model, &text_ids, args)).transpose()?;
     let (w, s) = model.vram_bytes();
     let (free, total) = iara_hip::mem_info().map_err(|e| e.to_string())?;
     let show = |name: &str, v: &[f64], unit: &str| {
@@ -77,6 +113,9 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
     show(&format!("prompt ({} tokens)", args.seq_len), &pp, "tok/s");
     show(&format!("decode ({} tokens)", args.n_tokens), &tg, "tok/s");
     show("host CPU while decoding", &cpu, "% of one core");
+    if let Some(line) = guided {
+        println!("{line}");
+    }
     println!("kernel launches/token    {launches:9}");
     println!("weight bytes/token       {:9.3} GB -> {:.0} GB/s", w as f64 / 1e9, w as f64 / 1e9 * mean_sd(&tg).0);
     println!(

@@ -5,6 +5,8 @@
 // Model forward pass is `todo!()` until iara-nn has a full forward.
 // ============================================================================
 
+use std::collections::HashMap;
+
 use crate::sampling::{self, Rng};
 
 /// Configuration for text generation.
@@ -22,6 +24,9 @@ pub struct GenerateConfig {
     pub seed: u64,
     /// Stop token id (EOS). Generation halts when this token is produced.
     pub stop_token: Option<u32>,
+    /// Prompt lookup for greedy decoding: guess the next tokens from earlier text and
+    /// check several per step. Faster on repetitive text, never changes the output.
+    pub lookup: bool,
 }
 
 impl Default for GenerateConfig {
@@ -33,6 +38,7 @@ impl Default for GenerateConfig {
             top_p: 0.9,
             seed: 42,
             stop_token: None,
+            lookup: true,
         }
     }
 }
@@ -63,6 +69,22 @@ pub trait ForwardPass {
 
     /// Reset any internal state (e.g. KV cache) before a new generation.
     fn reset(&mut self);
+
+    /// Most tokens [`verify_greedy`](Self::verify_greedy) takes; 1 = not supported.
+    fn verify_width(&self) -> usize {
+        1
+    }
+
+    /// Append `tokens` to the cached sequence and return the greedy next token after
+    /// each, exactly as feeding them one by one would.
+    fn verify_greedy(&mut self, _tokens: &[u32]) -> Vec<u32> {
+        unimplemented!("verify_width() is 1")
+    }
+
+    /// Keep only the first `len` cached tokens.
+    fn rewind_to(&mut self, _len: usize) {
+        unimplemented!("verify_width() is 1")
+    }
 
     /// Longest sequence (prompt + generated) the model can process.
     fn context_len(&self) -> usize {
@@ -105,44 +127,138 @@ pub fn generate(
     prompt_tokens: &[u32],
     config: &GenerateConfig,
 ) -> Vec<u32> {
-    model.reset();
+    generate_streaming(model, prompt_tokens, config, |_| true)
+}
 
-    let mut rng = Rng::new(config.seed);
-    let mut sequence: Vec<u32> = prompt_tokens.to_vec();
-    let mut generated: Vec<u32> = Vec::with_capacity(config.max_tokens);
+/// Earlier positions of every 2- and 3-gram of a token sequence.
+#[derive(Default)]
+struct NgramIndex {
+    /// n-gram -> index of the token that followed its latest occurrence.
+    after: [HashMap<[u32; 3], usize>; 2],
+    indexed: usize,
+}
 
-    // Greedy decoding: use GPU argmax to avoid D2H of full logits.
-    let is_greedy = config.temperature < 0.001;
+impl NgramIndex {
+    /// Key of the `n` tokens before `end` (shorter keys are padded with MAX).
+    fn key(seq: &[u32], end: usize, n: usize) -> [u32; 3] {
+        let mut k = [u32::MAX; 3];
+        k[..n].copy_from_slice(&seq[end - n..end]);
+        k
+    }
 
-    for _ in 0..config.max_tokens {
-        if sequence.len() > model.context_len() {
-            break; // context full: there is no room to feed the last token
+    /// Add the n-grams whose following token is already known.
+    fn extend(&mut self, seq: &[u32]) {
+        for i in self.indexed.max(2)..seq.len() {
+            for n in [2, 3] {
+                if i >= n {
+                    self.after[n - 2].insert(Self::key(seq, i, n), i);
+                }
+            }
         }
-        let token_id = if is_greedy {
-            model.forward_argmax(&sequence)
-        } else {
-            let mut logits = model.forward(&sequence);
-            sampling::sample_token(
-                &mut logits,
-                config.temperature,
-                config.top_k,
-                config.top_p,
-                &mut rng,
-            ) as u32
-        };
+        self.indexed = seq.len();
+    }
 
-        // Check stop condition.
-        if let Some(eos) = config.stop_token {
-            if token_id == eos {
+    /// Guess up to `count` tokens after `seq` from the latest occurrence of its last
+    /// `n` tokens. A match that reaches the end of `seq` continues periodically.
+    fn guess(&self, seq: &[u32], n: usize, count: usize) -> Vec<u32> {
+        let Some(&at) = (seq.len() > n).then(|| self.after[n - 2].get(&Self::key(seq, seq.len(), n))).flatten() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in at..at + count {
+            out.push(if i < seq.len() { seq[i] } else { out[i - seq.len()] });
+        }
+        out
+    }
+}
+
+/// Counters of a prompt-lookup run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookupStats {
+    /// Model steps with a single token.
+    pub plain_steps: usize,
+    /// Model steps that checked guesses.
+    pub verify_steps: usize,
+    /// Guessed tokens.
+    pub guessed: usize,
+    /// Guessed tokens the model agreed with.
+    pub accepted: usize,
+}
+
+/// Accepted guesses per verification below which an n-gram length is not used. A
+/// verification of 4 tokens costs about 1.6 plain steps (Qwen3-4B Q4_K_M: 12 ms against
+/// 7.3), so it needs more than 0.6 accepted guesses to pay off.
+const LOOKUP_MIN_GAIN: f32 = 0.8;
+
+/// Greedy generation with prompt lookup: the continuation of the latest occurrence of
+/// the last tokens is checked `width - 1` tokens at a time.
+///
+/// `sequence` is the prompt; the model must be reset. The tokens are those of plain
+/// greedy decoding as long as `verify_greedy` keeps its contract.
+pub fn generate_lookup<F>(
+    model: &mut dyn ForwardPass,
+    mut sequence: Vec<u32>,
+    config: &GenerateConfig,
+    width: usize,
+    mut on_token: F,
+) -> (Vec<u32>, LookupStats)
+where
+    F: FnMut(u32) -> bool,
+{
+    let prompt_len = sequence.len();
+    let mut stats = LookupStats::default();
+    let mut index = NgramIndex::default();
+    // Expected accepted guesses per verification, by n-gram length.
+    let mut gain = [1.0f32, 1.5];
+    let mut first = true;
+    while sequence.len() - prompt_len < config.max_tokens && sequence.len() <= model.context_len() {
+        let room = (config.max_tokens - (sequence.len() - prompt_len)).min(model.context_len() + 1 - sequence.len());
+        let mut guess = Vec::new();
+        let mut used = 0;
+        if !first && room > 1 && width > 1 {
+            index.extend(&sequence);
+            for n in [3, 2] {
+                guess = index.guess(&sequence, n, (width - 1).min(room - 1));
+                if guess.is_empty() {
+                    continue;
+                }
+                used = n - 2;
+                if gain[used] < LOOKUP_MIN_GAIN {
+                    gain[used] += 0.02; // try again after a while
+                    guess.clear();
+                }
                 break;
             }
         }
+        first = false;
 
-        generated.push(token_id);
-        sequence.push(token_id);
+        let next = if guess.is_empty() {
+            stats.plain_steps += 1;
+            vec![model.forward_argmax(&sequence)]
+        } else {
+            let mut tokens = vec![sequence[sequence.len() - 1]];
+            tokens.extend_from_slice(&guess);
+            let mut next = model.verify_greedy(&tokens);
+            let agreed = guess.iter().zip(&next).take_while(|(g, t)| g == t).count();
+            stats.verify_steps += 1;
+            stats.guessed += guess.len();
+            stats.accepted += agreed;
+            gain[used] += 0.2 * (agreed as f32 - gain[used]);
+            model.rewind_to(sequence.len() + agreed);
+            next.truncate(agreed + 1);
+            next
+        };
+        for token in next {
+            if config.stop_token == Some(token) {
+                return (sequence.split_off(prompt_len), stats);
+            }
+            sequence.push(token);
+            if !on_token(token) {
+                return (sequence.split_off(prompt_len), stats);
+            }
+        }
     }
-
-    generated
+    (sequence.split_off(prompt_len), stats)
 }
 
 /// Self-speculative generation with early-exit drafting.
@@ -250,7 +366,12 @@ where
     let mut sequence: Vec<u32> = prompt_tokens.to_vec();
     let mut generated: Vec<u32> = Vec::with_capacity(config.max_tokens);
 
+    // Greedy decoding: use GPU argmax to avoid D2H of full logits.
     let is_greedy = config.temperature < 0.001;
+    let width = if is_greedy && config.lookup { model.verify_width() } else { 1 };
+    if width > 1 {
+        return generate_lookup(model, sequence, config, width, on_token).0;
+    }
 
     for _ in 0..config.max_tokens {
         if sequence.len() > model.context_len() {
@@ -375,6 +496,67 @@ mod tests {
         fn n_layers(&self) -> usize {
             4
         }
+    }
+
+    /// The toy model with batched verification.
+    struct VerifyingModel(CachedModel);
+
+    impl ForwardPass for VerifyingModel {
+        fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+            self.0.forward(tokens)
+        }
+        fn vocab_size(&self) -> usize {
+            11
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+        fn verify_width(&self) -> usize {
+            4
+        }
+        fn verify_greedy(&mut self, tokens: &[u32]) -> Vec<u32> {
+            assert!(tokens.len() <= 4);
+            let from = self.0.cache.len();
+            self.0.cache.extend_from_slice(tokens);
+            (from..self.0.cache.len()).map(|i| CachedModel::next(&self.0.cache[..=i])).collect()
+        }
+        fn rewind_to(&mut self, len: usize) {
+            self.0.cache.truncate(len);
+        }
+        fn context_len(&self) -> usize {
+            60
+        }
+    }
+
+    #[test]
+    fn lookup_equals_plain_greedy() {
+        let mut accepted = 0;
+        for prompt in [vec![1u32, 2, 3], vec![4, 4], vec![5], vec![9, 0, 7, 5, 2, 9, 0, 7, 5, 2]] {
+            for max_tokens in [1, 2, 3, 7, 40, 200] {
+                for stop_token in [None, Some(6)] {
+                    let config = GenerateConfig { max_tokens, temperature: 0.0, stop_token, lookup: false, ..Default::default() };
+                    let plain = generate(&mut VerifyingModel(CachedModel { cache: vec![] }), &prompt, &config);
+                    let mut seen = Vec::new();
+                    let (got, stats) = generate_lookup(
+                        &mut VerifyingModel(CachedModel { cache: vec![] }), prompt.clone(), &config, 4,
+                        |t| { seen.push(t); true },
+                    );
+                    assert_eq!(got, plain, "prompt {prompt:?} max {max_tokens} stop {stop_token:?}");
+                    assert_eq!(seen, got);
+                    accepted += stats.accepted;
+                }
+            }
+        }
+        assert!(accepted > 0, "the test never accepted a guess");
+    }
+
+    #[test]
+    fn ngram_guess_continues_a_period() {
+        let seq = [7, 1, 2, 1, 2];
+        let mut i = NgramIndex::default();
+        i.extend(&seq);
+        assert_eq!(i.guess(&seq, 2, 4), [1, 2, 1, 2]);
+        assert!(i.guess(&[7, 1, 2, 1, 9], 2, 4).is_empty());
     }
 
     #[test]

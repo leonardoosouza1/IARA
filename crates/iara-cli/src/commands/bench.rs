@@ -478,6 +478,7 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
         top_p: 1.0,
         seed: 42,
         stop_token: None,
+        lookup: false,
     };
 
     let prompt = "The theory of relativity explains that";
