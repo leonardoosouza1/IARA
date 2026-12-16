@@ -34,6 +34,7 @@ pub struct BenchConfig {
     pub bench_steps: usize,
     pub batch_size: usize,
     pub seq_len: usize,
+    pub quantize: bool,
 }
 
 impl BenchConfig {
@@ -46,6 +47,7 @@ impl BenchConfig {
             bench_steps: args.bench_steps,
             batch_size: args.batch_size,
             seq_len: args.seq_len,
+            quantize: args.quantize,
         }
     }
 
@@ -59,6 +61,7 @@ impl BenchConfig {
             bench_steps: 10,
             batch_size: 1,
             seq_len: 512,
+            quantize: false,
         }
     }
 }
@@ -467,6 +470,13 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
     println!("  inference: loading model for end-to-end generation...");
     let mut server = ModelServer::load(Path::new(model_dir))
         .map_err(|e| format!("model load failed: {e}"))?;
+
+    if config.quantize {
+        let (n_layers, q4_bytes) = server.quantize_q4()
+            .map_err(|e| format!("quantize_q4 failed: {e}"))?;
+        println!("  quantized: {n_layers} layers, {:.1} MB Q4_0",
+                 q4_bytes as f64 / (1024.0 * 1024.0));
+    }
 
     let gen_config = GenerateConfig {
         max_tokens: config.n_tokens,
@@ -1300,6 +1310,7 @@ mod tests {
             bench_steps: 10,
             batch_size: 1,
             seq_len: 512,
+            quantize: false,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/media/llm-data/models/qwen2.5-0.5b");
@@ -1318,6 +1329,7 @@ mod tests {
             bench_steps: 20,
             batch_size: 4,
             seq_len: 1024,
+            quantize: false,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/my/model");
@@ -1415,6 +1427,7 @@ mod tests {
             bench_steps: 1,
             batch_size: 1,
             seq_len: 64,
+            quantize: false,
         };
         let result = run_bench(&config);
         assert!(result.is_err());

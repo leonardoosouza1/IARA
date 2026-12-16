@@ -1,140 +1,96 @@
 //! `iara train` — start or resume a training run.
 
+use std::path::{Path, PathBuf};
+
 use crate::args::TrainArgs;
 
-/// Start or resume training from a TOML config or checkpoint directory.
+fn die(msg: String) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1);
+}
+
+/// Start or resume training from a TOML config or a checkpoint.
 pub fn run(args: &TrainArgs) {
-    if let Some(resume_dir) = &args.resume {
-        println!("Resuming training from checkpoint: {resume_dir}");
-
-        let ckpt_path = std::path::Path::new(resume_dir);
-        if !ckpt_path.exists() {
-            eprintln!("error: checkpoint path not found: {resume_dir}");
-            std::process::exit(1);
-        }
-
-        // Find the config.toml in the checkpoint directory (saved alongside weights).
-        let config_path = ckpt_path.join("config.toml");
-        let config = if config_path.exists() {
-            match iara_train::TrainConfig::from_file(&config_path) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error: failed to parse config from checkpoint: {e}");
-                    std::process::exit(1);
-                }
-            }
+    // Resolve the checkpoint (if resuming) and the config to use.
+    let ckpt: Option<PathBuf> = args.resume.as_ref().map(|r| {
+        let p = Path::new(r);
+        if p.is_file() {
+            p.to_path_buf()
+        } else if p.is_dir() {
+            latest_checkpoint(p).unwrap_or_else(|| die(format!("no step_*.safetensors in {r}")))
         } else {
-            eprintln!(
-                "error: no config.toml found in checkpoint directory: {}",
-                config_path.display()
-            );
-            eprintln!("hint: provide a config file alongside --resume, or place config.toml in the checkpoint dir");
-            std::process::exit(1);
-        };
-
-        // Find the safetensors checkpoint file.
-        let sf_path = find_safetensors(ckpt_path);
-        let sf_path = match sf_path {
-            Some(p) => p,
-            None => {
-                eprintln!(
-                    "error: no .safetensors file found in checkpoint directory: {resume_dir}"
-                );
-                std::process::exit(1);
-            }
-        };
-
-        let mut trainer = match iara_train::Trainer::resume(config, &sf_path) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("error: failed to resume training: {e}");
-                std::process::exit(1);
-            }
-        };
-
-        println!(
-            "  resumed at step {}, {} params",
-            trainer.global_step(),
-            trainer.n_params(),
-        );
-
-        if let Err(e) = trainer.train() {
-            eprintln!("error: training failed: {e}");
-            std::process::exit(1);
+            die(format!("checkpoint path not found: {r}"))
         }
+    });
+    let config_path: PathBuf = match (&args.config, &ckpt) {
+        (Some(c), _) => PathBuf::from(c),
+        (None, Some(ck)) => ck.parent().unwrap_or(Path::new(".")).join("config.toml"),
+        (None, None) => die("train requires a config file or --resume <path>".into()),
+    };
+    let mut config = iara_train::TrainConfig::from_file(&config_path)
+        .unwrap_or_else(|e| die(format!("failed to parse {}: {e}", config_path.display())));
+    if let Some(n) = args.max_steps {
+        config.training.max_steps = n;
+    }
+    if let Some(s) = args.seed {
+        config.training.seed = s;
+    }
+    println!("config: {}", config_path.display());
 
-        println!("training complete.");
+    let mut trainer = match &ckpt {
+        Some(ck) => iara_train::Trainer::resume(config, ck),
+        None => iara_train::Trainer::new(config),
+    }
+    .unwrap_or_else(|e| die(format!("failed to initialize trainer: {e}")));
+    println!("  {} parameters, step {}", trainer.n_params(), trainer.global_step());
+
+    if args.eval_only {
+        match trainer.evaluate_val() {
+            Ok(Some(_)) => {}
+            Ok(None) => die("no held-out data configured (val_path or val_fraction)".into()),
+            Err(e) => die(format!("evaluation failed: {e}")),
+        }
         return;
     }
-
-    if let Some(config_path) = &args.config {
-        println!("Starting training with config: {config_path}");
-
-        let path = std::path::Path::new(config_path);
-        if !path.exists() {
-            eprintln!("error: config file not found: {config_path}");
-            std::process::exit(1);
-        }
-
-        let config = match iara_train::TrainConfig::from_file(path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: failed to parse training config: {e}");
-                std::process::exit(1);
-            }
-        };
-
-        println!(
-            "  model: {} layers, d_model={}, n_heads={}, vocab={}, seq_len={}",
-            config.model.n_layers,
-            config.model.d_model,
-            config.model.n_heads,
-            config.model.vocab_size,
-            config.model.max_seq_len,
-        );
-        println!(
-            "  data: batch_size={}, seq_len={}, dataset={}",
-            config.data.batch_size,
-            config.data.seq_len,
-            config.data.dataset_path.display(),
-        );
-        println!(
-            "  training: epochs={}, grad_accum={}, lr_max={:.3e}",
-            config.training.epochs,
-            config.training.grad_accum_steps,
-            config.lr_schedule.lr_max,
-        );
-        println!("  hardware: gpu_arch={}", config.hardware.gpu_arch);
-
-        let mut trainer = match iara_train::Trainer::new(config) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("error: failed to initialize trainer: {e}");
-                std::process::exit(1);
-            }
-        };
-
-        println!("  {} parameters initialized", trainer.n_params());
-
-        if let Err(e) = trainer.train() {
-            eprintln!("error: training failed: {e}");
-            std::process::exit(1);
-        }
-
-        println!("training complete.");
+    if let Err(e) = trainer.train() {
+        die(format!("training failed: {e}"));
     }
 }
 
-/// Find the first `.safetensors` file in a directory.
-fn find_safetensors(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.ends_with(".safetensors") {
-            return Some(entry.path());
+/// The complete checkpoint (`step_NNNNNN.safetensors`) with the highest step in
+/// `dir`. The trainer writes `.trainstate` last, so a checkpoint without it was
+/// cut off while being saved and is skipped.
+fn latest_checkpoint(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(step) = name.strip_prefix("step_").and_then(|s| s.strip_suffix(".safetensors"))
+            .and_then(|s| s.parse::<u64>().ok()) else { continue };
+        if !entry.path().with_extension("trainstate").exists() {
+            eprintln!("skipping incomplete checkpoint {} (no .trainstate)", entry.path().display());
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| step > *b) {
+            best = Some((step, entry.path()));
         }
     }
-    None
+    best.map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::latest_checkpoint;
+
+    #[test]
+    fn latest_checkpoint_skips_incomplete() {
+        let d = std::env::temp_dir().join(format!("iara-latest-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["step_000100.safetensors", "step_000100.trainstate", "step_000200.safetensors", "step_000200.trainstate",
+                  "step_000300.safetensors", "other.safetensors"] {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        let got = latest_checkpoint(&d);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(got, Some(d.join("step_000200.safetensors")));
+    }
 }

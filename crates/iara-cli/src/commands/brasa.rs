@@ -53,7 +53,7 @@ fn run_train(args: &BrasaTrainArgs) {
     let batch_size = args.batch_size.unwrap_or(1);
     let log_every = args.log_every.unwrap_or(1);
     let ckpt_every = args.ckpt_every.unwrap_or(0);
-    let max_grad_norm = args.max_grad_norm.unwrap_or(1.0);
+    let max_grad_norm = args.max_grad_norm.unwrap_or(0.0);
 
     // Warmup proportional to expected steps.
     let data_len = std::fs::metadata(&data_path).map(|m| m.len() as usize).unwrap_or(0);
@@ -63,6 +63,47 @@ fn run_train(args: &BrasaTrainArgs) {
     let batches = if batch_size > 0 { (samples + batch_size - 1) / batch_size } else { 0 };
     let total_steps = batches * epochs;
     let warmup_steps = (total_steps / 20).max(10).min(200) as u64;
+
+    use iara_brasa::stress::StressMode;
+    use iara_brasa::garimpo::{GarimpoMode, SigmaSource};
+    let stress_mode = match (args.stress_mode.as_deref(), args.stress_guided.unwrap_or(false)) {
+        (Some(m), _) => StressMode::parse(m).unwrap_or_else(|| {
+            eprintln!("error: bad --stress-mode '{m}'");
+            std::process::exit(1);
+        }),
+        (None, true) => StressMode::Scale,
+        (None, false) => StressMode::Off,
+    };
+    let garimpo_enabled = args.garimpo.unwrap_or(false);
+    let garimpo_mode = match args.garimpo_mode.as_deref() {
+        None | Some("ric") => GarimpoMode::Ric,
+        Some("magnitude") => GarimpoMode::Magnitude,
+        Some(_) => GarimpoMode::Random,
+    };
+    let garimpo_sigma = match args.garimpo_sigma.as_deref() {
+        Some("loss") => SigmaSource::Loss,
+        _ => SigmaSource::Grad,
+    };
+    if stress_mode != StressMode::Off && garimpo_enabled {
+        eprintln!("error: stress and garimpo arms cannot be combined (separate experiments)");
+        std::process::exit(1);
+    }
+    if garimpo_mode != GarimpoMode::Ric && args.garimpo_replay.is_none() {
+        eprintln!("error: --garimpo-mode magnitude|random needs --garimpo-replay <ric log>");
+        std::process::exit(1);
+    }
+    if stress_mode.needs_replay() && args.stress_replay.is_none() {
+        eprintln!("error: --stress-mode random|s2-weight-random|s2-select-random needs --stress-replay <paired run's stress log>");
+        std::process::exit(1);
+    }
+    let garimpo_stop = args.garimpo_stop.unwrap_or(false);
+    if garimpo_stop && (args.val_data.is_none() || args.val_every.unwrap_or(0) == 0) {
+        eprintln!("error: --garimpo-stop needs --val-data and --val-every N > 0");
+        std::process::exit(1);
+    }
+    // S2 arms update their EMA once per step (CPU screening: 0.01); the
+    // per-sample select arm keeps its 0.1 default.
+    let default_ema = if stress_mode.is_s2() { 0.01 } else { 0.1 };
 
     let train_config = iara_brasa::BrasaTrainConfig {
         model: model_config,
@@ -79,8 +120,34 @@ fn run_train(args: &BrasaTrainArgs) {
         max_grad_norm,
         grad_accum_steps: 1,
         profile: args.profile.unwrap_or(false),
+        gemm_plan: args.gemm_plan.as_ref().map(std::path::PathBuf::from),
+        seed: args.seed.unwrap_or(42),
+        max_steps: args.max_steps,
+        val_path: args.val_data.as_ref().map(std::path::PathBuf::from),
+        val_every: args.val_every.unwrap_or(0),
+        stress_mode,
+        stress_threshold: args.stress_threshold.unwrap_or(2.0),
+        stress_max_scale: args.stress_max_scale.unwrap_or(3.0),
+        stress_ema_alpha: args.stress_ema_alpha.unwrap_or(default_ema),
+        stress_gate_factor: args.stress_gate_factor.unwrap_or(1.0),
+        stress_warmup: args.stress_warmup.unwrap_or(20),
+        stress_log: args.stress_log.as_ref().map(std::path::PathBuf::from),
+        stress_replay: args.stress_replay.as_ref().map(std::path::PathBuf::from),
+        stress_s2_weight: args.stress_s2_weight.unwrap_or(2.0),
+        garimpo_stop,
+        garimpo_stop_act: args.garimpo_stop_act.unwrap_or(false),
+        garimpo_enabled,
+        garimpo_warmup: args.garimpo_warmup.unwrap_or(200),
+        garimpo_interval: args.garimpo_interval.unwrap_or(100),
+        garimpo_sigma,
+        garimpo_mode,
+        garimpo_log: args.garimpo_log.as_ref().map(std::path::PathBuf::from),
+        garimpo_replay: args.garimpo_replay.as_ref().map(std::path::PathBuf::from),
+        garimpo_check: args.garimpo_check.unwrap_or(false),
     };
 
+    // Before the first HIP call: training waits once per logging window.
+    iara_hip::device::sleep_between_submissions();
     let mut trainer = iara_brasa::BrasaTrainer::new(train_config);
 
     // Initialize GPU context
@@ -94,6 +161,16 @@ fn run_train(args: &BrasaTrainArgs) {
     });
 
     println!("GPU: device {} (wave size {})", gpu.device_id(), gpu.wave_size());
+    if stress_mode == StressMode::Scale {
+        println!("stress-guided LR: threshold={:.1}, max_scale={:.1}",
+            args.stress_threshold.unwrap_or(2.0),
+            args.stress_max_scale.unwrap_or(3.0));
+    }
+    if args.garimpo.unwrap_or(false) {
+        println!("garimpo-guided: warmup={}, interval={}",
+            args.garimpo_warmup.unwrap_or(200),
+            args.garimpo_interval.unwrap_or(100));
+    }
     println!();
 
     match trainer.train(&mut gpu) {
@@ -121,6 +198,7 @@ fn resolve_config(args: &BrasaTrainArgs) -> BrasaConfig {
     } else if let Some(ref preset) = args.preset {
         match preset.as_str() {
             "tiny" => BrasaConfig::tiny(),
+            "medium" => BrasaConfig::medium(),
             "small" => BrasaConfig::small(),
             _ => { eprintln!("error: unknown preset '{preset}'"); std::process::exit(1); }
         }
@@ -193,6 +271,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
     } else if let Some(ref preset) = args.preset {
         match preset.as_str() {
             "tiny" => BrasaConfig::tiny(),
+            "medium" => BrasaConfig::medium(),
             "small" => BrasaConfig::small(),
             _ => { eprintln!("error: unknown preset '{preset}'"); std::process::exit(1); }
         }
@@ -431,12 +510,22 @@ fn run_info(args: &BrasaInfoArgs) {
     println!("╚═══════════════════════════════════════════════════╝");
     println!();
 
-    let show_tiny = args.preset.is_none() || args.preset.as_deref() == Some("tiny");
-    let show_small = args.preset.is_none() || args.preset.as_deref() == Some("small");
+    let show_all = args.preset.is_none();
+    let show_tiny = show_all || args.preset.as_deref() == Some("tiny");
+    let show_medium = show_all || args.preset.as_deref() == Some("medium");
+    let show_small = show_all || args.preset.as_deref() == Some("small");
 
     if show_tiny {
         let model = BrasaModel::new(BrasaConfig::tiny());
         println!("── Preset: tiny ──");
+        println!("{}", model.summary());
+        println!("  param tensors: {}", model.params().len());
+        println!();
+    }
+
+    if show_medium {
+        let model = BrasaModel::new(BrasaConfig::medium());
+        println!("── Preset: medium ──");
         println!("{}", model.summary());
         println!("  param tensors: {}", model.params().len());
         println!();
@@ -466,8 +555,7 @@ mod tests {
     fn resolve_tiny() {
         let a = BrasaTrainArgs {
             config: None, preset: Some("tiny".into()), data: None, output: None,
-            epochs: None, lr: None, batch_size: None, log_every: None,
-            ckpt_every: None, max_grad_norm: None, profile: None,
+            ..Default::default()
         };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 128);
@@ -477,8 +565,7 @@ mod tests {
     fn resolve_small() {
         let a = BrasaTrainArgs {
             config: None, preset: Some("small".into()), data: None, output: None,
-            epochs: None, lr: None, batch_size: None, log_every: None,
-            ckpt_every: None, max_grad_norm: None, profile: None,
+            ..Default::default()
         };
         let c = resolve_config(&a);
         assert_eq!(c.d_model, 512);

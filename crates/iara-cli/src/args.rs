@@ -26,8 +26,14 @@ pub enum Cli {
 pub struct TrainArgs {
     /// Path to the TOML config file.
     pub config: Option<String>,
-    /// Resume from this checkpoint directory.
+    /// Resume from this checkpoint directory or `.safetensors` file.
     pub resume: Option<String>,
+    /// Override `[training] max_steps`.
+    pub max_steps: Option<u64>,
+    /// Override `[training] seed`.
+    pub seed: Option<u64>,
+    /// Only evaluate the held-out loss of the (resumed) model, then exit.
+    pub eval_only: bool,
 }
 
 #[derive(Debug)]
@@ -57,6 +63,8 @@ pub struct BenchArgs {
     pub batch_size: usize,
     /// Sequence length (default 512).
     pub seq_len: usize,
+    /// Quantize weights to Q4_0 after loading (faster decode, lower quality).
+    pub quantize: bool,
 }
 
 impl BenchArgs {
@@ -86,7 +94,7 @@ pub enum BrasaArgs {
 }
 
 /// Arguments for `iara brasa train`.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct BrasaTrainArgs {
     /// Path to a JSON config file (mutually exclusive with `preset`).
     pub config: Option<String>,
@@ -110,6 +118,69 @@ pub struct BrasaTrainArgs {
     pub max_grad_norm: Option<f32>,
     /// Print GPU profiling for first 10 steps.
     pub profile: Option<bool>,
+    /// Enable stress-guided learning rate.
+    pub stress_guided: Option<bool>,
+    /// Loss threshold for stress-guided LR (default: 2.0).
+    pub stress_threshold: Option<f32>,
+    /// Max gradient scale for stress-guided LR (default: 3.0).
+    pub stress_max_scale: Option<f32>,
+    /// Enable Garimpo-Guided Training (prune neurons during training).
+    pub garimpo: Option<bool>,
+    /// Warmup steps before Garimpo evaluation (default: 200).
+    pub garimpo_warmup: Option<u64>,
+    /// Steps between Garimpo evaluations (default: 100).
+    pub garimpo_interval: Option<u64>,
+    /// Seed for weight init and all PRNGs (default: 42).
+    pub seed: Option<u64>,
+    /// Stop after N optimizer steps.
+    pub max_steps: Option<u64>,
+    /// Held-out byte file.
+    pub val_data: Option<String>,
+    /// Evaluate held-out loss every N steps (0 = only at the end).
+    pub val_every: Option<usize>,
+    /// Stress arm: scale | select | random.
+    pub stress_mode: Option<String>,
+    /// Select mode: EMA coefficient of the per-sample loss (default: 0.1).
+    pub stress_ema_alpha: Option<f32>,
+    /// Select mode: gate factor on the EMA (default: 1.0).
+    pub stress_gate_factor: Option<f32>,
+    /// Select mode: warm-up steps where all samples train (default: 20).
+    pub stress_warmup: Option<u64>,
+    /// Per-step selected-count log file.
+    pub stress_log: Option<String>,
+    /// Random mode: per-step counts from a select run.
+    pub stress_replay: Option<String>,
+    /// S2 weight arms: weight of gated samples (default: 2.0).
+    pub stress_s2_weight: Option<f32>,
+    /// G5 stop test on the held-out loss (log only unless `garimpo_stop_act`).
+    pub garimpo_stop: Option<bool>,
+    /// Actually stop at the first G5 stop decision.
+    pub garimpo_stop_act: Option<bool>,
+    /// Garimpo sigma source: grad | loss.
+    pub garimpo_sigma: Option<String>,
+    /// Garimpo mode: ric | magnitude | random.
+    pub garimpo_mode: Option<String>,
+    /// Per-evaluation frozen-count log file.
+    pub garimpo_log: Option<String>,
+    /// Control modes: frozen counts from a ric run.
+    pub garimpo_replay: Option<String>,
+    /// Debug: verify frozen rows are bit-identical between evaluations.
+    pub garimpo_check: Option<bool>,
+    /// GEMM plan file: read if it exists, tuned once and written otherwise.
+    pub gemm_plan: Option<String>,
+}
+
+/// Take the value after flag `args[*i]`, parsed as `T`, or exit with an error.
+fn take_val<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str) -> T {
+    *i += 1;
+    if *i >= args.len() {
+        eprintln!("error: {flag} requires a value");
+        process::exit(1);
+    }
+    args[*i].parse().unwrap_or_else(|_| {
+        eprintln!("error: invalid value '{}' for {flag}", args[*i]);
+        process::exit(1);
+    })
 }
 
 /// Arguments for `iara brasa generate`.
@@ -179,12 +250,17 @@ ARGUMENTS:
     <config.toml>       Path to the TOML training configuration file
 
 OPTIONS:
-    --resume <dir>      Resume training from a checkpoint directory
+    --resume <path>     Resume from a checkpoint directory (latest step_*.safetensors)
+                        or a .safetensors file; config.toml is read from its directory
+    --max-steps <n>     Override [training] max_steps
+    --seed <n>          Override [training] seed (new runs)
+    --eval-only         Load (or init) the model, print the held-out loss, exit
     --help              Show this help message
 
 EXAMPLES:
-    iara train configs/qwen-1.5b.toml
-    iara train --resume /media/llm-data/checkpoints/step-5000";
+    iara train run.toml
+    iara train --resume /media/llm-data/universe-runs/my-run
+    iara train --resume /media/llm-data/universe-runs/my-run --eval-only";
 
 const SERVE_HELP: &str = "\
 iara serve -- start the HTTP inference server
@@ -300,7 +376,45 @@ OPTIONS:
     --batch-size <N>    Batch size (default: 1)
     --log-every <N>     Log metrics every N steps (default: 1)
     --ckpt-every <N>    Save checkpoint every N steps (0 = end only)
-    --max-grad-norm <V> Max gradient norm for clipping (default: 1.0)
+    --max-grad-norm <V> Global-norm gradient clipping (0 or absent = no clipping)
+    --seed <N>          Seed for weight init and all PRNGs (default: 42)
+    --max-steps <N>     Stop after N steps (cosine horizon unchanged)
+    --val-data <PATH>   Held-out byte file (non-overlapping windows, forward only)
+    --val-every <N>     Held-out eval every N steps (0 = only at the end)
+
+  E1 stress:
+    --stress-mode <M>   scale | select | random | s2-weight | s2-select |
+                        s2-weight-random | s2-select-random  (--stress-guided = scale)
+                        s2-*: signal = window mean NLL - online byte-trigram NLL;
+                        gated if signal > EMA of the per-step mean signal (on device)
+    --stress-s2-weight <W>  s2-weight: weight of gated samples, others 1 (default 2.0);
+                        gradient divided by the sum of weights
+    --stress-threshold <V>  scale: weight = clamp(loss/V, 0.1, max) (default 2.0)
+    --stress-max-scale <V>  scale: max weight (default 3.0)
+    --stress-ema-alpha <V>  select: EMA coefficient of per-sample loss (default 0.1);
+                            s2-*: per-step EMA coefficient (default 0.01)
+    --stress-gate-factor <V> select: train if loss > V * EMA (default 1.0);
+                            s2-*: gated if s2 > EMA + (V-1)*|EMA|
+    --stress-warmup <N>     select, s2-*: first N steps train every sample with weight 1 (default 20);
+                            s2-*: during warm-up the EMA is held at the step mean
+    --stress-log <FILE>     write '<step> <selected>' per step (s2-*: + gated trained weight_sum mean_s2 ema)
+    --stress-replay <FILE>  random / s2-*-random: per-step counts from the paired run's log
+
+  G5 garimpo stop:
+    --garimpo-stop          RIC 'still learning?' test on the held-out loss after each
+                            --val-every evaluation; logs every decision, keeps training
+    --garimpo-stop-act      same, and stop training at the first STOP decision
+
+  E2 garimpo:
+    --garimpo               enable Garimpo-Guided Training (MLP rows)
+    --garimpo-warmup <N>    no evaluation at or before step N (default 200)
+    --garimpo-interval <P>  evaluate when step % P == 0 (default 100)
+    --garimpo-sigma <S>     grad (per-layer, main) | loss (global, suggestion)
+    --garimpo-mode <M>      ric | magnitude | random (controls need --garimpo-replay)
+    --garimpo-log <FILE>    write per-evaluation per-layer frozen counts
+    --garimpo-replay <FILE> controls: counts from a ric run's --garimpo-log
+    --garimpo-check         verify frozen rows are bit-identical between evaluations
+    --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
     --help              Show this help message
 
 EXAMPLES:
@@ -406,6 +520,9 @@ fn parse_train(args: &[String]) -> Cli {
 
     let mut config: Option<String> = None;
     let mut resume: Option<String> = None;
+    let mut max_steps: Option<u64> = None;
+    let mut seed: Option<u64> = None;
+    let mut eval_only = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -418,6 +535,16 @@ fn parse_train(args: &[String]) -> Cli {
                 }
                 resume = Some(args[i].clone());
             }
+            "--max-steps" | "--seed" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(|| {
+                    eprintln!("error: {flag} requires a non-negative integer");
+                    process::exit(1);
+                });
+                if flag == "--seed" { seed = Some(v) } else { max_steps = Some(v) }
+            }
+            "--eval-only" => eval_only = true,
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for train");
                 eprintln!();
@@ -442,7 +569,7 @@ fn parse_train(args: &[String]) -> Cli {
         process::exit(1);
     }
 
-    Cli::Train(TrainArgs { config, resume })
+    Cli::Train(TrainArgs { config, resume, max_steps, seed, eval_only })
 }
 
 fn parse_serve(args: &[String]) -> Cli {
@@ -515,10 +642,14 @@ fn parse_bench(args: &[String]) -> Cli {
     let mut bench_steps: usize = 10;
     let mut batch_size: usize = 1;
     let mut seq_len: usize = 512;
+    let mut quantize = false;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--quantize" => {
+                quantize = true;
+            }
             "--prompt" => {
                 i += 1;
                 if i >= args.len() {
@@ -599,6 +730,7 @@ fn parse_bench(args: &[String]) -> Cli {
         bench_steps,
         batch_size,
         seq_len,
+        quantize,
     })
 }
 
@@ -713,6 +845,13 @@ fn parse_brasa_train(args: &[String]) -> Cli {
     let mut ckpt_every: Option<usize> = None;
     let mut max_grad_norm: Option<f32> = None;
     let mut profile: Option<bool> = None;
+    let mut stress_guided: Option<bool> = None;
+    let mut stress_threshold: Option<f32> = None;
+    let mut stress_max_scale: Option<f32> = None;
+    let mut garimpo: Option<bool> = None;
+    let mut garimpo_warmup: Option<u64> = None;
+    let mut garimpo_interval: Option<u64> = None;
+    let mut extra = BrasaTrainArgs::default();
     let mut i = 0;
 
     while i < args.len() {
@@ -732,8 +871,8 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                     process::exit(1);
                 }
                 let name = args[i].as_str();
-                if name != "tiny" && name != "small" {
-                    eprintln!("error: unknown preset '{name}' (use tiny or small)");
+                if name != "tiny" && name != "medium" && name != "small" {
+                    eprintln!("error: unknown preset '{name}' (use tiny, medium or small)");
                     process::exit(1);
                 }
                 preset = Some(args[i].clone());
@@ -823,6 +962,101 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--profile" => {
                 profile = Some(true);
             }
+            "--stress-guided" => {
+                // Alias of --stress-mode scale.
+                stress_guided = Some(true);
+            }
+            "--seed" => extra.seed = Some(take_val(args, &mut i, "--seed")),
+            "--max-steps" => extra.max_steps = Some(take_val(args, &mut i, "--max-steps")),
+            "--val-data" => extra.val_data = Some(take_val(args, &mut i, "--val-data")),
+            "--val-every" => extra.val_every = Some(take_val(args, &mut i, "--val-every")),
+            "--stress-mode" => {
+                let m: String = take_val(args, &mut i, "--stress-mode");
+                if !matches!(m.as_str(), "scale" | "select" | "random"
+                    | "s2-weight" | "s2-select" | "s2-weight-random" | "s2-select-random") {
+                    eprintln!("error: --stress-mode must be scale, select, random, s2-weight, s2-select, s2-weight-random or s2-select-random");
+                    process::exit(1);
+                }
+                extra.stress_mode = Some(m);
+            }
+            "--stress-ema-alpha" => extra.stress_ema_alpha = Some(take_val(args, &mut i, "--stress-ema-alpha")),
+            "--stress-gate-factor" => extra.stress_gate_factor = Some(take_val(args, &mut i, "--stress-gate-factor")),
+            "--stress-warmup" => extra.stress_warmup = Some(take_val(args, &mut i, "--stress-warmup")),
+            "--stress-log" => extra.stress_log = Some(take_val(args, &mut i, "--stress-log")),
+            "--stress-replay" => extra.stress_replay = Some(take_val(args, &mut i, "--stress-replay")),
+            "--stress-s2-weight" => extra.stress_s2_weight = Some(take_val(args, &mut i, "--stress-s2-weight")),
+            "--garimpo-stop" => extra.garimpo_stop = Some(true),
+            "--garimpo-stop-act" => {
+                extra.garimpo_stop = Some(true);
+                extra.garimpo_stop_act = Some(true);
+            }
+            "--garimpo-sigma" => {
+                let m: String = take_val(args, &mut i, "--garimpo-sigma");
+                if !matches!(m.as_str(), "grad" | "loss") {
+                    eprintln!("error: --garimpo-sigma must be grad or loss");
+                    process::exit(1);
+                }
+                extra.garimpo_sigma = Some(m);
+            }
+            "--garimpo-mode" => {
+                let m: String = take_val(args, &mut i, "--garimpo-mode");
+                if !matches!(m.as_str(), "ric" | "magnitude" | "random") {
+                    eprintln!("error: --garimpo-mode must be ric, magnitude or random");
+                    process::exit(1);
+                }
+                extra.garimpo_mode = Some(m);
+            }
+            "--garimpo-log" => extra.garimpo_log = Some(take_val(args, &mut i, "--garimpo-log")),
+            "--garimpo-replay" => extra.garimpo_replay = Some(take_val(args, &mut i, "--garimpo-replay")),
+            "--garimpo-check" => extra.garimpo_check = Some(true),
+            "--gemm-plan" => extra.gemm_plan = Some(take_val(args, &mut i, "--gemm-plan")),
+            "--stress-threshold" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --stress-threshold requires a number");
+                    process::exit(1);
+                }
+                stress_threshold = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --stress-threshold must be a floating point number");
+                    process::exit(1);
+                }));
+            }
+            "--stress-max-scale" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --stress-max-scale requires a number");
+                    process::exit(1);
+                }
+                stress_max_scale = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --stress-max-scale must be a floating point number");
+                    process::exit(1);
+                }));
+            }
+            "--garimpo" => {
+                garimpo = Some(true);
+            }
+            "--garimpo-warmup" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --garimpo-warmup requires a number");
+                    process::exit(1);
+                }
+                garimpo_warmup = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --garimpo-warmup must be a positive integer");
+                    process::exit(1);
+                }));
+            }
+            "--garimpo-interval" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --garimpo-interval requires a number");
+                    process::exit(1);
+                }
+                garimpo_interval = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: --garimpo-interval must be a positive integer");
+                    process::exit(1);
+                }));
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for brasa train");
                 eprintln!();
@@ -849,6 +1083,9 @@ fn parse_brasa_train(args: &[String]) -> Cli {
     Cli::Brasa(BrasaArgs::Train(BrasaTrainArgs {
         config, preset, data, output, epochs, lr, batch_size,
         log_every, ckpt_every, max_grad_norm, profile,
+        stress_guided, stress_threshold, stress_max_scale,
+        garimpo, garimpo_warmup, garimpo_interval,
+        ..extra
     }))
 }
 
@@ -1010,8 +1247,8 @@ fn parse_brasa_info(args: &[String]) -> Cli {
                     process::exit(1);
                 }
                 let name = args[i].as_str();
-                if name != "tiny" && name != "small" {
-                    eprintln!("error: unknown preset '{name}' (use tiny or small)");
+                if name != "tiny" && name != "medium" && name != "small" {
+                    eprintln!("error: unknown preset '{name}' (use tiny, medium or small)");
                     process::exit(1);
                 }
                 preset = Some(args[i].clone());
