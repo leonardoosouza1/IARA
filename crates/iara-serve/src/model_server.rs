@@ -16,6 +16,8 @@ use iara_nn::{Layout, NormType};
 use iara_tensor::DType;
 use iara_train::{create_blocks_inference, HfLoader, HfModelConfig, ModelBuffers, TransformerModel};
 
+use crate::qmodel::{self, QuantConfig, QuantModel, WeightSource};
+use crate::qpack::QType;
 use crate::generate::{self, ForwardPass, GenerateConfig, SpeculativeForwardPass, SpeculativeResult};
 
 /// Loaded model state for serving inference requests.
@@ -30,9 +32,14 @@ pub struct ModelServer {
     weights: HashMap<String, Vec<f32>>,
     /// HF model config (rope_theta, rms_norm_eps, etc.)
     hf_config: HfModelConfig,
-    /// GPU forward pass (None if GPU init failed).
+    /// GPU forward pass (None if GPU init failed or `quant` is used).
     gpu_fwd: Option<GpuInferenceState>,
+    /// Quantised engine (GGUF files and `--quantize`). Takes precedence.
+    quant: Option<QuantModel>,
 }
+
+/// Default context length of the quantised engine's KV cache.
+pub const DEFAULT_CONTEXT: usize = 4096;
 
 /// GPU state for real transformer forward pass.
 struct GpuInferenceState {
@@ -131,6 +138,7 @@ impl ModelServer {
             weights,
             hf_config,
             gpu_fwd,
+            quant: None,
         })
     }
 
@@ -167,26 +175,14 @@ impl ModelServer {
         let kv_max_seq = 2048.min(layout.max_seq_len);
         model.init_kv_cache(kv_max_seq, &mut gpu);
 
-        // Try to create a VramPool for scratch buffers (inference activation buffers).
-        // Uses up to 80% of remaining free VRAM. Falls back to per-tensor alloc if
-        // pool creation fails (not enough free VRAM).
-        let pool = match iara_hip::pool::VramPool::auto(0.8) {
+        // Scratch buffers come from a pool of exactly the size they need (plus
+        // alignment slack); the rest of the card stays free.
+        let pool_buf_seq = 64.min(kv_max_seq);
+        let needed = ModelBuffers::estimate_bytes(1, pool_buf_seq, layout, DType::F32) + (1 << 20);
+        let pool = match iara_hip::pool::VramPool::new(needed) {
             Ok(pool) => {
-                let cap_mb = pool.capacity() as f64 / (1024.0 * 1024.0);
-                eprintln!("[iara-serve] VramPool created: {cap_mb:.1} MB");
-                let pool_buf_seq = 128.min(kv_max_seq);
-                let needed = iara_train::ModelBuffers::estimate_bytes(
-                    1, pool_buf_seq, layout, DType::F32,
-                );
-                if needed <= pool.capacity() {
-                    model.init_infer_bufs_from_pool(&pool, pool_buf_seq);
-                } else {
-                    eprintln!(
-                        "[iara-serve] pool too small for buffers ({:.1} MB needed, {:.1} MB available), using per-tensor alloc",
-                        needed as f64 / (1024.0 * 1024.0),
-                        cap_mb,
-                    );
-                }
+                eprintln!("[iara-serve] VramPool created: {:.1} MB", pool.capacity() as f64 / (1024.0 * 1024.0));
+                model.init_infer_bufs_from_pool(&pool, pool_buf_seq);
                 Some(pool)
             }
             Err(e) => {
@@ -198,6 +194,18 @@ impl ModelServer {
         Ok(GpuInferenceState { model, gpu, _pool: pool })
     }
 
+    /// Run `f` on the active forward pass (quantised engine, f32 engine or host).
+    fn with_forward<R>(&mut self, f: impl FnOnce(&mut dyn ForwardPass, &BpeTokenizer) -> R) -> R {
+        if let Some(q) = self.quant.as_mut() {
+            f(q, &self.tokenizer)
+        } else if let Some(s) = self.gpu_fwd.as_mut() {
+            f(&mut GpuForwardPass { model: &mut s.model, gpu: &mut s.gpu }, &self.tokenizer)
+        } else {
+            let mut host = HostForwardPass { weights: &self.weights, layout: &self.layout, hf_config: &self.hf_config };
+            f(&mut host, &self.tokenizer)
+        }
+    }
+
     /// Run a completion: tokenize prompt, generate tokens, decode to string.
     pub fn complete(&mut self, prompt: &str, config: &GenerateConfig) -> CompletionResult {
         let t0 = std::time::Instant::now();
@@ -207,20 +215,7 @@ impl ModelServer {
         let prompt_tokens = prompt_ids.len();
 
         // 2. Generate via the ForwardPass trait.
-        let generated_ids = if let Some(ref mut gpu_state) = self.gpu_fwd {
-            let mut fwd = GpuForwardPass {
-                model: &mut gpu_state.model,
-                gpu: &mut gpu_state.gpu,
-            };
-            generate::generate(&mut fwd, &prompt_ids, config)
-        } else {
-            let mut fwd = HostForwardPass {
-                weights: &self.weights,
-                layout: &self.layout,
-                hf_config: &self.hf_config,
-            };
-            generate::generate(&mut fwd, &prompt_ids, config)
-        };
+        let generated_ids = self.with_forward(|fwd, _| generate::generate(fwd, &prompt_ids, config));
         let completion_tokens = generated_ids.len();
 
         let elapsed = t0.elapsed();
@@ -262,49 +257,21 @@ impl ModelServer {
         let prompt_ids = self.tokenizer.encode(prompt);
         let prompt_tokens = prompt_ids.len();
 
-        let tokenizer = &self.tokenizer;
-
         // Accumulate token IDs and decode in bulk to handle multi-byte UTF-8
         // sequences that span token boundaries (e.g. byte-level BPE tokens
         // where a single character like 'e' is split across two tokens).
-        let generated_ids = if let Some(ref mut gpu_state) = self.gpu_fwd {
-            let mut fwd = GpuForwardPass {
-                model: &mut gpu_state.model,
-                gpu: &mut gpu_state.gpu,
-            };
-            let mut all_ids: Vec<u32> = Vec::new();
-            let mut prev_len = 0usize;
-            generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
-                all_ids.push(token_id);
-                let decoded = tokenizer.decode(&all_ids);
-                if decoded.len() > prev_len {
-                    let new_text = decoded[prev_len..].to_string();
-                    prev_len = decoded.len();
-                    on_token(&new_text)
-                } else {
-                    true // partial UTF-8 sequence, keep accumulating
+        let generated_ids = self.with_forward(|fwd, tokenizer| {
+            let mut pending: Vec<u32> = Vec::new();
+            generate::generate_streaming(fwd, &prompt_ids, config, |token_id| {
+                pending.push(token_id);
+                let piece = tokenizer.decode(&pending);
+                if piece.ends_with('\u{FFFD}') && pending.len() < 4 {
+                    return true; // partial UTF-8 sequence, keep accumulating
                 }
+                pending.clear();
+                on_token(&piece)
             })
-        } else {
-            let mut fwd = HostForwardPass {
-                weights: &self.weights,
-                layout: &self.layout,
-                hf_config: &self.hf_config,
-            };
-            let mut all_ids: Vec<u32> = Vec::new();
-            let mut prev_len = 0usize;
-            generate::generate_streaming(&mut fwd, &prompt_ids, config, |token_id| {
-                all_ids.push(token_id);
-                let decoded = tokenizer.decode(&all_ids);
-                if decoded.len() > prev_len {
-                    let new_text = decoded[prev_len..].to_string();
-                    prev_len = decoded.len();
-                    on_token(&new_text)
-                } else {
-                    true // partial UTF-8 sequence, keep accumulating
-                }
-            })
-        };
+        });
 
         let completion_tokens = generated_ids.len();
         let elapsed = t0.elapsed();
@@ -355,13 +322,8 @@ impl ModelServer {
             );
             (result, true)
         } else {
-            // Fallback: no speculative on host, use normal generation.
-            let mut fwd = HostForwardPass {
-                weights: &self.weights,
-                layout: &self.layout,
-                hf_config: &self.hf_config,
-            };
-            let tokens = generate::generate(&mut fwd, &prompt_ids, config);
+            // The quantised engine and the host fallback have no draft path.
+            let tokens = self.with_forward(|fwd, _| generate::generate(fwd, &prompt_ids, config));
             let result = SpeculativeResult { tokens, total_drafted: 0, total_accepted: 0 };
             (result, false)
         };
@@ -396,85 +358,110 @@ impl ModelServer {
         }
     }
 
-    /// Load a GGUF model file directly.
-    ///
-    /// Uses the GGUF parser to load tensor data, mapping GGUF names to IARA
-    /// convention. Requires a separate tokenizer path (tokenizer.json) since
-    /// GGUF files may not contain tokenizer data compatible with our BPE loader.
-    pub fn load_gguf(gguf_path: &Path, tokenizer_path: &Path) -> Result<Self, String> {
-        let path_str = gguf_path.to_string_lossy();
-        eprintln!("[iara-serve] loading GGUF: {path_str}");
-
-        let weights = iara_ckpt::load_gguf(path_str.as_ref())
-            .map_err(|e| format!("GGUF load failed: {e}"))?;
-
-        let total_params: usize = weights.values().map(|v| v.len()).sum();
-        eprintln!(
-            "[iara-serve] GGUF: {} tensors, {} parameters",
-            weights.len(), total_params,
-        );
-
-        // We need a config — infer from the weights.
-        // For now, require a config.json alongside or use defaults.
-        let dir = gguf_path.parent().unwrap_or(Path::new("."));
-        let config_path = dir.join("config.json");
-        let hf_config = if config_path.exists() {
-            let loader = HfLoader::new(&dir.to_string_lossy())
-                .map_err(|e| format!("config load: {e}"))?;
-            loader.config().clone()
-        } else {
-            return Err("GGUF loading requires config.json in the same directory".into());
+    /// Open any supported model: a `.gguf` file, or a HuggingFace directory that
+    /// runs on the quantised engine when `format` is given (`bf16`, `q8_0`,
+    /// `q4_0`) or the model is a Qwen3, and on the f32 engine otherwise.
+    pub fn open(path: &Path, format: Option<&str>, context: usize) -> Result<Self, String> {
+        if path.extension().is_some_and(|e| e == "gguf") {
+            return Self::load_gguf(path, context);
+        }
+        let target = match format {
+            // The f32 engine has no q/k norm and no explicit head size.
+            None if Self::is_qwen3(path) => QType::BF16,
+            None => return Self::load(path),
+            Some("bf16") => QType::BF16,
+            Some("q8_0") => QType::Q8_0,
+            Some("q4_0") => QType::Q4_0,
+            Some(other) => return Err(format!("unknown weight format '{other}' (bf16, q8_0, q4_0)")),
         };
-
-        let layout = Layout {
-            n_layers: hf_config.num_hidden_layers,
-            d_model: hf_config.hidden_size,
-            n_heads: hf_config.num_attention_heads,
-            n_kv_heads: hf_config.num_key_value_heads,
-            d_ff: hf_config.intermediate_size,
-            vocab_size: hf_config.vocab_size,
-            max_seq_len: hf_config.max_position_embeddings,
-        };
-
-        let tok_str = tokenizer_path.to_string_lossy();
-        let tokenizer = BpeTokenizer::from_file(&tok_str)
-            .map_err(|e| format!("tokenizer: {e}"))?;
-
-        let gpu_fwd = match Self::init_gpu(&layout, &hf_config, &weights) {
-            Ok(state) => {
-                eprintln!("[iara-serve] GPU ready (GGUF, {} params)", state.model.n_params());
-                Some(state)
-            }
-            Err(e) => {
-                eprintln!("[iara-serve] GPU init failed: {e}");
-                None
-            }
-        };
-
-        Ok(Self {
-            layout,
-            checkpoint_path: path_str.to_string(),
-            tokenizer,
-            weights,
-            hf_config,
-            gpu_fwd,
-        })
+        Self::load_hf_quantized(path, target, context)
     }
 
-    /// Quantize all linear layers to Q4_0 for faster decode throughput.
+    fn is_qwen3(dir: &Path) -> bool {
+        HfLoader::new(&dir.to_string_lossy()).is_ok_and(|l| l.config().model_type == "qwen3")
+    }
+
+    /// Load a GGUF model file; tensors go to the GPU in their file encoding.
     ///
-    /// Must be called after loading and GPU initialization.
-    /// Returns (layers_quantized, total_q4_bytes).
-    pub fn quantize_q4(&mut self) -> Result<(usize, usize), String> {
-        let state = self.gpu_fwd.as_mut()
-            .ok_or("cannot quantize: no GPU model loaded")?;
-        let result = state.model.quantize_weights(&state.gpu);
-        Ok(result)
+    /// Architecture, tokenizer and chat format come from the file itself. `context`
+    /// is the KV-cache length in tokens.
+    pub fn load_gguf(path: &Path, context: usize) -> Result<Self, String> {
+        let t0 = std::time::Instant::now();
+        let file = iara_ckpt::GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cfg = QuantConfig::from_gguf(&file)?;
+        let tokenizer = qmodel::tokenizer_from_gguf(&file)?;
+        let model = QuantModel::load(cfg, &WeightSource::Gguf(file), context, iara_kernels::MODULES, iara_kernels::WAVE_SIZE)?;
+        eprintln!("[iara-serve] loaded {} in {:.1} s", path.display(), t0.elapsed().as_secs_f64());
+        Ok(Self::from_quant(path, tokenizer, model))
+    }
+
+    /// Load a HuggingFace directory into the quantised engine, converting every
+    /// matrix to `target` (`BF16` is lossless for bf16 checkpoints).
+    pub fn load_hf_quantized(dir: &Path, target: QType, context: usize) -> Result<Self, String> {
+        let loader = HfLoader::new(&dir.to_string_lossy()).map_err(|e| format!("failed to load model config: {e}"))?;
+        let mut cfg = QuantConfig::from_hf(loader.config());
+        let tok = dir.join("tokenizer.json");
+        let tokenizer = BpeTokenizer::from_file(&tok.to_string_lossy()).map_err(|e| format!("{}: {e}", tok.display()))?;
+        let src = WeightSource::open_hf(dir, target)?;
+        if let Some(rows) = src.matrix_rows("blk.0.attn_q.weight", cfg.d_model) {
+            cfg.d_head = rows / cfg.n_heads;
+        }
+        let model = QuantModel::load(cfg, &src, context, iara_kernels::MODULES, iara_kernels::WAVE_SIZE)?;
+        Ok(Self::from_quant(dir, tokenizer, model))
+    }
+
+    fn from_quant(path: &Path, tokenizer: BpeTokenizer, model: QuantModel) -> Self {
+        let c = model.config().clone();
+        let (w, s) = model.vram_bytes();
+        eprintln!(
+            "[iara-serve] {} | {} layers, d={}, heads={}/{}x{}, ff={}, vocab={} | weights {:.2} GB + context {} {:.2} GB on GPU",
+            c.arch, c.n_layers, c.d_model, c.n_heads, c.n_kv_heads, c.d_head, c.d_ff, c.vocab,
+            w as f64 / 1e9, model.max_seq(), s as f64 / 1e9,
+        );
+        Self {
+            layout: Layout {
+                n_layers: c.n_layers,
+                d_model: c.d_model,
+                n_heads: c.n_heads,
+                n_kv_heads: c.n_kv_heads,
+                d_ff: c.d_ff,
+                vocab_size: c.vocab,
+                max_seq_len: model.max_seq(),
+            },
+            checkpoint_path: path.to_string_lossy().into_owned(),
+            tokenizer,
+            weights: HashMap::new(),
+            hf_config: HfModelConfig {
+                model_type: c.arch.clone(),
+                hidden_size: c.d_model,
+                intermediate_size: c.d_ff,
+                num_hidden_layers: c.n_layers,
+                num_attention_heads: c.n_heads,
+                num_key_value_heads: c.n_kv_heads,
+                max_position_embeddings: c.max_context,
+                rms_norm_eps: c.eps as f64,
+                rope_theta: c.rope_base as f64,
+                vocab_size: c.vocab,
+                tie_word_embeddings: false,
+            },
+            gpu_fwd: None,
+            quant: Some(model),
+        }
+    }
+
+    /// The quantised engine, when it is the active one.
+    pub fn quant_mut(&mut self) -> Option<&mut QuantModel> {
+        self.quant.as_mut()
+    }
+
+    /// Tokenizer of the loaded model.
+    pub fn tokenizer(&self) -> &BpeTokenizer {
+        &self.tokenizer
     }
 
     /// Whether the GPU forward pass is active.
     pub fn has_gpu(&self) -> bool {
-        self.gpu_fwd.is_some()
+        self.gpu_fwd.is_some() || self.quant.is_some()
     }
 
     /// The model's layout.
@@ -572,6 +559,29 @@ impl SpeculativeForwardPass for GpuForwardPass<'_> {
 
     fn n_layers(&self) -> usize {
         self.model.layout().n_layers
+    }
+}
+
+impl ForwardPass for QuantModel {
+    fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+        self.feed(&tokens[self.cache_len()..]);
+        self.read_logits()
+    }
+
+    fn forward_argmax(&mut self, tokens: &[u32]) -> u32 {
+        self.feed(&tokens[self.cache_len()..])
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.config().vocab
+    }
+
+    fn reset(&mut self) {
+        QuantModel::reset(self).expect("reset");
+    }
+
+    fn context_len(&self) -> usize {
+        self.max_seq()
     }
 }
 

@@ -42,8 +42,13 @@ pub struct ServeArgs {
     pub model_path: String,
     /// TCP port for the HTTP server.
     pub port: u16,
-    /// Quantize weights to Q4_0 after loading for faster decode.
+    /// Quantise HuggingFace weights to Q4_0 at load (same as `--format q4_0`).
     pub quantize: bool,
+    /// Weight encoding for HuggingFace checkpoints on the quantised engine:
+    /// `bf16` (lossless), `q8_0` or `q4_0`. GGUF files keep their own encoding.
+    pub format: Option<String>,
+    /// KV-cache length in tokens of the quantised engine.
+    pub context: usize,
 }
 
 /// Benchmark configuration parsed from CLI arguments.
@@ -63,8 +68,10 @@ pub struct BenchArgs {
     pub batch_size: usize,
     /// Sequence length (default 512).
     pub seq_len: usize,
-    /// Quantize weights to Q4_0 after loading (faster decode, lower quality).
+    /// Quantise HuggingFace weights to Q4_0 at load (same as `--format q4_0`).
     pub quantize: bool,
+    /// Run the quantised engine with this encoding (`bf16`, `q8_0`, `q4_0`).
+    pub format: Option<String>,
 }
 
 impl BenchArgs {
@@ -168,6 +175,10 @@ pub struct BrasaTrainArgs {
     pub garimpo_check: Option<bool>,
     /// GEMM plan file: read if it exists, tuned once and written otherwise.
     pub gemm_plan: Option<String>,
+    /// Format of the matrix products: f32 (default), fp16 or bf16.
+    pub precision: Option<String>,
+    /// Launch every kernel on every step instead of replaying a recorded step.
+    pub no_recorded_step: bool,
 }
 
 /// Take the value after flag `args[*i]`, parsed as `T`, or exit with an error.
@@ -266,19 +277,23 @@ const SERVE_HELP: &str = "\
 iara serve -- start the HTTP inference server
 
 USAGE:
-    iara serve <model_path> [--port PORT] [--quantize]
+    iara serve <model_path> [--port PORT] [--context N] [--format F]
 
 ARGUMENTS:
-    <model_path>        Path to the model checkpoint or directory
+    <model_path>        A .gguf file or a HuggingFace model directory
 
 OPTIONS:
     --port <PORT>       TCP port to listen on (default: 8080)
-    --quantize          Quantize weights to Q4_0 after loading (~2x decode speed)
+    --context <N>       Context length of the quantised engine (default: 4096)
+    --format <F>        Encoding for HuggingFace weights: bf16 (lossless), q8_0, q4_0
+                        (default: the f32 engine; GGUF files keep their encoding)
+    --quantize          Same as --format q4_0
     --help              Show this help message
 
 EXAMPLES:
     iara serve /media/llm-data/models/qwen2.5-1.5b
-    iara serve /media/llm-data/models/qwen2.5-0.5b --quantize
+    iara serve ./Qwen3-4B-Q4_K_M.gguf --context 8192
+    iara serve /media/llm-data/models/qwen2.5-0.5b --format bf16
     iara serve ./checkpoint.safetensors --port 3000";
 
 const BENCH_HELP: &str = "\
@@ -288,8 +303,8 @@ USAGE:
     iara bench <model_path> [OPTIONS]
 
 ARGUMENTS:
-    <model_path>        Path to the HuggingFace model directory
-                        (must contain config.json and *.safetensors)
+    <model_path>        HuggingFace model directory (config.json + *.safetensors),
+                        or a .gguf file (decode and prompt speed only)
 
 OPTIONS:
     --prompt <TEXT>      Prompt text for tokenizer benchmark (default: built-in)
@@ -298,6 +313,9 @@ OPTIONS:
     --steps <N>         Measurement iterations (default: 10)
     --batch-size <N>    Batch size (default: 1)
     --seq-len <N>       Sequence length (default: 512)
+    --format <F>        Bench the quantised engine on a HuggingFace directory with
+                        this encoding: bf16, q8_0, q4_0
+    --quantize          Same as --format q4_0
     --help              Show this help message
 
 EXAMPLES:
@@ -415,6 +433,11 @@ OPTIONS:
     --garimpo-replay <FILE> controls: counts from a ric run's --garimpo-log
     --garimpo-check         verify frozen rows are bit-identical between evaluations
     --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
+    --precision <P>         f32 (default) | fp16 | bf16: format of the matrix products. Weights,
+                            AdamW, norms, softmax, loss and sums stay F32. fp16 uses dynamic
+                            loss scaling; bf16 is for CDNA3 (slow on RDNA2)
+    --no-recorded-step      launch every kernel on every step (default: record the step once,
+                            replay it with one call; same results)
     --help              Show this help message
 
 EXAMPLES:
@@ -581,6 +604,8 @@ fn parse_serve(args: &[String]) -> Cli {
     let mut model_path: Option<String> = None;
     let mut port: u16 = 8080;
     let mut quantize = false;
+    let mut format = None;
+    let mut context = iara_serve::model_server::DEFAULT_CONTEXT;
     let mut i = 0;
 
     while i < args.len() {
@@ -598,6 +623,22 @@ fn parse_serve(args: &[String]) -> Cli {
                         process::exit(1);
                     }
                 };
+            }
+            "--format" => {
+                i += 1;
+                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
+                    eprintln!("error: --format requires bf16, q8_0 or q4_0");
+                    process::exit(1);
+                }
+                format = Some(args[i].clone());
+            }
+            "--context" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --context requires a number");
+                    process::exit(1);
+                }
+                context = parse_positive_usize(&args[i], "--context");
             }
             "--quantize" => {
                 quantize = true;
@@ -626,7 +667,7 @@ fn parse_serve(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Serve(ServeArgs { model_path, port, quantize })
+    Cli::Serve(ServeArgs { model_path, port, quantize, format, context })
 }
 
 fn parse_bench(args: &[String]) -> Cli {
@@ -643,10 +684,19 @@ fn parse_bench(args: &[String]) -> Cli {
     let mut batch_size: usize = 1;
     let mut seq_len: usize = 512;
     let mut quantize = false;
+    let mut format = None;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
+                    eprintln!("error: --format requires bf16, q8_0 or q4_0");
+                    process::exit(1);
+                }
+                format = Some(args[i].clone());
+            }
             "--quantize" => {
                 quantize = true;
             }
@@ -731,6 +781,7 @@ fn parse_bench(args: &[String]) -> Cli {
         batch_size,
         seq_len,
         quantize,
+        format,
     })
 }
 
@@ -1010,6 +1061,8 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--garimpo-replay" => extra.garimpo_replay = Some(take_val(args, &mut i, "--garimpo-replay")),
             "--garimpo-check" => extra.garimpo_check = Some(true),
             "--gemm-plan" => extra.gemm_plan = Some(take_val(args, &mut i, "--gemm-plan")),
+            "--precision" => extra.precision = Some(take_val(args, &mut i, "--precision")),
+            "--no-recorded-step" => extra.no_recorded_step = true,
             "--stress-threshold" => {
                 i += 1;
                 if i >= args.len() {

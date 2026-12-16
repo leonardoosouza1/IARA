@@ -492,6 +492,8 @@ pub struct BpeTokenizer {
     special_tokens: Vec<(String, u32)>,
     /// Whether this tokenizer uses byte-level encoding (detected from pre_tokenizer).
     byte_level: bool,
+    /// Whether pre-tokenisation follows the Qwen2 regex (see [`Self::pre_tokenize_qwen`]).
+    qwen_split: bool,
 }
 
 impl BpeTokenizer {
@@ -601,6 +603,19 @@ impl BpeTokenizer {
             _ => false,
         };
 
+        // Qwen2/Qwen3 ship a Split regex whose digit rule is a single `\p{N}`.
+        let qwen_split = match jobj_get(&root, "pre_tokenizer") {
+            Some(JVal::Obj(pt)) => match jobj_get(pt, "pretokenizers") {
+                Some(JVal::Arr(subs)) => subs.iter().any(|sub| {
+                    let JVal::Obj(o) = sub else { return false };
+                    let Some(JVal::Obj(p)) = jobj_get(o, "pattern") else { return false };
+                    matches!(jobj_get(p, "Regex"), Some(JVal::Str(r)) if r.contains(r"|\p{N}|"))
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
+
         // ── Extract special tokens from added_tokens ──────────────────────
         let mut bos_id = None;
         let mut eos_id = None;
@@ -664,6 +679,55 @@ impl BpeTokenizer {
             byte_to_char,
             char_to_byte,
             byte_level,
+            qwen_split,
+        })
+    }
+
+    /// Build a byte-level BPE tokenizer from the arrays stored in a GGUF file.
+    ///
+    /// `pre` is `tokenizer.ggml.pre`; `token_types` follows ggml (3 = control,
+    /// 4 = user defined; both are matched verbatim in the input text).
+    pub fn from_gguf_parts(
+        tokens: Vec<String>,
+        merges: &[&str],
+        token_types: &[i32],
+        pre: &str,
+        bos_id: Option<u32>,
+        eos_id: Option<u32>,
+    ) -> Result<Self, DataError> {
+        let mut merge_ranks = HashMap::with_capacity(merges.len());
+        for (rank, m) in merges.iter().enumerate() {
+            let (a, b) = m.split_once(' ').ok_or_else(|| {
+                DataError::InvalidTokenizer(format!("merge rule '{m}' missing space delimiter"))
+            })?;
+            merge_ranks.insert((a.to_string(), b.to_string()), rank);
+        }
+        let mut token_to_id = HashMap::with_capacity(tokens.len());
+        for (i, t) in tokens.iter().enumerate() {
+            token_to_id.entry(t.clone()).or_insert(i as u32);
+        }
+        let mut special_tokens: Vec<(String, u32)> = token_types
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| matches!(**t, 3 | 4) && *i < tokens.len())
+            .map(|(i, _)| (tokens[i].clone(), i as u32))
+            .collect();
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let byte_to_char = gpt2_bytes_to_unicode();
+        let char_to_byte = byte_to_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        Ok(Self {
+            vocab: tokens,
+            token_to_id,
+            merge_ranks,
+            bos_id,
+            eos_id,
+            pad_id: None,
+            unk_id: None,
+            special_tokens,
+            byte_to_char,
+            char_to_byte,
+            byte_level: true,
+            qwen_split: pre == "qwen2",
         })
     }
 
@@ -776,7 +840,7 @@ impl BpeTokenizer {
         if text.is_empty() {
             return;
         }
-        let chunks = Self::pre_tokenize(text);
+        let chunks = if self.qwen_split { Self::pre_tokenize_qwen(text) } else { Self::pre_tokenize(text) };
 
         for chunk in &chunks {
             let initial = self.initial_tokens(chunk);
@@ -897,6 +961,73 @@ impl BpeTokenizer {
         }
 
         chunks
+    }
+
+    /// Pre-tokenize with the Qwen2 rules, hand-written from the regex
+    ///
+    /// ```text
+    /// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}
+    /// | ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    /// ```
+    fn pre_tokenize_qwen(text: &str) -> Vec<String> {
+        let c: Vec<char> = text.chars().collect();
+        let n = c.len();
+        let letter = |i: usize| i < n && c[i].is_alphabetic() && !c[i].is_numeric();
+        let number = |i: usize| i < n && c[i].is_numeric();
+        let space = |i: usize| i < n && c[i].is_whitespace();
+        let newline = |i: usize| i < n && matches!(c[i], '\r' | '\n');
+        let symbol = |i: usize| i < n && !letter(i) && !number(i) && !space(i);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let mut j = i;
+            let contraction = if c[i] == '\'' {
+                let rest: String = c[i + 1..n.min(i + 3)].iter().collect::<String>().to_lowercase();
+                if rest.starts_with("re") || rest.starts_with("ve") || rest.starts_with("ll") {
+                    3
+                } else if rest.starts_with(['s', 't', 'm', 'd']) {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if contraction > 0 {
+                j = i + contraction;
+            } else if letter(i) || (!newline(i) && !number(i) && letter(i + 1)) {
+                j += 1;
+                while letter(j) {
+                    j += 1;
+                }
+            } else if number(i) {
+                j += 1;
+            } else if symbol(i) || (c[i] == ' ' && symbol(i + 1)) {
+                j += 1;
+                while symbol(j) {
+                    j += 1;
+                }
+                while newline(j) {
+                    j += 1;
+                }
+            } else {
+                // Whitespace run [i, end).
+                let mut end = i;
+                while space(end) {
+                    end += 1;
+                }
+                if let Some(last) = (i..end).rev().find(|&k| newline(k)) {
+                    j = last + 1;
+                } else if end < n && end - i > 1 {
+                    j = end - 1; // leave one space for the next word
+                } else {
+                    j = end;
+                }
+            }
+            out.push(c[i..j].iter().collect());
+            i = j;
+        }
+        out
     }
 
     /// Convert a word chunk into initial BPE tokens (before merging).
@@ -1363,6 +1494,16 @@ mod tests {
         assert_eq!(trait_obj.encode("ab"), tok.encode("ab"));
         assert_eq!(trait_obj.decode(&[27]), tok.decode(&[27]));
         assert_eq!(trait_obj.vocab_size(), tok.vocab_size());
+    }
+
+    #[test]
+    fn qwen_pre_tokenizer_rules() {
+        let split = |s: &str| BpeTokenizer::pre_tokenize_qwen(s);
+        assert_eq!(split("It's 2026"), ["It", "'s", " ", "2", "0", "2", "6"]);
+        assert_eq!(split("a  b"), ["a", " ", " b"]);
+        assert_eq!(split("x!!\n\ny"), ["x", "!!\n\n", "y"]);
+        assert_eq!(split("a \n  b"), ["a", " \n", " ", " b"]);
+        assert_eq!(split("(foo) .bar  "), ["(foo", ")", " .", "bar", "  "]);
     }
 
     #[test]

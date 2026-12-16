@@ -409,6 +409,8 @@ fn write_sse_event(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
 /// Supported chat template formats.
 pub enum ChatTemplate {
     ChatMl,
+    /// ChatML without an implicit system message; reasoning can be switched off.
+    Qwen3 { thinking: bool },
     Llama,
     Generic,
 }
@@ -417,15 +419,36 @@ impl ChatTemplate {
     /// Detect template from model type string.
     pub fn from_model_type(model_type: &str) -> Self {
         match model_type {
+            "qwen3" => ChatTemplate::Qwen3 { thinking: true },
             "qwen2" | "qwen" | "yi" | "internlm2" => ChatTemplate::ChatMl,
             "llama" | "mistral" | "mixtral" => ChatTemplate::Llama,
             _ => ChatTemplate::ChatMl,
         }
     }
 
+    /// Template for a chat request: `"enable_thinking": false` in the body turns
+    /// Qwen3 reasoning off, as in the reference chat template.
+    pub fn for_request(model_type: &str, body: &str) -> Self {
+        match Self::from_model_type(model_type) {
+            Self::Qwen3 { .. } => Self::Qwen3 { thinking: json_get_bool(body, "enable_thinking").unwrap_or(true) },
+            other => other,
+        }
+    }
+
     /// Apply template to messages, return prompt string.
     pub fn apply(&self, messages: &[(String, String)]) -> String {
         match self {
+            ChatTemplate::Qwen3 { thinking } => {
+                let mut prompt = String::new();
+                for (role, content) in messages {
+                    prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                }
+                prompt.push_str("<|im_start|>assistant\n");
+                if !thinking {
+                    prompt.push_str("<think>\n\n</think>\n\n");
+                }
+                prompt
+            }
             ChatTemplate::ChatMl => {
                 let mut prompt = String::new();
                 let mut has_system = false;
@@ -566,7 +589,7 @@ fn handle_chat_completions_stream(
     let seed = json_get_u64(body, "seed").unwrap_or(42);
 
     let messages = parse_messages(body);
-    let template = ChatTemplate::from_model_type(model.model_type());
+    let template = ChatTemplate::for_request(model.model_type(), body);
     let prompt = template.apply(&messages);
 
     let im_end_id = model.special_token_id("<|im_end|>");
@@ -740,7 +763,7 @@ fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpR
 
     // Use the same ChatTemplate dispatch as the streaming path.
     let messages = parse_messages(body);
-    let template = ChatTemplate::from_model_type(model.model_type());
+    let template = ChatTemplate::for_request(model.model_type(), body);
     let prompt = template.apply(&messages);
 
     let im_end_id = model.special_token_id("<|im_end|>");
@@ -1131,6 +1154,15 @@ mod tests {
         let prompt = template.apply(&msgs);
         assert!(prompt.contains("<|im_start|>system\nBe concise.<|im_end|>"));
         assert!(!prompt.contains("You are a helpful assistant"));
+    }
+
+    #[test]
+    fn chat_template_qwen3() {
+        let msgs = vec![("user".to_string(), "Oi".to_string())];
+        let on = ChatTemplate::for_request("qwen3", "{}").apply(&msgs);
+        assert_eq!(on, "<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n");
+        let off = ChatTemplate::for_request("qwen3", r#"{"enable_thinking": false}"#).apply(&msgs);
+        assert_eq!(off, format!("{on}<think>\n\n</think>\n\n"));
     }
 
     #[test]

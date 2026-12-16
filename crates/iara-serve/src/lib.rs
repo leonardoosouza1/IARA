@@ -14,11 +14,16 @@
 //!   Parses requests, routes to handlers, builds JSON responses by hand.
 //! - [`model_server`] — Model loading and serving state. Wraps checkpoint
 //!   loading, layout, and the generation pipeline into a single struct.
+//! - [`qmodel`] — Quantised decoder engine (Qwen2, Qwen3, Llama): GGUF tensors run
+//!   in their file encoding.
+//! - [`qpack`] — Repacking of ggml blocks into the layout of `qinfer.hip`.
 
 pub mod sampling;
 pub mod generate;
 pub mod server;
 pub mod model_server;
+pub mod qmodel;
+pub mod qpack;
 
 // ── Convenience re-exports ──────────────────────────────────────────────────
 
@@ -26,3 +31,5 @@ pub use sampling::{Rng, temperature_scale, softmax, top_k, top_p, sample_multino
 pub use generate::{GenerateConfig, ForwardPass, SpeculativeForwardPass, SpeculativeResult, generate, generate_speculative, generate_streaming};
 pub use server::{ServerConfig, serve};
 pub use model_server::{ModelServer, CompletionResult, SpeculativeCompletionResult};
+pub use qmodel::{QuantConfig, QuantModel, WaveTuning, WeightSource};
+pub use qpack::QType;

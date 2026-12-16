@@ -121,6 +121,13 @@ fn run_train(args: &BrasaTrainArgs) {
         grad_accum_steps: 1,
         profile: args.profile.unwrap_or(false),
         gemm_plan: args.gemm_plan.as_ref().map(std::path::PathBuf::from),
+        precision: args.precision.as_deref().map_or(Default::default(), |p| {
+            iara_brasa::precision::Precision::parse(p).unwrap_or_else(|| {
+                eprintln!("error: --precision must be f32, fp16 or bf16");
+                std::process::exit(1);
+            })
+        }),
+        recorded_step: !args.no_recorded_step,
         seed: args.seed.unwrap_or(42),
         max_steps: args.max_steps,
         val_path: args.val_data.as_ref().map(std::path::PathBuf::from),

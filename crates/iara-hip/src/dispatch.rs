@@ -3076,3 +3076,26 @@ impl GpuContext {
         }
     }
 }
+
+// ── Quantised inference (qinfer.hip) ──────────────────────────────────────
+
+impl GpuContext {
+    /// Launch a kernel of the `qinfer` module on the default stream with
+    /// `groups` workgroups of `lanes` work-items.
+    ///
+    /// The argument lists live next to their only caller
+    /// (`iara_serve::qmodel`), which owns every buffer involved.
+    ///
+    /// # Safety
+    /// `args` must match the kernel signature in `kernels/qinfer.hip`, and all
+    /// device pointers in it must be valid for the sizes the kernel touches.
+    pub unsafe fn qinfer_launch(
+        &mut self,
+        kernel_name: &'static str,
+        groups: u32,
+        lanes: u32,
+        args: &mut Args,
+    ) -> Result<()> {
+        unsafe { self.launch_kernel("qinfer", kernel_name, (groups, 1, 1), (lanes, 1, 1), 0, args) }
+    }
+}

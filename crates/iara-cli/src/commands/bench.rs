@@ -471,13 +471,6 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
     let mut server = ModelServer::load(Path::new(model_dir))
         .map_err(|e| format!("model load failed: {e}"))?;
 
-    if config.quantize {
-        let (n_layers, q4_bytes) = server.quantize_q4()
-            .map_err(|e| format!("quantize_q4 failed: {e}"))?;
-        println!("  quantized: {n_layers} layers, {:.1} MB Q4_0",
-                 q4_bytes as f64 / (1024.0 * 1024.0));
-    }
-
     let gen_config = GenerateConfig {
         max_tokens: config.n_tokens,
         temperature: 0.0,
@@ -1260,6 +1253,13 @@ pub fn run(args: &BenchArgs) {
         eprintln!("error: model path not found: {}", config.model_path);
         std::process::exit(1);
     }
+    if args.quantize || args.format.is_some() || path.extension().is_some_and(|e| e == "gguf") {
+        if let Err(e) = super::bench_quant::run(args) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if !path.is_dir() {
         eprintln!("error: model path is not a directory: {}", config.model_path);
         std::process::exit(1);
@@ -1311,6 +1311,7 @@ mod tests {
             batch_size: 1,
             seq_len: 512,
             quantize: false,
+            format: None,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/media/llm-data/models/qwen2.5-0.5b");
@@ -1330,6 +1331,7 @@ mod tests {
             batch_size: 4,
             seq_len: 1024,
             quantize: false,
+            format: None,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/my/model");

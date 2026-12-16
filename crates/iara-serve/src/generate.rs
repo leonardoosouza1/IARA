@@ -63,6 +63,11 @@ pub trait ForwardPass {
 
     /// Reset any internal state (e.g. KV cache) before a new generation.
     fn reset(&mut self);
+
+    /// Longest sequence (prompt + generated) the model can process.
+    fn context_len(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Extended trait for models that support speculative (MTP) decoding.
@@ -110,6 +115,9 @@ pub fn generate(
     let is_greedy = config.temperature < 0.001;
 
     for _ in 0..config.max_tokens {
+        if sequence.len() > model.context_len() {
+            break; // context full: there is no room to feed the last token
+        }
         let token_id = if is_greedy {
             model.forward_argmax(&sequence)
         } else {
@@ -322,6 +330,9 @@ where
     let is_greedy = config.temperature < 0.001;
 
     for _ in 0..config.max_tokens {
+        if sequence.len() > model.context_len() {
+            break; // context full: there is no room to feed the last token
+        }
         let token_id = if is_greedy {
             model.forward_argmax(&sequence)
         } else {

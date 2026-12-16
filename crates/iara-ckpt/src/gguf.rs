@@ -2,7 +2,7 @@
 //!
 //! Format overview:
 //! ```text
-//! [magic: u32 = 0x46475547 "GGUF"]
+//! [magic: u32 = 0x46554747 "GGUF"]
 //! [version: u32 = 3]
 //! [tensor_count: u64]
 //! [metadata_kv_count: u64]
@@ -12,7 +12,7 @@
 //! [tensor data...]
 //! ```
 //!
-//! Supports dequantization of Q4_0, Q8_0, F16, BF16, and F32 tensors
+//! Supports dequantization of Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, F16, BF16, and F32 tensors
 //! to host-side `Vec<f32>`.
 
 use crate::{CkptError, CkptResult};
@@ -22,8 +22,8 @@ use std::path::Path;
 /// Default GGUF alignment (from ggml).
 const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 
-/// GGUF magic number: bytes "GGUF" in little-endian.
-const GGUF_MAGIC: u32 = 0x4647_5547;
+/// GGUF magic number: the bytes `G G U F` (47 47 55 46) read as a little-endian u32.
+const GGUF_MAGIC: u32 = 0x4655_4747;
 
 // ── GGML tensor types ────────────────────────────────────────────────────
 
@@ -636,7 +636,7 @@ impl GgufFile {
 // ── Dequantization ───────────────────────────────────────────────────────
 
 /// Convert an F16 bit pattern to f32.
-fn f16_to_f32(bits: u16) -> f32 {
+pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) & 1) as u32;
     let exp = ((bits >> 10) & 0x1F) as u32;
     let frac = (bits & 0x3FF) as u32;
@@ -672,6 +672,9 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 /// Dequantize Q4_0 block: 2 bytes f16 scale + 16 bytes (32 nibbles).
+///
+/// ggml order: the low nibble of byte `i` is element `i`, the high nibble is
+/// element `i + 16`.
 fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
     debug_assert!(block.len() >= 18);
     debug_assert!(out.len() >= 32);
@@ -683,12 +686,13 @@ fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
         let byte = block[2 + i];
         let lo = (byte & 0x0F) as i32 - 8;
         let hi = ((byte >> 4) & 0x0F) as i32 - 8;
-        out[i * 2] = scale * lo as f32;
-        out[i * 2 + 1] = scale * hi as f32;
+        out[i] = scale * lo as f32;
+        out[i + 16] = scale * hi as f32;
     }
 }
 
-/// Dequantize Q4_1 block: 2 bytes f16 scale + 2 bytes f16 min + 16 bytes.
+/// Dequantize Q4_1 block: 2 bytes f16 scale + 2 bytes f16 min + 16 bytes
+/// (same nibble order as Q4_0).
 fn dequant_q4_1_block(block: &[u8], out: &mut [f32]) {
     debug_assert!(block.len() >= 20);
     debug_assert!(out.len() >= 32);
@@ -700,8 +704,8 @@ fn dequant_q4_1_block(block: &[u8], out: &mut [f32]) {
         let byte = block[4 + i];
         let lo = (byte & 0x0F) as f32;
         let hi = ((byte >> 4) & 0x0F) as f32;
-        out[i * 2] = scale * lo + min;
-        out[i * 2 + 1] = scale * hi + min;
+        out[i] = scale * lo + min;
+        out[i + 16] = scale * hi + min;
     }
 }
 
@@ -716,6 +720,65 @@ fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
     for i in 0..32 {
         let q = block[2 + i] as i8;
         out[i] = scale * q as f32;
+    }
+}
+
+/// Split the 12 packed bytes of a Q4_K super-block into eight 6-bit scales and
+/// eight 6-bit mins (one pair per 32-element sub-block).
+pub fn q4k_scales_mins(packed: &[u8]) -> ([u8; 8], [u8; 8]) {
+    let mut ls = [0u8; 8];
+    let mut lm = [0u8; 8];
+    for i in 0..4 {
+        ls[i] = packed[i] & 0x3F;
+        lm[i] = packed[4 + i] & 0x3F;
+        ls[4 + i] = (packed[8 + i] & 0x0F) | ((packed[i] >> 6) << 4);
+        lm[4 + i] = (packed[8 + i] >> 4) | ((packed[4 + i] >> 6) << 4);
+    }
+    (ls, lm)
+}
+
+/// Dequantize one Q4_K super-block: f16 d, f16 dmin, 12 bytes of packed 6-bit
+/// scales/mins, 128 bytes of nibbles. 144 bytes -> 256 values.
+fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let (ls, lm) = q4k_scales_mins(&block[4..16]);
+    let q = &block[16..144];
+    for sb in 0..8 {
+        let scale = d * ls[sb] as f32;
+        let min = dmin * lm[sb] as f32;
+        for i in 0..32 {
+            // Sub-blocks come in pairs sharing 32 bytes: even = low nibbles.
+            let byte = q[(sb / 2) * 32 + i];
+            let v = if sb % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+            out[sb * 32 + i] = scale * v as f32 - min;
+        }
+    }
+}
+
+/// Unsigned 6-bit code (0..63, zero point 32) of element `i` of a Q6_K block.
+pub fn q6k_code(block: &[u8], i: usize) -> u8 {
+    let half = i / 128;
+    let quarter = (i % 128) / 32;
+    let j = i % 32;
+    let ql = &block[half * 64..half * 64 + 64];
+    let qh = block[128 + half * 32 + j];
+    let lo = match quarter {
+        0 => ql[j] & 0x0F,
+        1 => ql[j + 32] & 0x0F,
+        2 => ql[j] >> 4,
+        _ => ql[j + 32] >> 4,
+    };
+    lo | (((qh >> (2 * quarter)) & 3) << 4)
+}
+
+/// Dequantize one Q6_K super-block: 128 bytes of low nibbles, 64 bytes of high
+/// 2-bit fields, 16 i8 scales, f16 d. 210 bytes -> 256 values.
+fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+    for (i, o) in out.iter_mut().enumerate().take(256) {
+        let scale = block[192 + i / 16] as i8;
+        *o = d * scale as f32 * (q6k_code(block, i) as i32 - 32) as f32;
     }
 }
 
@@ -784,6 +847,20 @@ pub fn dequantize_to_f32(data: &[u8], ggml_type: GgmlType, n_elements: usize) ->
             for b in 0..n_blocks {
                 let block = &data[b * type_size..(b + 1) * type_size];
                 dequant_q8_0_block(block, &mut out[b * block_size..(b + 1) * block_size]);
+            }
+        }
+        GgmlType::Q4K | GgmlType::Q6K => {
+            let type_size = ggml_type.type_size();
+            let n_blocks = n_elements / 256;
+            if n_elements % 256 != 0 || data.len() < n_blocks * type_size {
+                return Err(CkptError::InvalidFormat(format!("{ggml_type:?} data too short or not a multiple of 256")));
+            }
+            for (block, o) in data.chunks_exact(type_size).zip(out.chunks_exact_mut(256)) {
+                if ggml_type == GgmlType::Q4K {
+                    dequant_q4k_block(block, o);
+                } else {
+                    dequant_q6k_block(block, o);
+                }
             }
         }
         _ => {
@@ -881,7 +958,7 @@ pub fn load_gguf(path: &str) -> CkptResult<HashMap<String, Vec<f32>>> {
 // ── Quantization (F32 → Q4_0) ───────────────────────────────────────────
 
 /// Convert an f32 value to its f16 bit pattern.
-fn f32_to_f16(val: f32) -> u16 {
+pub fn f32_to_f16(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -908,7 +985,11 @@ fn f32_to_f16(val: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
-/// Quantize a contiguous f32 slice to Q4_0 format.
+/// Quantize a contiguous f32 slice to IARA's runtime Q4 format.
+///
+/// Same 18-byte blocks as ggml Q4_0 but the nibbles are *interleaved* (byte `i`
+/// holds elements `2i` and `2i + 1`), which is what `gemv_dequant_q4_fast`
+/// reads. Do not write these bytes to a GGUF file.
 ///
 /// Returns the packed Q4_0 bytes. Input length must be a multiple of 32.
 /// Each block of 32 elements becomes 18 bytes: 2 bytes (f16 scale) + 16 bytes
@@ -1118,7 +1199,26 @@ mod tests {
         block[2] = 0xF0; // lo nibble = 0 (val = -8), hi nibble = 15 (val = 7)
         let values = dequantize_to_f32(&block, GgmlType::Q4_0, 32).unwrap();
         assert!((values[0] - (-8.0)).abs() < 1e-6);
-        assert!((values[1] - 7.0).abs() < 1e-6);
+        assert!((values[16] - 7.0).abs() < 1e-6, "ggml puts the high nibble of byte 0 at element 16");
+        assert_eq!(values[1], 0.0);
+    }
+
+    /// Undo [`quantize_f32_to_q4_0`]'s interleaved nibble order.
+    fn dequant_interleaved(q4: &[u8]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for block in q4.chunks_exact(18) {
+            let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            for b in &block[2..] {
+                out.push(scale * ((b & 0x0F) as f32 - 8.0));
+                out.push(scale * ((b >> 4) as f32 - 8.0));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gguf_magic_matches_file_bytes() {
+        assert_eq!(GGUF_MAGIC.to_le_bytes(), *b"GGUF");
     }
 
     #[test]
@@ -1296,7 +1396,7 @@ mod tests {
         let data: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.1).collect();
         let q4 = quantize_f32_to_q4_0(&data);
         assert_eq!(q4.len(), 18); // 1 block = 18 bytes
-        let recovered = dequantize_to_f32(&q4, GgmlType::Q4_0, 32).unwrap();
+        let recovered = dequant_interleaved(&q4);
         assert_eq!(recovered.len(), 32);
         // Q4_0 error should be bounded: max error ~ scale/2 where scale=absmax/7.
         let max_err: f32 = data.iter().zip(recovered.iter())
@@ -1310,7 +1410,7 @@ mod tests {
         let data = vec![0.0f32; 64];
         let q4 = quantize_f32_to_q4_0(&data);
         assert_eq!(q4.len(), 36); // 2 blocks
-        let recovered = dequantize_to_f32(&q4, GgmlType::Q4_0, 64).unwrap();
+        let recovered = dequant_interleaved(&q4);
         for &v in &recovered {
             assert_eq!(v, 0.0);
         }

@@ -6,6 +6,10 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Real-GPU tests of the quantised kernels. Requires ROCm + AMD GPU.
+gpu-tests = []
+
 [dependencies]
 iara-hip = { path = "../iara-hip" }
 iara-kernels = { path = "../iara-kernels" }
