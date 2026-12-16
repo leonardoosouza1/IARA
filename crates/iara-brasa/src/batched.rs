@@ -455,7 +455,7 @@ impl BrasaModel {
         let shapes = self.gemm_shapes();
         let part = |r: usize| {
             let (m, k) = shapes[r];
-            match self.gemm_plan.get(self.precision, n, m, k).map_or(1, |p| p.dw) {
+            match self.gemm_plan.parts(self.precision, n, m, k).map_or(1, |p| p.dw) {
                 1 if self.precision == Precision::F32 => 0,
                 dw => (dw * m * k).saturating_mul(self.precision.bytes()),
             }
@@ -547,7 +547,7 @@ impl BrasaModel {
         }
         // ── GEMM plan: partial weight gradients and their sum table ──
         let shapes = self.gemm_shapes();
-        let plan = shapes.map(|(mm, kk)| self.gemm_plan.get(prec, n, mm, kk).unwrap_or(Parts::ONE));
+        let plan = shapes.map(|(mm, kk)| self.gemm_plan.parts(prec, n, mm, kk).unwrap_or(Parts::ONE));
         let g_tab = zeros(256 * d);
         let d_folded = zeros(d * m.l * d);
         // Same order as the `dw_target` indices used by the backward.

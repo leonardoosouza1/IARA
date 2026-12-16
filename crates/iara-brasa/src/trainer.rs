@@ -905,8 +905,11 @@ impl BrasaTrainer {
                 self.model.gemm_plan = plan;
             }
             let known = shapes.iter().filter(|s| self.model.gemm_plan.get(prec, n, s.0, s.1).is_some()).count();
-            println!("  gemm plan: {known}/{} products planned for {n} rows on {}{}", shapes.len(), iara_kernels::GPU_ARCH,
-                if known < shapes.len() { " (the others run as plain GEMMs; --gemm-plan FILE tunes them once)" } else { "" });
+            let derived = shapes.iter().filter(|s| self.model.gemm_plan.parts(prec, n, s.0, s.1).is_some()).count() - known;
+            println!("  gemm plan: {known}/{} products planned for {n} rows on {} {}{}", shapes.len(), iara_kernels::GPU_ARCH, prec.name(),
+                if derived > 0 { " (the others cut like the nearest measured size; --gemm-plan FILE tunes them once)" }
+                else if known < shapes.len() { " (the others run as plain GEMMs, possibly several times slower; --gemm-plan FILE tunes them once)" }
+                else { "" });
         }
         // Store every activation when that keeps the card under 80 % of its
         // VRAM; otherwise keep block inputs only and recompute in the backward.

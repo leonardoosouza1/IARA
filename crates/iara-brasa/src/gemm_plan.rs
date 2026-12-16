@@ -14,7 +14,9 @@
 //! The choice must not depend on timings taken during a run (that would break
 //! same-seed determinism), so it comes from a table: built in for the
 //! machines it was measured on, or a file written once by [`GemmPlan::tune`].
-//! A product that is not in the table runs as one plain GEMM.
+//! An F32 product that is not in the table runs as one plain GEMM. A 16-bit
+//! product of an unlisted `N` is cut into slices as long as those of the nearest
+//! listed `N` (see [`GemmPlan::parts`]): unsplit, it can be 5x slower than F32.
 
 use std::ffi::c_void;
 use std::time::Instant;
@@ -45,6 +47,10 @@ const BUILT_IN: &str = include_str!("gemm_plan_builtin.txt");
 
 /// Candidate part counts.
 const CANDIDATES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+/// Most parts that [`GemmPlan::parts`] derives for an unlisted size (every part
+/// of a weight gradient needs its own matrix in VRAM).
+const MAX_SCALED_PARTS: usize = 128;
 
 /// Key of this build's entries: the architecture, with the format of the
 /// products when it is not F32 (`gfx1030/fp16`).
@@ -101,6 +107,23 @@ impl GemmPlan {
         self.entries.iter()
             .find(|e| e.0 == target && (e.1, e.2, e.3) == (n, m, k))
             .map(|e| e.4)
+    }
+
+    /// Parts to use for weight `[m, k]` and `n` rows: the listed ones, or for the
+    /// 16-bit formats the slice lengths of the listed `N` nearest to `n`.
+    pub fn parts(&self, prec: Precision, n: usize, m: usize, k: usize) -> Option<Parts> {
+        let exact = self.get(prec, n, m, k);
+        if exact.is_some() || prec == Precision::F32 { return exact; }
+        let target = target(prec);
+        let (_, listed, _, _, p) = self.entries.iter()
+            .filter(|e| e.0 == target && (e.2, e.3) == (m, k))
+            .min_by_key(|e| (e.1.abs_diff(n), e.1))?;
+        let scale = |parts: usize| {
+            let slice = listed / parts;
+            if n % slice == 0 { (n / slice).min(MAX_SCALED_PARTS) } else { 1 }
+        };
+        let fit = |p: usize| if n % p == 0 { p } else { 1 };
+        Some(Parts { fwd: fit(scale(p.fwd)), dx: fit(scale(p.dx)), dw: fit(scale(p.dw)) })
     }
 
     /// Whether every `[m, k]` of `shapes` is known for `n` rows.
@@ -243,5 +266,22 @@ mod tests {
         assert_eq!(GemmPlan::parse(&p.to_text()).unwrap().to_text(), p.to_text());
         assert!(GemmPlan::parse("gfx 100 2 2 3 1 1").is_err(), "parts must divide N");
         GemmPlan::built_in();
+    }
+
+    #[test]
+    fn unlisted_16_bit_sizes_reuse_slice_lengths() {
+        let t = format!("{0}/fp16 8192 512 256 8 2 4\n{0}/fp16 32768 512 256 2 1 32\n{0} 8192 512 256 2 2 2\n", iara_kernels::GPU_ARCH);
+        let p = GemmPlan::parse(&t).unwrap();
+        let at = |prec, n| p.parts(prec, n, 512, 256);
+        assert_eq!(at(Precision::Fp16, 8192), Some(Parts { fwd: 8, dx: 2, dw: 4 }), "listed");
+        assert_eq!(at(Precision::Fp16, 65536), Some(Parts { fwd: 4, dx: 2, dw: 64 }), "slices of 16384, 32768, 1024");
+        assert_eq!(at(Precision::Fp16, 3072), Some(Parts { fwd: 3, dx: 1, dw: 1 }), "slices longer than n");
+        assert_eq!(at(Precision::Fp16, 1 << 20).unwrap().dw, 128, "capped");
+        assert_eq!(at(Precision::F32, 65536), None, "F32 keeps plain products");
+        assert_eq!(at(Precision::Bf16, 8192), None);
+        for n in [1, 7 * 1024, 5000, 65536, 100_000] {
+            let q = at(Precision::Fp16, n).unwrap();
+            assert!([q.fwd, q.dx, q.dw].iter().all(|p| *p > 0 && n % p == 0), "{n}: {q:?}");
+        }
     }
 }
