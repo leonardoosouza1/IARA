@@ -162,6 +162,9 @@ impl Hippocampus {
         }
     }
 
+    /// Change how it chooses what to write.
+    pub fn set_mode(&mut self, mode: Hippo) { self.mode = mode; }
+
     /// Counters (one device-to-host copy).
     pub fn counters(&self, gpu: &mut GpuContext) -> HippoCounters {
         let mut c = [0i32; COUNTERS];
