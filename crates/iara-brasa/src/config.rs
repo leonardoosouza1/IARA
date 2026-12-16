@@ -12,6 +12,18 @@ pub enum Copier {
     Shuffled,
 }
 
+/// Where a word block closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Cut {
+    /// At spaces, punctuation and line breaks.
+    #[default]
+    Fixed,
+    /// Where the predicted surprise rises (`surprise.rs`).
+    Adaptive,
+    /// Control: at random places, as many as the others.
+    Random,
+}
+
 /// Architecture pieces on top of F0. All off by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct ArchConfig {
@@ -31,6 +43,8 @@ pub struct ArchConfig {
     pub byte_window: usize,
     /// No table of absolute positions: rotary positions only.
     pub no_positions: bool,
+    /// Rule of the word boundaries.
+    pub cut: Cut,
 }
 
 impl ArchConfig {
@@ -102,6 +116,8 @@ pub struct BrasaConfig {
     /// Shortest and longest time constant of the liquid layers in bytes
     /// (0 = 1 and `max_seq_len`).
     pub liquid_tau: (usize, usize),
+    /// File of the surprise table (`examples/surprise_table.rs`); boundaries that are not fixed need it.
+    pub surprise_table: String,
     /// Architecture pieces (all off = F0).
     pub arch: ArchConfig,
 }
@@ -129,6 +145,7 @@ impl BrasaConfig {
             liquid_gate_random: false,
             liquid_channels: 0,
             liquid_tau: (0, 0),
+            surprise_table: String::new(),
             arch: ArchConfig::default(),
         }
     }
@@ -150,6 +167,7 @@ impl BrasaConfig {
             liquid_gate_random: false,
             liquid_channels: 0,
             liquid_tau: (0, 0),
+            surprise_table: String::new(),
             arch: ArchConfig::default(),
         }
     }
@@ -171,6 +189,7 @@ impl BrasaConfig {
             liquid_gate_random: false,
             liquid_channels: 0,
             liquid_tau: (0, 0),
+            surprise_table: String::new(),
             arch: ArchConfig::default(),
         }
     }
@@ -202,8 +221,8 @@ impl BrasaConfig {
             }
         }
 
-        const KNOWN: [&str; 19] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
-            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions"];
+        const KNOWN: [&str; 21] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
+            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions", "boundaries", "surprise_table"];
         for (k, part) in json.split('"').enumerate() {
             let is_key = k % 2 == 1 && json.split('"').nth(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
             if is_key && !KNOWN.contains(&part) { return Err(format!("unknown field '{part}'")); }
@@ -241,6 +260,14 @@ impl BrasaConfig {
         if let Some(v) = get_usize(json, "out_blocks")? { a.out_blocks = v; }
         if let Some(v) = get_usize(json, "phrase_blocks")? { a.phrase_blocks = v; }
         if let Some(v) = get_usize(json, "byte_window")? { a.byte_window = v; }
+        a.cut = match get_val(json, "boundaries") {
+            None | Some("fixed") => Cut::Fixed,
+            Some("adaptive") => Cut::Adaptive,
+            Some("random") => Cut::Random,
+            Some(v) => return Err(format!("'boundaries': expected fixed, adaptive or random, got '{v}'")),
+        };
+        if let Some(v) = get_val(json, "surprise_table") { c.surprise_table = v.to_string(); }
+        if a.cut != Cut::Fixed && c.surprise_table.is_empty() { return Err("these boundaries need 'surprise_table'".into()); }
         match get_val(json, "positions") {
             None => {}
             Some("table") => a.no_positions = false,

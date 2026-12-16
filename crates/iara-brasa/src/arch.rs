@@ -16,7 +16,7 @@ use iara_nn::param::Param;
 use iara_tensor::{DType, Tensor};
 
 use crate::batched::{gp, grid, tp, wp, zeros, BatchInput, Dims, BLOCK, LIQUID, PAR_IN, PAR_OUT, SCALE_DOWN, SCALE_UP};
-use crate::config::{ArchConfig, BrasaConfig, Copier};
+use crate::config::{ArchConfig, BrasaConfig, Copier, Cut};
 use crate::gemm_plan;
 use crate::model::{BrasaModel, SimpleRng};
 use crate::precision::Precision;
@@ -97,6 +97,8 @@ pub struct Arch {
     pub links: Vec<ScaleLink>,
     /// Per block.
     pub liquid: Vec<Option<ParallelLiquid>>,
+    /// Table of the adaptive and random boundaries.
+    pub surprise: Option<std::sync::Arc<crate::surprise::SurpriseTable>>,
     channels: usize,
     // Copier: per-row records and partial sums.
     record: Tensor,
@@ -176,6 +178,8 @@ impl Arch {
                 gain_liquid: param(format!("brasa.layer.{i}.parallel.gain_liquid"), &[d]),
                 folded_attn: zeros(1), folded_liquid: zeros(1),
             })).collect(),
+            surprise: (c.arch.cut != Cut::Fixed).then(|| std::sync::Arc::new(
+                crate::surprise::SurpriseTable::load(std::path::Path::new(&c.surprise_table)).unwrap_or_else(|e| panic!("architecture pieces: {e}")))),
             channels: s,
             record: zeros(1), copy_part: zeros(1),
             liquid_bufs: Vec::new(), d_out: zeros(1), d_zga: zeros(1), d_in: zeros(1), d_bias: zeros(1),
@@ -298,7 +302,8 @@ impl BrasaModel {
         let len = a.layout(seq_len).len();
         if len == 0 { return Ok(()); }
         if a.host.len() < batch * len { a.host.resize(batch * len, 0); }
-        let f = a.finder.get_or_insert_with(|| Finder::new(max));
+        let table = a.surprise.clone();
+        let f = a.finder.get_or_insert_with(|| Finder::with_table(max, table));
         side::fill(&a.cfg, bytes, stride, batch, seq_len, f, &mut a.host);
         let need = batch * len * 2;
         let k = a.sets.iter().position(|s| s.bytes == dev.0 as usize).unwrap_or_else(|| {

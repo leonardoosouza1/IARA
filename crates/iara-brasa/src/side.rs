@@ -15,6 +15,8 @@
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::config::{ArchConfig, Copier};
+pub use crate::config::Cut;
+use crate::surprise::SurpriseTable;
 
 /// `end` entry of a block that the window does not contain.
 pub const NO_BLOCK: u16 = u16::MAX;
@@ -77,6 +79,31 @@ fn closes_phrase(b: u8) -> bool {
     matches!(b, b'.' | b'!' | b'?' | b'\n')
 }
 
+/// Whether a word may close after byte `t` of `x`; asked for every `t` in order.
+fn closer(cut: Cut, table: Option<&SurpriseTable>) -> impl FnMut(&[u8], usize) -> bool + '_ {
+    let mut before = None;
+    move |x, t| match (cut, table) {
+        (Cut::Fixed, _) => closes_word(x[t]),
+        (Cut::Adaptive, Some(s)) => {
+            let now = s.after(x, t) as i32;
+            before.replace(now).is_some_and(|b| now - b > s.rise)
+        }
+        (Cut::Random, Some(s)) => s.chance_closes(x, t),
+        (_, None) => panic!("boundary rule {cut:?} needs a surprise table"),
+    }
+}
+
+/// Words of one window under a rule.
+pub fn count_blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>) -> usize {
+    let mut closes = closer(cut, table);
+    let (mut words, mut open) = (0, 0);
+    for t in 0..x.len() {
+        open += 1;
+        if (closes(x, t) || open >= WORD_MAX) && words < (t + 1) / RATIO[1] { (words, open) = (words + 1, 0); }
+    }
+    words
+}
+
 /// Word and phrase boundaries of one window.
 ///
 /// A word closes at a space, punctuation or line break, and after
@@ -84,7 +111,11 @@ fn closes_phrase(b: u8) -> bool {
 /// `. ! ?` or a line break, and after [`PHRASE_MAX`] words. A close that would
 /// make more than one block per 4 (32) bytes read so far is put off, which keeps
 /// the count inside the fixed device size without looking ahead.
-fn blocks(x: &[u8], lay: &Layout, rec: &mut [u16]) {
+///
+/// The adaptive and the random rule replace the first condition (see
+/// `surprise.rs`); limits and budget stay. Their words need not end at a full
+/// stop, so there a phrase closes with the first word that contains or follows one.
+fn blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>, lay: &Layout, rec: &mut [u16]) {
     let t_len = lay.t;
     let (c0, e0) = lay.level(0);
     rec[e0..e0 + level_rows(t_len, 1)].fill(NO_BLOCK);
@@ -94,17 +125,21 @@ fn blocks(x: &[u8], lay: &Layout, rec: &mut [u16]) {
         rec[e1..e1 + level_rows(t_len, 2)].fill(NO_BLOCK);
     }
     let (mut words, mut open, mut done, mut in_phrase) = (0usize, 0usize, 0usize, 0usize);
+    let mut closer = closer(cut, table);
+    let mut stop = false;
     for (t, &b) in x.iter().enumerate() {
         open += 1;
-        if (closes_word(b) || open >= WORD_MAX) && words < (t + 1) / RATIO[1] {
+        stop = closes_phrase(b) || stop && cut != Cut::Fixed;
+        if (closer(x, t) || open >= WORD_MAX) && words < (t + 1) / RATIO[1] {
             rec[e0 + words] = t as u16;
             open = 0;
             in_phrase += 1;
             if let Some((c1, e1)) = phrases {
-                if (closes_phrase(b) || in_phrase >= PHRASE_MAX) && done < (t + 1) / RATIO[2] {
+                if (stop || in_phrase >= PHRASE_MAX) && done < (t + 1) / RATIO[2] {
                     rec[e1 + done] = words as u16;
                     done += 1;
                     in_phrase = 0;
+                    stop = false;
                 }
                 rec[c1 + words] = done as u16;
             }
@@ -117,15 +152,18 @@ fn blocks(x: &[u8], lay: &Layout, rec: &mut [u16]) {
 }
 
 /// Reusable tables of the match finder.
-pub struct Finder { head: Vec<u16>, prev: Vec<u16> }
+pub struct Finder { head: Vec<u16>, prev: Vec<u16>, table: Option<Arc<SurpriseTable>> }
 
 impl Finder {
     const BITS: u32 = 12;
     /// For windows of up to `t` bytes.
     pub fn new(t: usize) -> Self {
         assert!(t < u16::MAX as usize, "windows of {t} bytes need wider tables");
-        Self { head: vec![0; 1 << Self::BITS], prev: vec![0; t] }
+        Self { head: vec![0; 1 << Self::BITS], prev: vec![0; t], table: None }
     }
+
+    /// Same, with the table of the adaptive and random boundaries.
+    pub fn with_table(t: usize, table: Option<Arc<SurpriseTable>>) -> Self { Self { table, ..Self::new(t) } }
 
     /// Candidates of every position: the earlier positions whose last bytes
     /// repeat the last 8 to 64 bytes read, longest first, then most recent.
@@ -180,7 +218,7 @@ pub fn fill(arch: &ArchConfig, bytes: &[u8], stride: usize, b: usize, t: usize, 
     for (k, rec) in out[..b * lay.len()].chunks_exact_mut(lay.len()).enumerate() {
         let x = &bytes[k * stride..k * stride + t];
         if lay.copy { finder.candidates(x, arch.copier == Copier::Shuffled, &mut rec[..CANDIDATES * t]); }
-        if lay.coarse > 0 { blocks(x, &lay, rec); }
+        if lay.coarse > 0 { blocks(x, arch.cut, finder.table.as_deref(), &lay, rec); }
     }
 }
 
@@ -196,6 +234,7 @@ struct Progress { next: u64, released: u64, quit: bool, failed: bool }
 
 struct Shared {
     arch: ArchConfig,
+    table: Option<Arc<SurpriseTable>>,
     corpus: Corpus,
     t: usize,
     batch: usize,
@@ -218,10 +257,11 @@ impl Prefetcher {
     /// # Safety
     ///
     /// `corpus` must stay alive and unchanged until the returned value is dropped.
-    pub unsafe fn new(arch: ArchConfig, corpus: &[u8], t: usize, batch: usize, batches: usize, (first, last): (u64, u64), ahead: usize, threads: usize) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(arch: ArchConfig, table: Option<Arc<SurpriseTable>>, corpus: &[u8], t: usize, batch: usize, batches: usize, (first, last): (u64, u64), ahead: usize, threads: usize) -> Self {
         let len = Layout::new(&arch, t).len();
         let shared = Arc::new(Shared {
-            arch, corpus: Corpus(corpus.as_ptr(), corpus.len()), t, batch, batches: batches as u64,
+            arch, table, corpus: Corpus(corpus.as_ptr(), corpus.len()), t, batch, batches: batches as u64,
             samples: corpus.len() / (t + 1), last,
             progress: Mutex::new(Progress { next: first, released: first, quit: false, failed: false }),
             wake: Condvar::new(),
@@ -239,7 +279,7 @@ impl Prefetcher {
     }
 
     fn work(s: &Shared) {
-        let mut finder = Finder::new(s.t);
+        let mut finder = Finder::with_table(s.t, s.table.clone());
         // SAFETY: see `new`.
         let corpus = unsafe { std::slice::from_raw_parts(s.corpus.0, s.corpus.1) };
         loop {
@@ -366,15 +406,16 @@ mod tests {
     #[test]
     fn tables_do_not_look_ahead() {
         let x = text(512, 9);
-        for copier in [Copier::On, Copier::Shuffled, Copier::Off] {
-            let a = ArchConfig { copier, ..all() };
+        let table = Arc::new(SurpriseTable::build(&text(1 << 17, 5), 512));
+        for (copier, cut) in [(Copier::On, Cut::Fixed), (Copier::Shuffled, Cut::Adaptive), (Copier::Off, Cut::Random), (Copier::Off, Cut::Fixed)] {
+            let a = ArchConfig { copier, cut, ..all() };
             let lay = Layout::new(&a, 512);
-            let table = |x: &[u8]| { let mut r = vec![0u16; lay.len()]; fill(&a, x, 512, 1, 512, &mut Finder::new(512), &mut r); r };
-            let full = table(&x);
+            let record = |x: &[u8]| { let mut r = vec![0u16; lay.len()]; fill(&a, x, 512, 1, 512, &mut Finder::with_table(512, Some(table.clone())), &mut r); r };
+            let full = record(&x);
             for cut in [1, 37, 200, 301, 511] {
                 let mut y = x.clone();
                 for (k, b) in y[cut..].iter_mut().enumerate() { *b = b". abc\n"[k % 6]; }
-                let got = table(&y);
+                let got = record(&y);
                 if lay.copy { assert_eq!(full[..cut * 4], got[..cut * 4]); }
                 let (c0, e0) = lay.level(0);
                 assert_eq!(full[c0..c0 + cut], got[c0..c0 + cut]);
@@ -395,7 +436,7 @@ mod tests {
         let a = all();
         let len = Layout::new(&a, t).len();
         // SAFETY: `corpus` outlives `p`.
-        let p = unsafe { Prefetcher::new(a, &corpus, t, 8, 5, (3, 15), 4, 3) };
+        let p = unsafe { Prefetcher::new(a, None, &corpus, t, 8, 5, (3, 15), 4, 3) };
         for step in 3..15u64 {
             let first = (step % 5) as usize * 8;
             let b = 8.min(37 - first);

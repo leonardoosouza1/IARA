@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 
 use iara_brasa::batched::{BatchInput, StepCtl, StressArgs};
-use iara_brasa::config::{ArchConfig, Copier};
+use iara_brasa::config::{ArchConfig, Copier, Cut};
 use iara_brasa::gemm_plan::GemmPlan;
 use iara_brasa::generate::Generator;
 use iara_brasa::model::SimpleRng;
@@ -29,7 +29,19 @@ fn base() -> BrasaConfig {
     }
 }
 
-fn arch(a: ArchConfig, layers: usize) -> BrasaConfig { BrasaConfig { n_layers: layers, arch: a, ..base() } }
+/// Surprise table of the test text, written once.
+fn table() -> String {
+    static FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("brasa-arch-test-{}.bin", std::process::id()));
+        iara_brasa::surprise::SurpriseTable::build(&text(1 << 18, 77), 192).save(&p).unwrap();
+        p.to_str().unwrap().to_string()
+    }).clone()
+}
+
+fn arch(a: ArchConfig, layers: usize) -> BrasaConfig {
+    BrasaConfig { n_layers: layers, arch: a, surprise_table: if a.cut == Cut::Fixed { String::new() } else { table() }, ..base() }
+}
 
 /// Every piece alone, then together.
 fn cases() -> Vec<(&'static str, BrasaConfig)> {
@@ -46,6 +58,9 @@ fn cases() -> Vec<(&'static str, BrasaConfig)> {
         ("two scales, position table, wide bytes", arch(ArchConfig { byte_window: 0, no_positions: false, ..two }, 3)),
         ("two scales, two word blocks", arch(two, 4)),
         ("three scales", arch(three, 5)),
+        ("two scales, adaptive", arch(ArchConfig { cut: Cut::Adaptive, ..two }, 3)),
+        ("two scales, random cuts", arch(ArchConfig { cut: Cut::Random, ..two }, 3)),
+        ("three scales, adaptive, copier", arch(ArchConfig { cut: Cut::Adaptive, copier: Copier::On, ..three }, 5)),
         ("two scales, copier, liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b1111, ..two }, 4)),
         ("three scales, copier, some liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b10101, ..three }, 5)),
     ]
@@ -90,7 +105,7 @@ fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
 /// Tables of `b` windows as the trainer prepares them.
 fn records(m: &BrasaModel, bytes: &[u8], b: usize, t: usize) -> Vec<u16> {
     let mut out = vec![0u16; b * m.side_len(t)];
-    fill(&m.config.arch, bytes, t + 1, b, t, &mut Finder::new(t), &mut out);
+    fill(&m.config.arch, bytes, t + 1, b, t, &mut Finder::with_table(t, m.arch.as_ref().and_then(|a| a.surprise.clone())), &mut out);
     out
 }
 

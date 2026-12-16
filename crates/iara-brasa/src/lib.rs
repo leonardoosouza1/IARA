@@ -54,6 +54,7 @@ pub mod probe;
 pub mod resume;
 pub mod side;
 pub mod stress;
+pub mod surprise;
 pub mod trainer;
 pub mod twins;
 

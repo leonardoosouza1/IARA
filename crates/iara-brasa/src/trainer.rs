@@ -1195,7 +1195,7 @@ impl BrasaTrainer {
             let threads = cores.saturating_sub(2).clamp(1, SIDE_THREADS);
             println!("  copy and block tables: {threads} threads, {:.2} MB per step", (bsz * self.model.side_len(seq_len) * 2) as f64 / 1e6);
             // SAFETY: `dataset` is declared before and dropped after `side`, and never changes.
-            unsafe { crate::side::Prefetcher::new(self.config.model.arch, dataset.as_slice(), seq_len, bsz, batches_per_epoch,
+            unsafe { crate::side::Prefetcher::new(self.config.model.arch, self.model.arch.as_ref().and_then(|a| a.surprise.clone()), dataset.as_slice(), seq_len, bsz, batches_per_epoch,
                 (self.global_step, max_steps), 3 * MAX_WINDOW, threads) }
         });
         let mut side_waits = 0u64;
