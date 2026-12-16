@@ -14,7 +14,7 @@ use std::time::Duration;
 #[test]
 fn free_and_sync_return_after_work_before_the_context() {
     let (done, finished) = mpsc::channel();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         // What building a model before the context does.
         unsafe {
             let early = hip_malloc::<f32>(1024).expect("early allocation");
@@ -36,7 +36,14 @@ fn free_and_sync_return_after_work_before_the_context() {
             queue_work(&mut gpu, big);
             gpu.synchronize().expect("synchronize");
         }
+        drop(gpu);
         done.send(()).unwrap();
     });
-    finished.recv_timeout(Duration::from_secs(60)).expect("a wait for the GPU never returned");
+    // An error also ends the wait early: the sender is dropped by the panic.
+    if finished.recv_timeout(Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("a wait for the GPU never returned");
+    }
+    // Ends the thread before the process: the runtime must not be torn down
+    // while it is still releasing the context.
+    worker.join().expect("GPU work failed");
 }
