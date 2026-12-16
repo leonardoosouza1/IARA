@@ -187,6 +187,158 @@ void cp_grad_sum(const float* __restrict__ part, float* __restrict__ out, int nb
     out[j] = s;
 }
 
+// ============================================================================
+// Scales: rows of level l (R0 per window) <-> blocks of level l + 1 (R1 per window)
+// ============================================================================
+// closed[r] = blocks closed at or before row r; end[m] = row that closes block m,
+// AR_NO_BLOCK if the window does not contain it. Valid blocks come first, so a
+// causal layer over the blocks never lets a valid one read an invalid one.
+struct ArLink {
+    const unsigned short *closed, *end;
+    int R1;
+    AR_INLINE ArLink(const unsigned short* rec, int at_closed, int at_end, int R1_)
+        : closed(rec + at_closed), end(rec + at_end), R1(R1_) {}
+    AR_INLINE bool valid(int m) const { return m < R1 && end[m] != AR_NO_BLOCK; }
+    AR_INLINE int first(int m) const { return m > 0 ? end[m - 1] + 1 : 0; }
+};
+
+AR_INLINE float4 ar_add4(float4 a, float4 b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+AR_INLINE float4 ar_mul4(float4 a, float f) { return {a.x * f, a.y * f, a.z * f, a.w * f}; }
+
+// ---- Up: last[b, m] = x[end_m], mean[b, m] = mean of x over the block; zeros if invalid ----
+template <class S>
+AR_INLINE void ar_up(const typename S::T* __restrict__ x, const int* __restrict__ ctl, const unsigned short* __restrict__ side0,
+                     typename S::T* __restrict__ last, float* __restrict__ mean,
+                     int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    GS_LOOP_VEC4(i, B * R1 * D) {
+        const int c = i % D, r = i / D, b = r / R1, m = r % R1;
+        const ArLink k(side + (size_t)b * rec, at_closed, at_end, R1);
+        float4 l = {0.f, 0.f, 0.f, 0.f}, s = l;
+        if (k.valid(m)) {
+            const int r0 = k.first(m), r1 = k.end[m];
+            for (int q = r0; q <= r1; q++) {
+                l = S::load4(x + ((size_t)b * R0 + q) * D + c);
+                s = ar_add4(s, l);
+            }
+            s = ar_mul4(s, 1.f / (float)(r1 - r0 + 1));
+        }
+        S::store4(last + i, l);
+        store_float4(mean + i, s);
+    }
+}
+
+// ---- Backward of ar_up: dx of every row; rows of no closed block get zero ----
+template <class S>
+AR_INLINE void ar_up_bwd(const typename S::T* __restrict__ dlast, const float* __restrict__ dmean,
+                         const int* __restrict__ ctl, const unsigned short* __restrict__ side0, typename S::T* __restrict__ dx,
+                         int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    GS_LOOP_VEC4(i, B * R0 * D) {
+        const int c = i % D, n = i / D, b = n / R0, r = n % R0;
+        const ArLink k(side + (size_t)b * rec, at_closed, at_end, R1);
+        const int m = r > 0 ? k.closed[r - 1] : 0;      // the block that row r belongs to
+        float4 v = {0.f, 0.f, 0.f, 0.f};
+        if (k.valid(m)) {
+            const size_t o = ((size_t)b * R1 + m) * D + c;
+            v = ar_mul4(load_float4(dmean + o), 1.f / (float)(k.end[m] - k.first(m) + 1));
+            if (k.end[m] == r) v = ar_add4(v, S::load4(dlast + o));
+        }
+        S::store4(dx + i, v);
+    }
+}
+
+// ---- Down: y[r] = x[r] + w[last block closed at or before r] ----
+template <class S>
+AR_INLINE void ar_down(const float* __restrict__ x, const typename S::T* __restrict__ w,
+                       const int* __restrict__ ctl, const unsigned short* __restrict__ side0, float* __restrict__ y,
+                       int B, int R0, int R1, int D, int rec, int at_closed) {
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    GS_LOOP_VEC4(i, B * R0 * D) {
+        const int c = i % D, n = i / D, b = n / R0, r = n % R0;
+        const int m = side[(size_t)b * rec + at_closed + r];
+        float4 v = load_float4(x + i);
+        if (m > 0) v = ar_add4(v, S::load4(w + ((size_t)b * R1 + m - 1) * D + c));
+        store_float4(y + i, v);
+    }
+}
+
+// ---- Backward of ar_down: dw[m] = sum of dy over the rows that read block m ----
+template <class S>
+AR_INLINE void ar_down_bwd(const float* __restrict__ dy, const int* __restrict__ ctl, const unsigned short* __restrict__ side0,
+                           typename S::T* __restrict__ dw, int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    GS_LOOP_VEC4(i, B * R1 * D) {
+        const int c = i % D, n = i / D, b = n / R1, m = n % R1;
+        const ArLink k(side + (size_t)b * rec, at_closed, at_end, R1);
+        float4 v = {0.f, 0.f, 0.f, 0.f};
+        if (k.valid(m)) {
+            const int stop = k.valid(m + 1) ? k.end[m + 1] : R0;
+            for (int r = k.end[m]; r < stop; r++) v = ar_add4(v, load_float4(dy + ((size_t)b * R0 + r) * D + c));
+        }
+        S::store4(dw + i, v);
+    }
+}
+
+// ============================================================================
+// Liquid layer next to the attention: y = ga * (attn @ Wa^T) + gl * (liq @ Wl^T)
+// ============================================================================
+// The gains [D] multiply output channels, so they are folded into the two output
+// matrices once per step, and their gradients follow from those of the folded
+// matrices: dg[c] = sum_k dM[c, k] W[c, k], dW[c, k] = g[c] dM[c, k].
+
+// ---- a += b ----
+template <class S>
+AR_INLINE void ar_add(typename S::T* __restrict__ a, const typename S::T* __restrict__ b, int N) {
+    GS_LOOP_VEC4(i, N) S::store4(a + i, ar_add4(S::load4(a + i), S::load4(b + i)));
+}
+
+// ---- M[c, k] = g[c] W[c, k] for both matrices: Wa [D, Ka], Wl [D, Kl] ----
+template <class S>
+AR_INLINE void ar_fold_gains(const float* __restrict__ Wa, const float* __restrict__ ga, typename S::T* __restrict__ Ma,
+                             const float* __restrict__ Wl, const float* __restrict__ gl, typename S::T* __restrict__ Ml,
+                             int D, int Ka, int Kl) {
+    const int na = D * Ka;
+    GS_LOOP(i, na + D * Kl) {
+        if (i < na) S::store(Ma + i, Wa[i] * ga[i / Ka]);
+        else { const int e = i - na; S::store(Ml + e, Wl[e] * gl[e / Kl]); }
+    }
+}
+
+// ---- In place: dM -> dW, and the gradients of the gains. One wave per row ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void ar_gain_grad(const float* __restrict__ Wa, const float* __restrict__ ga, float* __restrict__ dWa, float* __restrict__ dga,
+                  const float* __restrict__ Wl, const float* __restrict__ gl, float* __restrict__ dWl, float* __restrict__ dgl,
+                  int D, int Ka, int Kl) {
+    const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
+    for (int i = blockIdx.x * wpb + threadIdx.x / WAVE; i < 2 * D; i += gridDim.x * wpb) {
+        const int c = i % D;
+        const bool liq = i >= D;
+        const int K = liq ? Kl : Ka;
+        const float* W = (liq ? Wl : Wa) + (size_t)c * K;
+        float* dW = (liq ? dWl : dWa) + (size_t)c * K;
+        const float g = (liq ? gl : ga)[c];
+        float s = 0.f;
+        for (int k = lane; k < K; k += WAVE) {
+            const float d = dW[k];
+            s += d * W[k];
+            dW[k] = d * g;
+        }
+        s = wave_sum_f32(s);
+        if (lane == 0) (liq ? dgl : dga)[c] = s;
+    }
+}
+
+// ---- y[s] = sum_b x[b, s] ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void ar_sum_rows(const float* __restrict__ x, float* __restrict__ y, int B, int S) {
+    GS_LOOP(s, S) {
+        float v = 0.f;
+        for (int b = 0; b < B; b++) v += x[(size_t)b * S + s];
+        y[s] = v;
+    }
+}
+
 // ---- Kernels per storage format ----
 #define AR_KERNEL extern "C" __global__ __launch_bounds__(256, 4)
 #define AR_FORMATS(X, S)                                                                               \
@@ -194,7 +346,29 @@ AR_KERNEL void cp_mix_##X(S::T* __restrict__ logits, const unsigned char* __rest
         const int* __restrict__ ctl, const unsigned short* __restrict__ side, const float* __restrict__ w, \
         float* __restrict__ loss_rows, S::T* __restrict__ dlogits, float* __restrict__ record,         \
         const float* __restrict__ ls, int B, int T, int stride, int rec, float scale) {                \
-    cp_mix<S>(logits, tgt, ctl, side, w, loss_rows, dlogits, record, ls, B, T, stride, rec, scale);    \
+    cp_mix<S>(logits, tgt, ctl, side, w, loss_rows, dlogits, record, ls, B, T, stride, rec, scale);                   \
+}                                                                                                                     \
+AR_KERNEL void ar_up_##X(const S::T* __restrict__ x, const int* __restrict__ ctl, const unsigned short* __restrict__ side,\
+        S::T* __restrict__ last, float* __restrict__ mean, int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {\
+    ar_up<S>(x, ctl, side, last, mean, B, R0, R1, D, rec, at_closed, at_end);                                         \
+}                                                                                                                     \
+AR_KERNEL void ar_up_bwd_##X(const S::T* __restrict__ dlast, const float* __restrict__ dmean, const int* __restrict__ ctl,\
+        const unsigned short* __restrict__ side, S::T* __restrict__ dx,                                               \
+        int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {                                           \
+    ar_up_bwd<S>(dlast, dmean, ctl, side, dx, B, R0, R1, D, rec, at_closed, at_end);                                  \
+}                                                                                                                     \
+AR_KERNEL void ar_down_##X(const float* __restrict__ x, const S::T* __restrict__ w, const int* __restrict__ ctl,      \
+        const unsigned short* __restrict__ side, float* __restrict__ y, int B, int R0, int R1, int D, int rec, int at_closed) {\
+    ar_down<S>(x, w, ctl, side, y, B, R0, R1, D, rec, at_closed);                                                     \
+}                                                                                                                     \
+AR_KERNEL void ar_down_bwd_##X(const float* __restrict__ dy, const int* __restrict__ ctl, const unsigned short* __restrict__ side,\
+        S::T* __restrict__ dw, int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {                    \
+    ar_down_bwd<S>(dy, ctl, side, dw, B, R0, R1, D, rec, at_closed, at_end);                                          \
+}                                                                                                                     \
+AR_KERNEL void ar_add_##X(S::T* __restrict__ a, const S::T* __restrict__ b, int N) { ar_add<S>(a, b, N); }            \
+AR_KERNEL void ar_fold_gains_##X(const float* __restrict__ Wa, const float* __restrict__ ga, S::T* __restrict__ Ma,   \
+        const float* __restrict__ Wl, const float* __restrict__ gl, S::T* __restrict__ Ml, int D, int Ka, int Kl) {   \
+    ar_fold_gains<S>(Wa, ga, Ma, Wl, gl, Ml, D, Ka, Kl);                                                              \
 }
 AR_FORMATS(f32, StoreF32)
 AR_FORMATS(f16, StoreF16)

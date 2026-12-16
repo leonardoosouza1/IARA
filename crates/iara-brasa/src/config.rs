@@ -27,8 +27,10 @@ pub struct ArchConfig {
     pub out_blocks: usize,
     /// Phrase blocks, in the middle of the word blocks (`coarse = 2`).
     pub phrase_blocks: usize,
-    /// Positions a byte block attends to (with `coarse > 0`; 0 = all).
+    /// Positions a byte block attends to (with `coarse > 0`; 0 = all, else a multiple of 64).
     pub byte_window: usize,
+    /// No table of absolute positions: rotary positions only.
+    pub no_positions: bool,
 }
 
 impl ArchConfig {
@@ -47,7 +49,10 @@ impl ArchConfig {
     /// Error if the pieces do not fit a model of `n` blocks and windows of `t` bytes.
     pub fn check(&self, n: usize, t: usize) -> Result<(), String> {
         if n < 64 && self.liquid_parallel >> n != 0 { return Err(format!("liquid_parallel names a block past {n}")); }
-        if self.coarse == 0 { return Ok(()); }
+        if self.coarse == 0 {
+            return if self.byte_window == 0 { Ok(()) } else { Err("byte_window needs scales >= 2".into()) };
+        }
+        if self.byte_window % 64 != 0 { return Err(format!("byte_window {} is not a multiple of 64", self.byte_window)); }
         if self.coarse > 2 { return Err("scales must be 1, 2 or 3".into()); }
         let words = n.saturating_sub(self.in_blocks + self.out_blocks + if self.coarse == 2 { self.phrase_blocks } else { 0 });
         if self.in_blocks == 0 || self.out_blocks == 0 || words < self.coarse || (self.coarse == 2) != (self.phrase_blocks > 0) {
@@ -197,8 +202,8 @@ impl BrasaConfig {
             }
         }
 
-        const KNOWN: [&str; 18] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
-            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window"];
+        const KNOWN: [&str; 19] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
+            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions"];
         for (k, part) in json.split('"').enumerate() {
             let is_key = k % 2 == 1 && json.split('"').nth(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
             if is_key && !KNOWN.contains(&part) { return Err(format!("unknown field '{part}'")); }
@@ -225,16 +230,23 @@ impl BrasaConfig {
             Some("all") => a.liquid_parallel = (1u64 << c.n_layers) - 1,
             Some(v) => a.liquid_parallel = v.parse().map_err(|_| format!("'liquid_parallel': expected all, none or a bit mask, got '{v}'"))?,
         }
+        if a.liquid_parallel != 0 { c.liquid_tau = (8, 2048); }
         if let Some(v) = get_usize(json, "liquid_channels")? { c.liquid_channels = v; }
         if let Some(v) = get_usize(json, "tau_min")? { c.liquid_tau.0 = v; }
         if let Some(v) = get_usize(json, "tau_max")? { c.liquid_tau.1 = v; }
         if let Some(v) = get_usize(json, "scales")? { a.coarse = v.checked_sub(1).ok_or("'scales' starts at 1")?; }
-        if a.coarse > 0 { (a.in_blocks, a.out_blocks, a.byte_window) = (2, 2, 256); }
+        if a.coarse > 0 { (a.in_blocks, a.out_blocks, a.byte_window, a.no_positions) = (2, 2, 256, true); }
         if a.coarse > 1 { a.phrase_blocks = 2; }
         if let Some(v) = get_usize(json, "in_blocks")? { a.in_blocks = v; }
         if let Some(v) = get_usize(json, "out_blocks")? { a.out_blocks = v; }
         if let Some(v) = get_usize(json, "phrase_blocks")? { a.phrase_blocks = v; }
         if let Some(v) = get_usize(json, "byte_window")? { a.byte_window = v; }
+        match get_val(json, "positions") {
+            None => {}
+            Some("table") => a.no_positions = false,
+            Some("rotary") => a.no_positions = true,
+            Some(v) => return Err(format!("'positions': expected table or rotary, got '{v}'")),
+        }
         a.check(c.n_layers, c.max_seq_len)?;
         if c.d_model % c.n_heads != 0 {
             return Err(format!("d_model ({}) not divisible by n_heads ({})", c.d_model, c.n_heads));
@@ -267,12 +279,17 @@ impl BrasaConfig {
     /// Initial gate logit of liquid channel `s`: time constants from 1 to
     /// `max_seq_len` steps, log-uniform over the channels, `a = 1 - exp(-1 / tau)`.
     pub fn liquid_bias(&self, s: usize) -> f32 {
-        self.liquid_bias_at(s, 1)
+        self.liquid_bias_at(s, self.liquid_dim(), 1)
     }
 
-    /// Same where one step covers `bytes` bytes (word and phrase blocks).
-    pub fn liquid_bias_at(&self, s: usize, bytes: usize) -> f32 {
-        let last = (self.liquid_dim() - 1).max(1) as f64;
+    /// Channels of a liquid layer that runs next to an attention (default `d_model / 2`).
+    pub fn parallel_dim(&self) -> usize {
+        if self.liquid_channels > 0 { self.liquid_channels } else { self.d_model / 2 }
+    }
+
+    /// Same for channel `s` of `n` where one step covers `bytes` bytes (word and phrase blocks).
+    pub fn liquid_bias_at(&self, s: usize, n: usize, bytes: usize) -> f32 {
+        let last = (n - 1).max(1) as f64;
         let lo = (self.liquid_tau.0.max(1) as f64 / bytes as f64).max(1.0);
         let hi = match self.liquid_tau.1 { 0 => self.max_seq_len, h => h } as f64 / bytes as f64;
         let tau = lo * (hi / lo).max(1.0).powf(s as f64 / last);
@@ -297,7 +314,7 @@ impl BrasaConfig {
         let embed = v * self.byte_embed_dim + self.raw_embed_dim() * d;
 
         // Positional embedding
-        let pos = self.max_seq_len * d;
+        let pos = if self.arch.no_positions { 0 } else { self.max_seq_len * d };
 
         // Conv n-gram: each kernel k has weights [d_model, d_model, k] + bias
         let conv: usize = self.conv_kernels.iter()
@@ -340,6 +357,28 @@ mod tests {
         // Small model should be in the tens of millions
         assert!(p > 10_000_000, "expected >10M params, got {p}");
         assert!(p < 200_000_000, "expected <200M params, got {p}");
+    }
+
+    /// The F0 gate constants must not move: log-uniform from 1 to `max_seq_len`.
+    #[test]
+    fn time_constants() {
+        let c = BrasaConfig::medium();
+        let tau = |b: f32| -1.0 / (-(b as f64).exp().ln_1p()).min(-1e-300);
+        assert!((tau(c.liquid_bias(0)) - 1.0).abs() < 1e-3);
+        assert!((tau(c.liquid_bias(c.liquid_dim() - 1)) - 1024.0).abs() < 0.5);
+        let c = BrasaConfig { liquid_tau: (8, 2048), ..c };
+        assert!((tau(c.liquid_bias_at(0, 128, 1)) - 8.0).abs() < 1e-2);
+        assert!((tau(c.liquid_bias_at(127, 128, 4)) - 512.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn json_pieces() {
+        let c = BrasaConfig::from_json(r#"{"d_model":256,"n_layers":8,"n_heads":4,"n_kv_heads":4,"d_ff":940,"max_seq_len":4096,"copier":"on","liquid_parallel":"all","scales":2}"#).unwrap();
+        assert_eq!((c.arch.copier, c.arch.liquid_parallel, c.arch.coarse, c.arch.byte_window, c.arch.no_positions), (Copier::On, 255, 1, 256, true));
+        assert_eq!((0..8).map(|i| c.arch.level_of(i, 8)).collect::<Vec<_>>(), [0, 0, 1, 1, 1, 1, 0, 0]);
+        for bad in [r#"{"copyer":"on"}"#, r#"{"copier":"yes"}"#, r#"{"scales":4}"#, r#"{"scales":2,"byte_window":100}"#, r#"{"n_layers":4,"liquid_parallel":"16"}"#] {
+            assert!(BrasaConfig::from_json(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

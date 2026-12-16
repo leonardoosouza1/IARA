@@ -354,7 +354,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
     }
     let elapsed = start.elapsed().as_secs_f64();
     drop(out);
-    generator.free(&mut gpu);
+    generator.free(&mut model, &mut gpu);
 
     println!();
     println!();

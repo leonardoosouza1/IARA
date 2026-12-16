@@ -1,0 +1,317 @@
+//! Architecture pieces (copier, liquid layer next to the attention, scales):
+//! gradients against finite differences, no look-ahead, evaluation and
+//! generation equal to training, 16-bit modes against F32.
+//!
+//! Run: `cargo test -p iara-brasa --features gpu-tests --release --test gpu_arch -- --nocapture --test-threads=1`
+#![cfg(feature = "gpu-tests")]
+
+use std::ffi::c_void;
+
+use iara_brasa::batched::{BatchInput, StepCtl, StressArgs};
+use iara_brasa::config::{ArchConfig, Copier};
+use iara_brasa::gemm_plan::GemmPlan;
+use iara_brasa::generate::Generator;
+use iara_brasa::model::SimpleRng;
+use iara_brasa::precision::Precision;
+use iara_brasa::side::{fill, Finder};
+use iara_brasa::{BrasaConfig, BrasaModel};
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+
+fn ctx() -> GpuContext {
+    GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu")
+}
+
+fn base() -> BrasaConfig {
+    BrasaConfig {
+        d_model: 32, n_layers: 3, n_heads: 4, n_kv_heads: 4, d_ff: 48, max_seq_len: 192,
+        conv_kernels: vec![3, 5, 7], norm_eps: 1e-6, byte_embed_dim: 8,
+        liquid_layers: 0, liquid_channels: 8, liquid_tau: (2, 64), ..BrasaConfig::tiny()
+    }
+}
+
+fn arch(a: ArchConfig, layers: usize) -> BrasaConfig { BrasaConfig { n_layers: layers, arch: a, ..base() } }
+
+/// Every piece alone, then together.
+fn cases() -> Vec<(&'static str, BrasaConfig)> {
+    let none = ArchConfig::default();
+    let two = ArchConfig { coarse: 1, in_blocks: 1, out_blocks: 1, byte_window: 64, no_positions: true, ..none };
+    let three = ArchConfig { coarse: 2, phrase_blocks: 1, ..two };
+    vec![
+        ("no position table", arch(ArchConfig { no_positions: true, ..none }, 2)),
+        ("copier", arch(ArchConfig { copier: Copier::On, ..none }, 2)),
+        ("copier, shuffled", arch(ArchConfig { copier: Copier::Shuffled, ..none }, 2)),
+        ("liquid, all blocks", arch(ArchConfig { liquid_parallel: 0b11, ..none }, 2)),
+        ("liquid, one block", arch(ArchConfig { liquid_parallel: 0b10, ..none }, 2)),
+        ("two scales", arch(two, 3)),
+        ("two scales, position table, wide bytes", arch(ArchConfig { byte_window: 0, no_positions: false, ..two }, 3)),
+        ("two scales, two word blocks", arch(two, 4)),
+        ("three scales", arch(three, 5)),
+        ("two scales, copier, liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b1111, ..two }, 4)),
+        ("three scales, copier, some liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b10101, ..three }, 5)),
+    ]
+}
+
+/// Text with many repeated words and phrases of irregular length.
+fn text(n: usize, seed: u64) -> Vec<u8> {
+    let words = ["casa ", "gato, ", "o ", "menina ", "foi. ", "correr\n", "paralelepipedoscopio ", "1, 2, ", "a\u{e7}\u{e3}o "];
+    let mut rng = SimpleRng::new(seed);
+    let mut out = Vec::new();
+    while out.len() < n { out.extend_from_slice(words[(rng.next_u64() >> 33) as usize % words.len()].as_bytes()); }
+    out.truncate(n);
+    out
+}
+
+fn uniform(rng: &mut SimpleRng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32)
+}
+
+fn io(dev: GpuPtr, b: usize, t: usize) -> BatchInput {
+    BatchInput { input: dev, target: GpuPtr((dev.0 as usize + 1) as *mut c_void), stride: t + 1, batch: b, seq_len: t }
+}
+
+/// A model whose new weights are away from their special initial values.
+fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
+    let mut m = BrasaModel::new(cfg.clone());
+    m.init_weights(7, gpu);
+    m.init_rope_cache(10000.0, gpu);
+    m.init_adam(gpu);
+    let mut rng = SimpleRng::new(99);
+    for p in m.params_mut() {
+        let name = p.name().to_string();
+        if !(name.contains("parallel.gain") || name.contains("parallel.bias") || name.contains("scale.") && name.ends_with("norm") || name.contains("copy.gate")) { continue; }
+        let mut w: Vec<f32> = p.weight().to_host_f32().unwrap().iter().map(|x| x + uniform(&mut rng, -0.2, 0.2)).collect();
+        // A gate that is neither shut nor open.
+        if name.contains("copy.gate") { *w.last_mut().unwrap() = -0.5; }
+        unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).unwrap(); }
+    }
+    m
+}
+
+/// Tables of `b` windows as the trainer prepares them.
+fn records(m: &BrasaModel, bytes: &[u8], b: usize, t: usize) -> Vec<u16> {
+    let mut out = vec![0u16; b * m.side_len(t)];
+    fill(&m.config.arch, bytes, t + 1, b, t, &mut Finder::new(t), &mut out);
+    out
+}
+
+/// Training forward and backward of one step; losses per sample, gradients.
+fn train(m: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, b: usize, t: usize, gpu: &mut GpuContext) -> (Vec<f32>, Vec<(String, Vec<f32>)>) {
+    m.ensure_batch(b, t, 1, gpu);
+    unsafe { gpu.copy_h2d_bytes(bytes, dev).unwrap(); }
+    m.begin_window(&[StepCtl::default()], None, None, gpu);
+    if m.side_len(t) > 0 { let r = records(m, bytes, b, t); m.upload_side(0, &r, gpu).unwrap(); }
+    m.forward_batch(&io(dev, b, t), &StressArgs::OFF, gpu);
+    m.backward_batch(false, gpu);
+    (m.sample_losses(b), m.params().iter().map(|p| (p.name().to_string(), p.grad().to_host_f32().unwrap())).collect())
+}
+
+/// Directional check of every parameter: along its gradient, along the gradient
+/// with a part of its signs turned, along a random direction over all
+/// coordinates, and over those whose gradient is exactly zero.
+#[test]
+fn gradients_match_finite_differences() {
+    let mut gpu = ctx();
+    let only = std::env::var("CASE").unwrap_or_default();
+    for (name, cfg) in cases().into_iter().filter(|c| c.0.contains(&only)) {
+        for (b, t, recompute) in [(3usize, 64usize, false), (2, 100, true)] {
+            let bytes = text(b * (t + 1), 5);
+            let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+            let mut m = model(&cfg, &mut gpu);
+            m.set_recompute_blocks(recompute);
+            let (_, grads) = train(&mut m, &bytes, dev, b, t, &mut gpu);
+            m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
+            let ptrs: Vec<(GpuPtr, Vec<f32>)> = m.params().iter().map(|p| (GpuPtr(p.weight().ptr() as *mut c_void), p.weight().to_host_f32().unwrap())).collect();
+            let target = io(dev, b, t).target;
+            let mut rng = SimpleRng::new(1);
+            let mut bad = Vec::new();
+            let mut worst = (0.0f64, String::new());
+            for ((pname, g), (ptr, w)) in grads.iter().zip(&ptrs) {
+                let norm = g.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                assert!(norm.is_finite() && norm > 0.0, "{name}: {pname} has gradient norm {norm}");
+                let zeros = g.iter().filter(|x| **x == 0.0).count();
+                for kind in 0..4 {
+                    if kind == 3 && zeros == 0 { continue; }
+                    let dir: Vec<f32> = g.iter().map(|x| {
+                        let u = uniform(&mut rng, -1.0, 1.0);
+                        match kind {
+                            0 => x / norm as f32,
+                            1 => x / norm as f32 * if u < -0.4 { -1.0 } else { 1.0 },
+                            2 => u.signum() / (g.len() as f32).sqrt(),
+                            _ => if *x == 0.0 { u.signum() / (zeros as f32).sqrt() } else { 0.0 },
+                        }
+                    }).collect();
+                    let want: f64 = g.iter().zip(&dir).map(|(a, b)| *a as f64 * *b as f64).sum();
+                    let mut best = f64::INFINITY;
+                    for eps in [3e-2f32, 1e-1, 1e-2, 3e-1] {
+                        let mut at = |s: f32| {
+                            let v: Vec<f32> = w.iter().zip(&dir).map(|(w, d)| w + s * d).collect();
+                            unsafe { gpu.copy_h2d(&v, *ptr).unwrap(); }
+                            m.eval_batches(dev, target, t + 1, t, b, b, &mut gpu) as f64
+                        };
+                        let fd = (at(eps) - at(-eps)) / (2.0 * eps as f64);
+                        at(0.0);
+                        // A random direction sees 1 / sqrt(n) of the gradient; 3e-5 is the noise of the f32 loss.
+                        let size = if kind < 2 { norm } else { norm / (g.len() as f64).sqrt() * 10.0 + 1e-3 };
+                        best = best.min((fd - want).abs() / size.max(1e-4));
+                        if best < 1e-2 { break; }
+                    }
+                    if best > worst.0 { worst = (best, pname.clone()); }
+                    if best > 2e-2 { bad.push(format!("{pname} {best:.2e} (|g| {norm:.2e})")); }
+                }
+            }
+            println!("{name} | B={b} T={t} recompute={recompute} | {} parameters | worst {} {:.1e}", grads.len(), worst.1, worst.0);
+            assert!(bad.is_empty(), "{name}: {bad:?}");
+            m.forget_windows(dev, &mut gpu);
+            unsafe { gpu.free(dev).unwrap(); }
+        }
+    }
+}
+
+fn logits(m: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, b: usize, t: usize, gpu: &mut GpuContext) -> Vec<Vec<f32>> {
+    m.upload_windows(bytes, dev, t + 1, b, t, gpu).unwrap();
+    m.forward_eval(&io(dev, b, t), gpu);
+    (0..b * t).map(|n| { let mut r = vec![0.0; 256]; m.logits_row(n, &mut r, gpu); r }).collect()
+}
+
+/// Changing bytes after `k` (one of them, or all) leaves the logits up to `k`
+/// bit-identical. Word and phrase ends are among the changed bytes.
+#[test]
+fn no_look_ahead() {
+    let mut gpu = ctx();
+    let (b, t) = (2usize, 192usize);
+    let bytes = text(b * (t + 1), 11);
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    for (name, cfg) in cases() {
+        let mut m = model(&cfg, &mut gpu);
+        let before = logits(&mut m, &bytes, dev, b, t, &mut gpu);
+        let mut later = 0;
+        for k in [0usize, 1, 5, 6, 7, 31, 32, 63, 64, 65, 90, 127, 128, 150, 190] {
+            for (all, new) in [(false, b' '), (false, b'x'), (false, b'.'), (true, 0)] {
+                let mut other = bytes.clone();
+                for s in 0..b {
+                    let w = &mut other[s * (t + 1)..(s + 1) * (t + 1)];
+                    if all { for x in &mut w[k + 1..] { *x ^= 0x15; } } else { w[k + 1] = new; }
+                }
+                let got = logits(&mut m, &other, dev, b, t, &mut gpu);
+                for s in 0..b {
+                    for i in 0..=k { assert!(got[s * t + i] == before[s * t + i], "{name}: bytes after {k} changed, logits of position {i} moved"); }
+                    later += (k + 1..t).filter(|i| got[s * t + i] != before[s * t + i]).count();
+                }
+            }
+        }
+        println!("{name}: no look-ahead ({later} later rows moved)");
+        assert!(later > 1000);
+        m.forget_windows(dev, &mut gpu);
+    }
+}
+
+/// The same windows cost the same in training, in evaluation and in generation,
+/// and an upper level really reaches the bytes behind the byte window.
+#[test]
+fn evaluation_and_generation_equal_training() {
+    let mut gpu = ctx();
+    let (b, t) = (3usize, 192usize);
+    let bytes = text(b * (t + 1), 3);
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    for (name, cfg) in cases() {
+        let mut m = model(&cfg, &mut gpu);
+        let (loss, _) = train(&mut m, &bytes, dev, b, t, &mut gpu);
+        let rows = m.row_losses(b * t);
+        let all = logits(&mut m, &bytes, dev, b, t, &mut gpu);
+        assert!(m.sample_losses(b) == loss, "{name}: evaluation differs from training");
+        assert!(m.row_losses(b * t) == rows, "{name}: rows differ");
+        let mut worst = 0.0f64;
+        let mut generator = Generator::new(&mut m, &mut gpu);
+        for s in 0..b {
+            for n in [1usize, 2, 17, 64, 127, 128, 129, 191, 192] {
+                let w = &bytes[s * (t + 1)..];
+                let l = generator.next_logits(&mut m, &w[..n], &mut gpu);
+                let top = l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let z = l.iter().map(|&x| (x as f64 - top).exp()).sum::<f64>().ln() + top;
+                worst = worst.max((z - l[w[n] as usize] as f64 - rows[s * t + n - 1] as f64).abs());
+                let same = l.iter().zip(&all[s * t + n - 1]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(same < 2e-4, "{name}: generation logits differ by {same} at {n}");
+            }
+        }
+        generator.free(&mut m, &mut gpu);
+        println!("{name}: loss {:.4}, generation against training {worst:.1e} nats", loss[0] / t as f32);
+        assert!(worst < 1e-4, "{name}: {worst}");
+        m.forget_windows(dev, &mut gpu);
+    }
+}
+
+/// Every step of a window reads its own tables, also with a smaller last batch.
+#[test]
+fn steps_of_a_window_read_their_own_tables() {
+    let mut gpu = ctx();
+    let (b, t) = (2usize, 64usize);
+    let (_, cfg) = cases().pop().unwrap();
+    let bytes = text(3 * b * (t + 1), 21);
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    let mut m = model(&cfg, &mut gpu);
+    m.ensure_batch(b, t, 3, &mut gpu);
+    unsafe { gpu.copy_h2d_bytes(&bytes, dev).unwrap(); }
+    for n in [b, 1] {
+        let ctl: Vec<StepCtl> = (0..3).map(|i| StepCtl { sample0: i * n, ..StepCtl::default() }).collect();
+        m.begin_window(&ctl, None, None, &mut gpu);
+        for i in 0..3 { let r = records(&m, &bytes[i * n * (t + 1)..], n, t); m.upload_side(i, &r, &mut gpu).unwrap(); }
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            m.forward_batch(&io(dev, n, t), &StressArgs::OFF, &mut gpu);
+            got.extend(m.sample_losses(n));
+            m.backward_batch(false, &mut gpu);
+            m.optimizer_step_batch(0.9, 0.999, 1e-8, 0.0, &mut gpu);   // learning rate 0: moves to the next step
+        }
+        let d2 = gpu.alloc_bytes(bytes.len()).unwrap();
+        m.upload_windows(&bytes, d2, t + 1, 3 * n, t, &mut gpu).unwrap();
+        for i in 0..3 {
+            let mut x = io(GpuPtr((d2.0 as usize + i * n * (t + 1)) as *mut c_void), n, t);
+            x.target = GpuPtr((x.input.0 as usize + 1) as *mut c_void);
+            m.forward_eval(&x, &mut gpu);
+            assert_eq!(m.sample_losses(n), got[i * n..(i + 1) * n], "step {i}, batch {n}");
+        }
+        m.forget_windows(d2, &mut gpu);
+        unsafe { gpu.free(d2).unwrap(); }
+    }
+}
+
+/// 16-bit products against F32 ones. On CDNA3 the bf16 runs use the matrix-core attention.
+#[test]
+fn sixteen_bit_gradients_agree_with_f32() {
+    let mut gpu = ctx();
+    let (b, t) = (2usize, 512usize);
+    let bytes = text(b * (t + 1), 8);
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    let two = ArchConfig { coarse: 1, in_blocks: 1, out_blocks: 1, byte_window: 128, no_positions: true, ..ArchConfig::default() };
+    for (name, a) in [
+        ("copier", ArchConfig { copier: Copier::On, ..ArchConfig::default() }),
+        ("liquid", ArchConfig { liquid_parallel: 0b111, ..ArchConfig::default() }),
+        ("two scales", two),
+        ("all", ArchConfig { copier: Copier::On, liquid_parallel: 0b111, ..two }),
+    ] {
+        let cfg = BrasaConfig { d_model: 128, n_heads: 2, n_kv_heads: 2, d_ff: 256, max_seq_len: t, liquid_channels: 64, ..arch(a, 3) };
+        let mut m = model(&cfg, &mut gpu);
+        let (l0, g0) = train(&mut m, &bytes, dev, b, t, &mut gpu);
+        for (prec, planned) in [(Precision::Fp16, false), (Precision::Fp16, true), (Precision::Bf16, true)] {
+            m.precision = prec;
+            m.gemm_plan = if !planned { GemmPlan::default() } else {
+                GemmPlan::parse(&m.gemm_work(b, t).iter().flat_map(|(n, s)| s.iter().map(move |s|
+                    format!("{}/{} {n} {} {} 2 4 8\n", iara_kernels::GPU_ARCH, prec.name(), s.0, s.1))).collect::<String>()).unwrap()
+            };
+            m.ensure_batch(b, t, 1, &mut gpu);
+            m.set_loss_scale(4096.0);
+            let (l1, g1) = train(&mut m, &bytes, dev, b, t, &mut gpu);
+            let dl = l0.iter().zip(&l1).map(|(x, y)| ((x - y) / x).abs()).fold(0.0, f32::max);
+            let err = |x: &[f32], y: &[f32]| {
+                let (d, n) = x.iter().zip(y).fold((0.0f64, 0.0f64), |s, (p, q)| (s.0 + (*p as f64 / 4096.0 - *q as f64).powi(2), s.1 + (*q as f64).powi(2)));
+                (d / n).sqrt()
+            };
+            let mut each: Vec<(f64, &str)> = g1.iter().zip(&g0).map(|(x, y)| (err(&x.1, &y.1), x.0.as_str())).collect();
+            each.sort_by(|a, b| b.0.total_cmp(&a.0));
+            println!("{name} {} planned={planned}: loss {dl:.1e}, gradients median {:.1e}, worst {:.1e} {}", prec.name(), each[each.len() / 2].0, each[0].0, each[0].1);
+            let tol = if prec == Precision::Bf16 { 0.15 } else { 4e-2 };
+            assert!(dl < 5e-3 && each[0].0 < tol, "{name} {}", prec.name());
+        }
+        m.precision = Precision::F32;
+    }
+}

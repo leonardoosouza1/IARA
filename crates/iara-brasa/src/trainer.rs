@@ -368,6 +368,9 @@ fn hash_rows(w: &[f32], n_out: usize, fan_in: usize, select: impl Fn(usize) -> b
 /// Most steps queued between two host synchronisations.
 const MAX_WINDOW: usize = 64;
 
+/// Most threads that prepare the tables of the architecture pieces.
+const SIDE_THREADS: usize = 6;
+
 /// Largest part of the corpus kept in VRAM at once (bytes).
 const CORPUS_VRAM_BYTES: usize = 512 << 20;
 
@@ -738,7 +741,8 @@ impl BrasaTrainer {
         if let Some(path) = &self.config.val_path {
             let data = std::fs::read(path).map_err(|e| format!("cannot read val data: {e}"))?;
             let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val: {e}"))?;
-            unsafe { gpu.copy_h2d_bytes(&data, ptr).map_err(|e| format!("H2D val: {e}"))?; }
+            let t = self.config.model.max_seq_len;
+            self.model.upload_windows(&data, ptr, t + 1, data.len() / (t + 1), t, gpu)?;
             self.val_dev = ptr;
             self.val_len = data.len();
             println!("  val: {} ({} bytes, {} windows of {})", path.display(), data.len(),
@@ -748,7 +752,8 @@ impl BrasaTrainer {
             let mut data = std::fs::read(path).map_err(|e| format!("cannot read second val data: {e}"))?;
             data.truncate(self.config.val2_bytes.unwrap_or(usize::MAX));
             let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val2: {e}"))?;
-            unsafe { gpu.copy_h2d_bytes(&data, ptr).map_err(|e| format!("H2D val2: {e}"))?; }
+            let t = self.config.model.max_seq_len;
+            self.model.upload_windows(&data, ptr, t + 1, data.len() / (t + 1), t, gpu)?;
             self.val2_dev = ptr;
             self.val2_len = data.len();
             println!("  val2: {} (first {} bytes, {} windows)", path.display(), data.len(), data.len() / (self.config.model.max_seq_len + 1));
@@ -1051,6 +1056,10 @@ impl BrasaTrainer {
                 ByteDataset::from_bytes(bytes)
             }
         };
+        if self.model.arch.is_some() && (self.config.twins.is_some() || self.config.garimpo_enabled
+            || self.config.stress_mode != crate::stress::StressMode::Off || self.model.memory.is_some()) {
+            return Err("the architecture pieces are not tested together with twins, garimpo, stress arms or tables".into());
+        }
         // Physical windows per real window.
         let copies = bsz / self.config.batch_size.max(1);
 
@@ -1098,17 +1107,18 @@ impl BrasaTrainer {
         // Parts per matrix product: built-in table, or the given file (tuned
         // and written on first use, then only read: same file, same results).
         {
-            let n = bsz * seq_len;
-            let shapes = self.model.gemm_shapes();
+            let work = self.model.gemm_work(bsz, seq_len);
             if let Some(path) = self.config.gemm_plan.as_ref().filter(|_| resumed.is_none()) {
                 let mut plan = match std::fs::read_to_string(path) {
                     Ok(t) => crate::gemm_plan::GemmPlan::parse(&t)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
                     Err(e) => return Err(format!("cannot read GEMM plan {}: {e}", path.display())),
                 };
-                if !plan.covers(prec, n, &shapes) {
+                for (n, shapes) in &work {
+                    let n = *n;
+                    if plan.covers(prec, n, shapes) { continue; }
                     let t = Instant::now();
-                    plan.tune(prec, n, &shapes, gpu)?;
+                    plan.tune(prec, n, shapes, gpu)?;
                     // Written aside and renamed: a concurrent run never reads half a file.
                     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
                     std::fs::write(&tmp, plan.to_text()).and_then(|()| std::fs::rename(&tmp, path))
@@ -1117,12 +1127,14 @@ impl BrasaTrainer {
                 }
                 self.model.gemm_plan = plan;
             }
+            for (n, shapes) in work {
             let known = shapes.iter().filter(|s| self.model.gemm_plan.get(prec, n, s.0, s.1).is_some()).count();
             let derived = shapes.iter().filter(|s| self.model.gemm_plan.parts(prec, n, s.0, s.1).is_some()).count() - known;
             println!("  gemm plan: {known}/{} products planned for {n} rows on {} {}{}", shapes.len(), iara_kernels::GPU_ARCH, prec.name(),
                 if derived > 0 { " (the others cut like the nearest measured size; --gemm-plan FILE tunes them once)" }
                 else if known < shapes.len() { " (the others run as plain GEMMs, possibly several times slower; --gemm-plan FILE tunes them once)" }
                 else { "" });
+            }
         }
         // Store every activation when that keeps the card under 80 % of its
         // VRAM; otherwise keep block inputs only and recompute in the backward.
@@ -1172,6 +1184,18 @@ impl BrasaTrainer {
             input: Vec::new(), target: Vec::new(), seq_len, batch_size: bsz,
         };
 
+        let max_steps = self.config.max_steps.unwrap_or(u64::MAX).min(self.total_steps);
+        // Copy and block tables of the coming steps, prepared on other threads.
+        let side = (self.model.side_len(seq_len) > 0).then(|| {
+            let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let threads = cores.saturating_sub(2).clamp(1, SIDE_THREADS);
+            println!("  copy and block tables: {threads} threads, {:.2} MB per step", (bsz * self.model.side_len(seq_len) * 2) as f64 / 1e6);
+            // SAFETY: `dataset` is declared before and dropped after `side`, and never changes.
+            unsafe { crate::side::Prefetcher::new(self.config.model.arch, dataset.as_slice(), seq_len, bsz, batches_per_epoch,
+                (self.global_step, max_steps), 3 * MAX_WINDOW, threads) }
+        });
+        let mut side_waits = 0u64;
+
         // The per-kernel profiler needs separate launches.
         let mut recorder = StepRecorder {
             enabled: self.config.recorded_step && !iara_hip::kprof::enabled(),
@@ -1181,7 +1205,6 @@ impl BrasaTrainer {
 
         self.interval_start = Instant::now();
 
-        let max_steps = self.config.max_steps.unwrap_or(u64::MAX).min(self.total_steps);
         let mut stopped_early = false;
         let mut stopped: Option<String> = None;
         let (epoch0, batch0) = match batches_per_epoch as u64 {
@@ -1238,6 +1261,13 @@ impl BrasaTrainer {
                 }
                 self.model.begin_window(&ctl[..k],
                     needs_replay.then(|| &mask_tab[..k * b]), is_s2.then(|| &ref_tab[..k * b]), gpu);
+                if let Some(p) = &side {
+                    for i in 0..k {
+                        let mut sent = Ok(());
+                        side_waits += p.take(self.global_step + i as u64, b, |r| sent = self.model.upload_side(i, r, gpu))? as u64;
+                        sent?;
+                    }
+                }
 
                 // ── 3. Queue the steps ──────────────────────────────
                 let io = BatchInput {
@@ -1311,6 +1341,8 @@ impl BrasaTrainer {
                 }
             }
         }
+        if side.is_some() { println!("copy and block tables: {side_waits} steps waited for them"); }
+        drop(side);
         if let Some(rs) = self.ric_stop.as_ref() {
             println!("garimpo-stop summary | first_stop {} | checks {} | acted {}",
                 rs.first_stop().map_or("none".to_string(), |s| s.to_string()),

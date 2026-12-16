@@ -40,7 +40,7 @@ fn window_losses(model: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, seq_len: usi
     let mut out = Vec::with_capacity(bytes.len() / stride);
     for chunk in bytes.chunks(BATCH * stride) {
         let batch = chunk.len() / stride;
-        unsafe { gpu.copy_h2d_bytes(chunk, dev).map_err(|e| e.to_string())?; }
+        model.upload_windows(&chunk[..batch * stride], dev, stride, batch, seq_len, gpu)?;
         let target = GpuPtr((dev.0 as usize + 1) as *mut c_void);
         model.forward_eval(&BatchInput { input: dev, target, stride, batch, seq_len }, gpu);
         out.extend(model.sample_losses(batch).iter().map(|x| *x as f64));
@@ -75,7 +75,7 @@ pub fn run(config: BrasaConfig, memory: crate::memory::MemoryConfig, seen_in: Op
         println!("piece {p} | windows {} | bpb {:.6}", piece.len(), bits(piece.iter().sum::<f64>() / piece.len() as f64));
     }
     mechanism(&mut model, &data[..n * window], dev, seq_len, opts.draws > 0, gpu)?;
-    if opts.draws == 0 { return unsafe { gpu.free(dev).map_err(|e| e.to_string()) }; }
+    if opts.draws == 0 { model.forget_windows(dev, gpu); return unsafe { gpu.free(dev).map_err(|e| e.to_string()) }; }
 
     let pool = SentencePool::new(data, window);
     for kind in Corruption::PROBED {
@@ -103,6 +103,7 @@ pub fn run(config: BrasaConfig, memory: crate::memory::MemoryConfig, seen_in: Op
             gaps.iter().filter(|g| **g > 0.0).count() as f64 / c);
     }
     if opts.samples > 0 { sample(&mut model, data, n, window, opts, dev, gpu)?; }
+    model.forget_windows(dev, gpu);
     unsafe { gpu.free(dev).map_err(|e| e.to_string())?; }
     Ok(())
 }
@@ -125,7 +126,7 @@ fn mechanism(model: &mut BrasaModel, data: &[u8], dev: GpuPtr, seq_len: usize, g
     let mut sums = vec![[0.0f64; 4]; blocks.len() * s];
     for chunk in data.chunks(BATCH * stride) {
         let batch = chunk.len() / stride;
-        unsafe { gpu.copy_h2d_bytes(chunk, dev).map_err(|e| e.to_string())?; }
+        model.upload_windows(&chunk[..batch * stride], dev, stride, batch, seq_len, gpu)?;
         let target = GpuPtr((dev.0 as usize + 1) as *mut c_void);
         model.forward_eval(&BatchInput { input: dev, target, stride, batch, seq_len }, gpu);
         for (i, l) in model.row_losses(batch * seq_len).iter().enumerate() { by_pos[i % seq_len] += *l as f64; }
@@ -186,7 +187,7 @@ fn sample(model: &mut BrasaModel, data: &[u8], n: usize, window: usize, opts: &P
         for k in 0..b { text[k * window..k * window + PROMPT].copy_from_slice(&data[at(k)..at(k) + PROMPT]); }
         for len in PROMPT..total {
             let seq_len = len.next_multiple_of(128).min(max_seq);
-            unsafe { gpu.copy_h2d_bytes(&text, dev).map_err(|e| e.to_string())?; }
+            model.upload_windows(&text, dev, window, b, seq_len, gpu)?;
             model.forward_eval(&BatchInput {
                 input: dev, target: GpuPtr((dev.0 as usize + 1) as *mut c_void), stride: window, batch: b, seq_len,
             }, gpu);

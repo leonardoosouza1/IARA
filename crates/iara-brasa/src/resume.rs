@@ -426,7 +426,7 @@ fn continue_group(model: &mut BrasaModel, prompts: &[&str], bytes: usize, rng: &
     let mut row = vec![0.0f32; 256];
     while (0..b).any(|k| len[k] < end[k]) {
         let seq_len = len.iter().max().unwrap().next_multiple_of(128).min(max_seq);
-        unsafe { gpu.copy_h2d_bytes(&text, dev).map_err(|e| format!("H2D samples: {e}"))?; }
+        model.upload_windows(&text, dev, stride, b, seq_len, gpu)?;
         model.forward_eval(&crate::batched::BatchInput { input: dev, target, stride, batch: b, seq_len }, gpu);
         for k in 0..b {
             if len[k] >= end[k] { continue; }
@@ -435,6 +435,7 @@ fn continue_group(model: &mut BrasaModel, prompts: &[&str], bytes: usize, rng: &
             len[k] += 1;
         }
     }
+    model.forget_windows(dev, gpu);
     unsafe { gpu.free(dev).map_err(|e| e.to_string())?; }
     Ok((0..b).map(|k| String::from_utf8_lossy(&text[k * stride..k * stride + len[k]]).into_owned()).collect())
 }

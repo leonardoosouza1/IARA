@@ -51,9 +51,8 @@ impl Generator {
         assert!(len > 0, "generation needs at least one byte of context");
         if self.batched {
             self.window[..len].copy_from_slice(context);
-            // SAFETY: `input` holds `max_seq` bytes.
-            unsafe { gpu.copy_h2d_bytes(&self.window, self.input).expect("H2D generation window"); }
             let seq_len = len.next_multiple_of(LENGTH_STEP).min(max_seq);
+            model.upload_windows(&self.window, self.input, max_seq, 1, seq_len, gpu).expect("generation window");
             // The forward also computes a loss; it is not read, so any valid
             // target will do.
             model.forward_eval(&BatchInput { input: self.input, target: self.input, stride: max_seq, batch: 1, seq_len }, gpu);
@@ -66,7 +65,8 @@ impl Generator {
     }
 
     /// Release the device window.
-    pub fn free(self, gpu: &mut GpuContext) {
+    pub fn free(self, model: &mut BrasaModel, gpu: &mut GpuContext) {
+        model.forget_windows(self.input, gpu);
         // SAFETY: allocated in `new`, freed once (`self` is consumed).
         unsafe { gpu.free(self.input).expect("free generation window"); }
     }

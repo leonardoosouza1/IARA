@@ -89,7 +89,7 @@ impl BrasaModel {
         let t = self.config.max_seq_len;
         let windows = bytes.len() / (t + 1);
         let dev = gpu.alloc_bytes(bytes.len()).map_err(|e| format!("alloc held-out data: {e}"))?;
-        unsafe { gpu.copy_h2d_bytes(bytes, dev).map_err(|e| format!("H2D held-out data: {e}"))?; }
+        self.upload_windows(bytes, dev, t + 1, windows, t, gpu)?;
         self.ensure_batch(batch, t, 1, gpu);
         let mut out = vec![0.0f32; windows * t];
         for k in (0..windows).step_by(batch) {
@@ -103,6 +103,7 @@ impl BrasaModel {
                 a.extend_from_slice(&c.alpha.to_host_f32().map_err(|e| e.to_string())?[..b * t]);
             }
         }
+        self.forget_windows(dev, gpu);
         unsafe { gpu.free(dev).map_err(|e| e.to_string())?; }
         Ok(out)
     }
@@ -117,7 +118,7 @@ impl BrasaModel {
         let mut logits = vec![0.0f32; BrasaConfig::VOCAB_SIZE];
         for _ in 0..n {
             let ctx = &text[text.len().saturating_sub(t)..];
-            unsafe { gpu.copy_h2d_bytes(ctx, dev).map_err(|e| format!("H2D context: {e}"))?; }
+            self.upload_windows(ctx, dev, ctx.len(), 1, ctx.len(), gpu)?;
             // The target only feeds the (unused) loss.
             let io = BatchInput { input: dev, target: dev, stride: ctx.len(), batch: 1, seq_len: ctx.len() };
             self.eval_rows(&io, &mut rows, Some(&mut logits), gpu);
@@ -127,6 +128,7 @@ impl BrasaModel {
             let pick = p.iter().position(|&x| { u -= x; u < 0.0 }).unwrap_or(b' ' as usize);
             text.push(pick as u8);
         }
+        self.forget_windows(dev, gpu);
         unsafe { gpu.free(dev).map_err(|e| e.to_string())?; }
         Ok(text)
     }

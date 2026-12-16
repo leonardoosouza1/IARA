@@ -135,7 +135,6 @@ impl Finder {
         out.fill(0);
         self.head.fill(0);
         let word = |e: usize| u64::from_le_bytes(x[e - 8..e].try_into().unwrap());
-        let mut seed = x.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
         // `e` = number of bytes read; a match ends at `q < e`.
         for e in MIN_MATCH..=x.len() {
             let gram = word(e);
@@ -158,12 +157,14 @@ impl Finder {
                 }
                 q = self.prev[q - 1] as usize;
             }
-            for (o, (len, q)) in out[(e - 1) * CANDIDATES..].iter_mut().zip(best) {
+            for (c, (o, (len, q))) in out[(e - 1) * CANDIDATES..].iter_mut().zip(best).enumerate() {
                 if len == 0 { break; }
                 // x[q] follows the match; q < e, so it has been read.
                 let at = if shuffled {
-                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                    (seed % e as u64) as usize
+                    // Drawn from the bytes just read and the position: nothing after `e`.
+                    let mut r = (gram ^ ((e * CANDIDATES + c) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+                    r ^= r >> 32;
+                    (r.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) as usize % e
                 } else { q };
                 *o = x[at] as u16 | (len as u16) << 8;
             }
@@ -365,7 +366,7 @@ mod tests {
     #[test]
     fn tables_do_not_look_ahead() {
         let x = text(512, 9);
-        for copier in [Copier::On, Copier::Off] {
+        for copier in [Copier::On, Copier::Shuffled, Copier::Off] {
             let a = ArchConfig { copier, ..all() };
             let lay = Layout::new(&a, 512);
             let table = |x: &[u8]| { let mut r = vec![0u16; lay.len()]; fill(&a, x, 512, 1, 512, &mut Finder::new(512), &mut r); r };

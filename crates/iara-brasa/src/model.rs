@@ -782,6 +782,7 @@ impl BrasaModel {
         input_bytes: &[u8],
         gpu: &mut GpuContext,
     ) -> Vec<f32> {
+        assert!(self.arch.is_none(), "architecture pieces run on the whole-batch path only");
         let seq_len = input_bytes.len();
         self.reserve_forward(seq_len, gpu);
         unsafe { gpu.copy_h2d_bytes(input_bytes, self.host_input_dev).expect("H2D input"); }
@@ -839,6 +840,7 @@ impl BrasaModel {
     /// Uses a simple xoshiro256++ RNG seeded with `seed`.
     pub fn init_weights(&mut self, seed: u64, gpu: &mut GpuContext) {
         let mem_cfg = self.memory.as_ref().map(|m| m.cfg);
+        let cfg = self.config.clone();
         let mut rng = SimpleRng::new(seed);
         let s = self.config.liquid_dim();
         let gate_random = self.config.liquid_gate_random;
@@ -857,7 +859,7 @@ impl BrasaModel {
                 continue;
             }
 
-            if let Some(w) = arch_init.as_ref().and_then(|a| a.init(&name, n, &mut rng)) {
+            if let Some(w) = crate::arch::Arch::init(&cfg, &name, n, &mut rng) {
                 unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).expect("init piece"); }
                 continue;
             }
@@ -984,6 +986,7 @@ impl BrasaModel {
     /// output in `x`, and writes this block's activations into the buffers
     /// selected by `mode` (see [`BufMode`]).
     fn forward_block(&self, block_idx: usize, seq_len: usize, mode: BufMode, gpu: &mut GpuContext) {
+        assert!(self.arch.is_none(), "architecture pieces run on the whole-batch path only");
         assert!(!self.config.is_liquid(block_idx), "liquid layers run on the whole-batch path only");
         let d = self.config.d_model;
         let n = seq_len; // batch=1
@@ -1586,8 +1589,11 @@ impl BrasaModel {
             format!("liquid layers {} | S={} | {} weights each | gate {}\n", on.join(","), self.config.liquid_dim(),
                 4 * self.config.liquid_dim() * self.config.d_model, if self.config.liquid_frozen { "frozen" } else if self.config.liquid_gate_random { "trained, random start" } else { "trained" })
         };
+        let pieces = if self.arch.is_none() { String::new() } else {
+            format!("pieces: {:?} | parallel liquid S={} tau={:?} | {p} parameters\n", self.config.arch, self.config.parallel_dim(), self.config.liquid_tau)
+        };
         format!(
-            "{liquid}BRASA F0: {} params | {} layers, d_model={}, n_heads={} (kv={}), d_ff={}\n\
+            "{liquid}{pieces}BRASA F0: {} params | {} layers, d_model={}, n_heads={} (kv={}), d_ff={}\n\
              vocab=256 (bytes), max_seq={}, conv_kernels={:?}\n\
              byte_embed_dim={}, raw_embed_dim={}",
             p_str,

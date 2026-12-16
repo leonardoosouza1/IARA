@@ -26,7 +26,7 @@ fn check(cfg: BrasaConfig, lengths: &[usize]) {
         assert!(scale > 0.0 && worst <= 1e-4 * scale.max(1.0), "length {len}: worst difference {worst} (scale {scale})");
     }
     assert_eq!(m.batch_generation(), buffers, "generation reallocated its buffers");
-    generator.free(&mut gpu);
+    generator.free(&mut m, &mut gpu);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn sixteen_bit_logits_are_close_to_f32() {
         m.precision = prec;
         let mut g = Generator::new(&mut m, &mut gpu);
         rows.push(g.next_logits(&mut m, &text, &mut gpu).to_vec());
-        g.free(&mut gpu);
+        g.free(&mut m, &mut gpu);
     }
     let gap = rows[0].iter().zip(&rows[1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("largest F32 - fp16 logit gap {gap:.5}");

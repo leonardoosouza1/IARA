@@ -115,7 +115,7 @@ void bb_step_prepare(const int* __restrict__ ctl_tab, int* __restrict__ ctl, int
 }
 
 // ---- Embedding + causal unfold ----
-// x[b, t, c] = tab[byte(b, t), c] + P[t, c];  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
+// x[b, t, c] = tab[byte(b, t), c] + P[t, c] (P = NULL: no position table);  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
 // Four channels per thread. U is [N, L*D].
 template <class S>
 BB_INLINE void bb_embed_unfold(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl,
@@ -134,8 +134,11 @@ BB_INLINE void bb_embed_unfold(const unsigned char* __restrict__ bytes, const in
         float4 o = {0.f, 0.f, 0.f, 0.f};
         if (t >= 0) {
             float4 e = load_float4(tab + (size_t)in[(size_t)b * stride + t] * D + c);
-            float4 p = load_float4(P + (size_t)t * D + c);
-            o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
+            o = e;
+            if (P) {
+                float4 p = load_float4(P + (size_t)t * D + c);
+                o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
+            }
         }
         S::store4(U + i * 4, o);
     }
@@ -508,7 +511,7 @@ BB_INLINE void bb_scale_by_sample(typename S::T* __restrict__ d, const float* __
 //   dx[n, c] = sum_{j < L, t + j < T} dU[n + j, j*D + c]         (embedding gradient)
 //   dP[t, c] (acc ? += : =) sum_b dx[b*T + t, c]                  (read from dU)
 //   oh[n, v] = (byte(n) == v): turns the byte scatter-add into a GEMM
-// Rows t >= T of dP (T < max_seq) are zeroed when acc == 0.
+// Rows t >= T of dP (T < max_seq) are zeroed when acc == 0. max_seq = 0: no dP.
 template <class S>
 BB_INLINE void bb_fold(const typename S::T* __restrict__ dU, typename S::T* __restrict__ dx, float* __restrict__ dP,
                        typename S::T* __restrict__ oh, const unsigned char* __restrict__ bytes,

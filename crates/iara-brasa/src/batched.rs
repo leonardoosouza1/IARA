@@ -39,14 +39,16 @@ use iara_nn::param::Param;
 use iara_nn::transformer::{MlpBlock, NormLayer};
 use iara_tensor::{DType, Tensor};
 
+use crate::arch::Enter;
 use crate::config::BrasaConfig;
 use crate::gemm_plan::{self, Parts};
 use crate::model::BrasaModel;
 use crate::precision::Precision;
+use crate::side::{level_rows, RATIO};
 
 const FLASH: &str = "flash_train";
 const BATCH: &str = "brasa_batch";
-const LIQUID: &str = "liquid";
+pub(crate) const LIQUID: &str = "liquid";
 pub(crate) const BLOCK: usize = 256;
 /// Elements per block of the gradient-norm pass (fixed: deterministic sums).
 const SUMSQ_CHUNK: usize = 8192;
@@ -253,7 +255,7 @@ pub struct BatchState {
     // forward and backward), and the loss-scale block.
     weights_h: Tensor,
     folded_h: Tensor,
-    dx_h: Tensor,
+    pub(crate) dx_h: Tensor,
     qkv_h: Tensor,
     loss_scale: Tensor,
 
@@ -269,7 +271,7 @@ pub struct BatchState {
 
     // Forward.
     unfold: Tensor,
-    tmp: Tensor,
+    pub(crate) tmp: Tensor,
     block_in: Vec<Tensor>,
     layers: Vec<LayerBufs>,
     x_final: Tensor,
@@ -282,8 +284,8 @@ pub struct BatchState {
 
     // Backward.
     d_logits: Tensor,
-    dx: Tensor,
-    dn: Tensor,
+    pub(crate) dx: Tensor,
+    pub(crate) dn: Tensor,
     d_qkv: Tensor,
     d_attn: Tensor,
     rdot: Tensor,
@@ -295,7 +297,7 @@ pub struct BatchState {
     // Step control.
     window: usize,
     ctl_tab: GpuPtr,
-    ctl: GpuPtr,
+    pub(crate) ctl: GpuPtr,
     counter: GpuPtr,
     mask_tab: Tensor,
     ref_tab: Tensor,
@@ -308,7 +310,7 @@ pub struct BatchState {
     // GEMM plan of the full batch: parts per product, partial weight
     // gradients (offset of each product) and the chunk table that adds them up.
     plan_n: usize,
-    plan: [Parts; ROLES],
+    plan: [[Parts; ROLES]; LEVELS],
     dw_parts: Tensor,
     dw_off: Vec<usize>,
     sum_tab: GpuPtr,
@@ -342,8 +344,15 @@ const LIQ_OUT: usize = 7;
 const MEM: usize = 8;
 /// Width of the looked-up rows of one position.
 const MEM_WIDTH: usize = crate::memory::KEYS * crate::memory::ROW_DIM;
+/// Architecture pieces (arch.rs): between two levels, and parallel liquid layers.
+pub(crate) const SCALE_UP: usize = 9;
+pub(crate) const SCALE_DOWN: usize = 10;
+pub(crate) const PAR_IN: usize = 11;
+pub(crate) const PAR_OUT: usize = 12;
 /// Number of distinct matrix products.
-const ROLES: usize = 9;
+const ROLES: usize = 13;
+/// Levels of rows: bytes, words, phrases.
+const LEVELS: usize = RATIO.len();
 
 /// Elements per block of the partial-gradient sum.
 const SUM_CHUNK: usize = 4096;
@@ -356,7 +365,7 @@ impl BatchState {
 
     /// Where weight gradient `idx` is written and with which beta: straight
     /// into `grad`, or into its partial matrices when the product runs in parts.
-    fn dw_target(&self, m: &Dims, idx: usize, grad: GpuPtr, beta: f32) -> (GpuPtr, f32) {
+    pub(crate) fn dw_target(&self, m: &Dims, idx: usize, grad: GpuPtr, beta: f32) -> (GpuPtr, f32) {
         match self.dw_off[idx] {
             usize::MAX => (grad, beta),
             // A 16-bit product never writes an F32 gradient directly.
@@ -378,20 +387,28 @@ fn norm_chunks(n: usize) -> (usize, usize) {
 }
 
 /// Attention head widths with an instantiated `flash_train` kernel set:
-/// `(d_head, forward, row backward, column backward)`.
-const FLASH_KERNELS: [(usize, &str, &str, &str); 4] = [
-    (8, "flash_train_fwd_dh8", "flash_train_bwd_row_dh8", "flash_train_bwd_col_dh8"),
-    (16, "flash_train_fwd_dh16", "flash_train_bwd_row_dh16", "flash_train_bwd_col_dh16"),
-    (32, "flash_train_fwd_dh32", "flash_train_bwd_row_dh32", "flash_train_bwd_col_dh32"),
-    (64, "flash_train_fwd_dh64", "flash_train_bwd_row_dh64", "flash_train_bwd_col_dh64"),
+/// `(d_head, [forward, row backward, column backward]`
+/// and the same three with a limited reach.
+type FlashKernels = (usize, [&'static str; 3], [&'static str; 3]);
+const FLASH_KERNELS: [FlashKernels; 4] = [
+    (8, ["flash_train_fwd_dh8", "flash_train_bwd_row_dh8", "flash_train_bwd_col_dh8"],
+        ["flash_train_fwd_dh8_local", "flash_train_bwd_row_dh8_local", "flash_train_bwd_col_dh8_local"]),
+    (16, ["flash_train_fwd_dh16", "flash_train_bwd_row_dh16", "flash_train_bwd_col_dh16"],
+        ["flash_train_fwd_dh16_local", "flash_train_bwd_row_dh16_local", "flash_train_bwd_col_dh16_local"]),
+    (32, ["flash_train_fwd_dh32", "flash_train_bwd_row_dh32", "flash_train_bwd_col_dh32"],
+        ["flash_train_fwd_dh32_local", "flash_train_bwd_row_dh32_local", "flash_train_bwd_col_dh32_local"]),
+    (64, ["flash_train_fwd_dh64", "flash_train_bwd_row_dh64", "flash_train_bwd_col_dh64"],
+        ["flash_train_fwd_dh64_local", "flash_train_bwd_row_dh64_local", "flash_train_bwd_col_dh64_local"]),
 ];
 
 /// bf16 attention on the matrix cores (`flash_mfma.hip`): head width, names of the
-/// forward, row and column kernels, and positions per wave of each.
-type MfmaKernels = (usize, [&'static str; 3], [usize; 3]);
+/// forward, row and column kernels, the same with a limited reach, and positions per wave of each.
+type MfmaKernels = (usize, [&'static str; 3], [&'static str; 3], [usize; 3]);
 const MFMA_KERNELS: [MfmaKernels; 2] = [
-    (32, ["fm_fwd_dh32", "fm_bwd_row_dh32", "fm_bwd_col_dh32"], [64, 64, 64]),
-    (64, ["fm_fwd_dh64", "fm_bwd_row_dh64", "fm_bwd_col_dh64"], [64, 64, 64]),
+    (32, ["fm_fwd_dh32", "fm_bwd_row_dh32", "fm_bwd_col_dh32"],
+        ["fm_fwd_dh32_local", "fm_bwd_row_dh32_local", "fm_bwd_col_dh32_local"], [64, 64, 64]),
+    (64, ["fm_fwd_dh64", "fm_bwd_row_dh64", "fm_bwd_col_dh64"],
+        ["fm_fwd_dh64_local", "fm_bwd_row_dh64_local", "fm_bwd_col_dh64_local"], [64, 64, 64]),
 ];
 const MFMA: &str = "flash_mfma";
 
@@ -413,44 +430,64 @@ fn mfma_layouts(m: &Dims, l: &LayerBufs) -> (GpuPtr, GpuPtr) {
 
 /// Dimensions used by every launch of a step.
 #[derive(Clone, Copy)]
-struct Dims {
-    b: usize,
-    t: usize,
-    n: usize,
-    d: usize,
-    h: usize,
-    kv: usize,
-    dh: usize,
-    ff: usize,
+pub(crate) struct Dims {
+    pub(crate) b: usize,
+    pub(crate) t: usize,
+    pub(crate) n: usize,
+    pub(crate) d: usize,
+    pub(crate) h: usize,
+    pub(crate) kv: usize,
+    pub(crate) dh: usize,
+    pub(crate) ff: usize,
     /// Number of lags of the folded front (largest conv kernel).
-    l: usize,
+    pub(crate) l: usize,
     /// Conv kernel sizes packed as `k0 | k1 << 8 | k2 << 16`.
-    ks: i32,
+    pub(crate) ks: i32,
     /// Width of the joint Q|K|V projection.
-    ld: usize,
+    pub(crate) ld: usize,
     /// Channels of a liquid layer.
-    s: usize,
-    scale: f32,
-    tiles: usize,
-    wave: usize,
+    pub(crate) s: usize,
+    pub(crate) scale: f32,
+    pub(crate) tiles: usize,
+    pub(crate) wave: usize,
     /// Format of the matrix products and of the buffers around them.
-    prec: Precision,
+    pub(crate) prec: Precision,
     /// Concurrent parts of each matrix product (index: `QKV`, `OUT`, ...).
     /// Attention on the matrix cores, when this build, format and shape allow it.
-    mfma: Option<&'static MfmaKernels>,
-    parts: [Parts; ROLES],
+    pub(crate) mfma: Option<&'static MfmaKernels>,
+    pub(crate) parts: [Parts; ROLES],
+    /// Level of the rows (0 = bytes) and positions a row attends to (0 = all).
+    pub(crate) level: usize,
+    pub(crate) win: usize,
+    /// Rows per block and blocks of the RMSNorm backward: the same count on every
+    /// level, so that one launch adds up the partial sums of all norms.
+    pub(crate) chunk: usize,
+    pub(crate) nb: usize,
     /// Whether `parts` follows the plan (batch of the planned size).
-    planned: bool,
+    pub(crate) planned: bool,
 }
 
 impl BrasaModel {
-    fn dims(&self, batch: usize, seq_len: usize, gpu: &GpuContext) -> Dims {
+    /// Level of block `i`.
+    fn level(&self, i: usize) -> usize { self.config.arch.level_of(i, self.blocks.len()) }
+
+    fn dims(&self, batch: usize, seq_len: usize, gpu: &GpuContext) -> Dims { self.dims_at(0, batch, seq_len, gpu) }
+
+    /// Dimensions on every level (only the first `coarse + 1` are used).
+    fn all_dims(&self, batch: usize, seq_len: usize, gpu: &GpuContext) -> [Dims; LEVELS] {
+        std::array::from_fn(|l| self.dims_at(l, batch, seq_len, gpu))
+    }
+
+    /// Dimensions of the rows of `level` for `batch` windows of `bytes` bytes.
+    fn dims_at(&self, level: usize, batch: usize, bytes: usize, gpu: &GpuContext) -> Dims {
+        let seq_len = level_rows(bytes, level);
         let c = &self.config;
         let dh = c.d_model / c.n_heads;
         let k = &c.conv_kernels;
         let wave = gpu.wave_size() as usize;
         let n = batch * seq_len;
-        let plan = self.batch.as_ref().filter(|s| s.plan_n == n).map(|s| s.plan);
+        let plan = self.batch.as_ref().filter(|s| s.plan_n == batch * bytes).map(|s| s.plan[level]);
+        let (chunk, nb) = norm_chunks(batch * bytes);
         Dims {
             b: batch, t: seq_len, n: batch * seq_len,
             d: c.d_model, h: c.n_heads, kv: c.n_kv_heads, dh, ff: c.d_ff,
@@ -467,6 +504,9 @@ impl BrasaModel {
                 && iara_kernels::GPU_ARCH == "gfx942" && seq_len % 64 == 0),
             parts: plan.unwrap_or([Parts::ONE; ROLES]),
             planned: plan.is_some(),
+            level,
+            win: if level == 0 && c.arch.coarse > 0 { c.arch.byte_window } else { 0 },
+            chunk: if level == 0 { chunk } else { n.div_ceil(nb) }, nb,
         }
     }
 
@@ -474,16 +514,30 @@ impl BrasaModel {
     /// Q|K|V, attention output, gate|up, down, folded conv front, head, and with
     /// liquid layers their joint input and output projections.
     pub fn gemm_shapes(&self) -> Vec<(usize, usize)> {
-        self.gemm_roles().into_iter().map(|(_, m, k)| (m, k)).collect()
+        self.gemm_roles(0).into_iter().map(|(_, m, k)| (m, k)).collect()
     }
 
-    /// `(index in Dims::parts, M, K)` of every product this model runs.
-    fn gemm_roles(&self) -> Vec<(usize, usize, usize)> {
+    /// Rows and weight shapes of the products of every level, for batches of
+    /// `batch` windows of `seq_len` bytes.
+    pub fn gemm_work(&self, batch: usize, seq_len: usize) -> Vec<(usize, Vec<(usize, usize)>)> {
+        (0..=self.config.arch.coarse).map(|l| (batch * level_rows(seq_len, l),
+            self.gemm_roles(l).into_iter().map(|(_, m, k)| (m, k)).collect())).collect()
+    }
+
+    /// `(index in Dims::parts, M, K)` of every product this model runs on `level`.
+    fn gemm_roles(&self, level: usize) -> Vec<(usize, usize, usize)> {
         let c = &self.config;
         let d = c.d_model;
         let l = *c.conv_kernels.iter().max().unwrap_or(&1);
         let mut roles = vec![(QKV, (c.n_heads + 2 * c.n_kv_heads) * (d / c.n_heads), d), (OUT, d, d), (GATE_UP, 2 * c.d_ff, d),
             (DOWN, d, c.d_ff), (FRONT, d, l * d), (HEAD, BrasaConfig::VOCAB_SIZE, d)];
+        if level > 0 {
+            roles.truncate(4);
+            roles.extend([(SCALE_UP, d, d), (SCALE_DOWN, d, d)]);
+        }
+        if (0..c.n_layers).any(|i| c.arch.liquid_parallel >> i & 1 == 1 && self.level(i) == level) {
+            roles.extend([(PAR_IN, 3 * c.parallel_dim(), d), (PAR_OUT, d, c.parallel_dim())]);
+        }
         if c.liquid_layers != 0 {
             roles.extend([(LIQ_IN, 3 * c.liquid_dim(), d), (LIQ_OUT, d, c.liquid_dim())]);
         }
@@ -501,6 +555,17 @@ impl BrasaModel {
         let dh = d / c.n_heads;
         let ld = (c.n_heads + 2 * c.n_kv_heads) * dh;
         let l = *c.conv_kernels.iter().max().unwrap_or(&1);
+        // Rows of stored activations and of block inputs, in units of bytes of the window.
+        let levels: f64 = (0..c.n_layers).map(|i| 1.0 / RATIO[self.level(i)] as f64).sum();
+        if c.arch.coarse > 0 {
+            let layers = if recompute { 1.0 } else { levels };
+            let (layer, layer_p) = ((2 * d + ld + c.n_heads + 2) as f64, (2 * d + 3 * ff) as f64);
+            let (shared, shared_p) = ((3 * d + ld + c.n_heads + 2) as f64, (l * d + 3 * d + 2 * BrasaConfig::VOCAB_SIZE + 3 * ff) as f64);
+            let copies = if self.precision == Precision::F32 { 0.0 } else { layers * d as f64 + (d + ld) as f64 };
+            let per_row = 4.0 * (layer * layers + levels * d as f64 + shared) + self.precision.bytes() as f64 * (layer_p * layers + shared_p + copies);
+            return (batch * seq_len) as usize * per_row.ceil() as usize
+                + self.arch.as_ref().map_or(0, |a| a.bytes(d, batch, seq_len, 64, recompute, self.precision));
+        }
         let layers = if recompute { 1 } else { c.n_layers };
         let v = BrasaConfig::VOCAB_SIZE;
         // Values per row: in F32, and in the format of the products.
@@ -513,19 +578,21 @@ impl BrasaModel {
         batch * seq_len * (4 * (layer * layers + extra + c.n_layers * d + shared)
             + self.precision.bytes() * (layer_p * layers + shared_p + copies))
             + self.memory.as_ref().map_or(0, |m| m.batch_bytes(batch * seq_len, self.precision))
-            + self.arch.as_ref().map_or(0, |a| a.bytes(batch, seq_len, 64))
+            + self.arch.as_ref().map_or(0, |a| a.bytes(d, batch, seq_len, 64, recompute, self.precision))
     }
 
     /// Device bytes of the partial weight gradients that the GEMM plan needs
     /// for batches of `n` rows (not included in [`batch_bytes`](Self::batch_bytes)).
     pub fn plan_bytes(&self, n: usize) -> usize {
-        self.gemm_roles().into_iter().map(|(role, m, k)| {
-            let uses = (0..self.blocks.len()).filter(|&i| match role {
+        (0..=self.config.arch.coarse).flat_map(|l| self.gemm_roles(l).into_iter().map(move |r| (l, r))).map(|(l, (role, m, k))| {
+            let n = n / RATIO[l];
+            let uses = (0..self.blocks.len()).filter(|&i| self.level(i) == l && match role {
                 QKV | OUT => !self.config.is_liquid(i),
                 LIQ_IN | LIQ_OUT => self.config.is_liquid(i),
+                PAR_IN | PAR_OUT => self.config.arch.liquid_parallel >> i & 1 == 1,
                 _ => true,
             }).count();
-            let uses = match role { FRONT | MEM => 1, HEAD => 2, _ => uses };
+            let uses = match role { FRONT | MEM | SCALE_UP | SCALE_DOWN => 1, HEAD => 2, _ => uses };
             match self.gemm_plan.parts(self.precision, n, m, k).map_or(1, |p| p.dw) {
                 1 if self.precision == Precision::F32 => 0,
                 dw => (dw * m * k).saturating_mul(self.precision.bytes()).saturating_mul(uses),
@@ -561,7 +628,7 @@ impl BrasaModel {
             None => (batch, seq_len, window.max(1)),
         };
         let generation = self.batch_generation() + 1;
-        if let Some(a) = &mut self.arch { a.ensure(b, t, w, gpu); }
+        if let Some(a) = &mut self.arch { a.ensure(self.config.d_model, b, t, w, recompute, self.precision, gpu); }
         // The stress state survives a reallocation (EMA across a capacity change).
         let (carry, carry_ls) = match self.batch.take() {
             Some(old) => (Some(old.state.to_host_f32().expect("stress state D2H")),
@@ -576,15 +643,17 @@ impl BrasaModel {
         // `len` values in the format of the products / the same, 16-bit modes only.
         let zp = |len: usize| zeros((len * prec.bytes()).div_ceil(4));
         let zh = |len: usize| if prec == Precision::F32 { zeros(1) } else { zp(len) };
-        let segs = 2 * layers + 2; // two norms per block, final norm, d(front output)
+        // Two norms per block, the final norm, those of the pieces, d(front output).
+        let segs = 2 * layers + 2 + self.piece_norms().len();
+        let rows: Vec<usize> = (0..layers).map(|i| b * level_rows(t, self.level(i))).collect();
         let max_parts = 1024usize.max(norm_chunks(n).1).min(n.div_ceil(8).max(1));
         let any_liquid = self.config.liquid_layers != 0;
         let ld_max = if any_liquid { m.ld.max(3 * m.s) } else { m.ld };
-        let mk = |liquid: bool| LayerBufs {
+        let mk = |liquid: bool, n: usize| LayerBufs {
             n1: zp(n * d),
             rstd1: zeros(n),
             qkv: zeros(n * if liquid { ld_max } else { m.ld }),
-            lse: zeros(if liquid { n * m.s.max(m.h) } else { b * m.h * t }),
+            lse: zeros(if liquid { n * m.s.max(m.h) } else { n * m.h }),
             attn: zeros(n * d),
             attn_h: zh(n * d),
             resid: zeros(n * d),
@@ -604,6 +673,7 @@ impl BrasaModel {
             }
         }
         dst.extend_from_slice(&(gp(&self.final_norm.weight).0 as u64).to_le_bytes());
+        for p in self.piece_norms() { dst.extend_from_slice(&(p.0 as u64).to_le_bytes()); }
         dst.extend_from_slice(&(tp(&sdx).0 as u64).to_le_bytes());
         let seg_dst = gpu.alloc_bytes(dst.len()).expect("alloc segment table");
         unsafe { gpu.copy_h2d_bytes(&dst, seg_dst).expect("H2D segment table"); }
@@ -619,47 +689,52 @@ impl BrasaModel {
             state.upload_f32(&c).expect("restore stress state");
         }
         // ── GEMM plan: partial weight gradients and their sum table ──
-        let mut plan = [Parts::ONE; ROLES];
-        for (role, mm, kk) in self.gemm_roles() {
-            plan[role] = self.gemm_plan.parts(prec, n, mm, kk).unwrap_or(Parts::ONE);
-        }
+        let mut plan = [[Parts::ONE; ROLES]; LEVELS];
         let mut shapes = [(0, 0); ROLES];
-        for (role, mm, kk) in self.gemm_roles() { shapes[role] = (mm, kk); }
+        for l in 0..=self.config.arch.coarse {
+            for (role, mm, kk) in self.gemm_roles(l) {
+                plan[l][role] = self.gemm_plan.parts(prec, b * level_rows(t, l), mm, kk).unwrap_or(Parts::ONE);
+                shapes[role] = (mm, kk);
+            }
+        }
         let g_tab = zeros(256 * d);
         let d_folded = zeros(d * m.l * d);
         // Same order as the `dw_target` indices used by the backward.
-        let mut products = vec![(HEAD, gp(&self.head.weight), true)];
+        let mut products = vec![(HEAD, gp(&self.head.weight), true, 0)];
         for (i, blk) in self.blocks.iter().enumerate() {
             let (inp, out) = if self.config.is_liquid(i) { (LIQ_IN, LIQ_OUT) } else { (QKV, OUT) };
             let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("batched step needs SwiGLU") };
-            products.push((DOWN, gp(&mlp.down_proj.weight), true));
-            products.push((GATE_UP, gp(&mlp.gate_proj.weight), true));
-            products.push((out, gp(&blk.attention.out_proj.weight), true));
-            products.push((inp, gp(&blk.attention.q_proj.weight), true));
+            let l = self.level(i);
+            products.push((DOWN, gp(&mlp.down_proj.weight), true, l));
+            products.push((GATE_UP, gp(&mlp.gate_proj.weight), true, l));
+            products.push((out, gp(&blk.attention.out_proj.weight), true, l));
+            products.push((inp, gp(&blk.attention.q_proj.weight), true, l));
         }
-        products.push((FRONT, tp(&d_folded), false));
-        products.push((HEAD, tp(&g_tab), false));
+        products.push((FRONT, tp(&d_folded), false, 0));
+        products.push((HEAD, tp(&g_tab), false, 0));
         if let Some(t) = self.memory.as_ref().and_then(|m| m.tables.as_ref()) {
-            products.push((MEM, gp(&t.proj), true));
+            products.push((MEM, gp(&t.proj), true, 0));
         }
+        // Never together with the table of byte-addressed memories.
+        products.extend(self.piece_products().into_iter().map(|(r, g, l)| (r, g, true, l)));
         let mut dw_off = vec![usize::MAX; products.len()];
         let mut total = 0usize;
-        for (slot, &(r, _, _)) in dw_off.iter_mut().zip(&products) {
-            if plan[r].dw > 1 || prec != Precision::F32 {
+        for (slot, &(r, _, _, l)) in dw_off.iter_mut().zip(&products) {
+            if plan[l][r].dw > 1 || prec != Precision::F32 {
                 *slot = total;
-                total += plan[r].dw * shapes[r].0 * shapes[r].1;
+                total += plan[l][r].dw * shapes[r].0 * shapes[r].1;
             }
         }
         let dw_parts = zp(total);
         let mut tab: Vec<u8> = Vec::new();
         let mut sum_chunks = 0usize;
-        for (&o, &(r, dst, param)) in dw_off.iter().zip(&products) {
+        for (&o, &(r, dst, param, l)) in dw_off.iter().zip(&products) {
             if o == usize::MAX { continue; }
             let size = shapes[r].0 * shapes[r].1;
             for c in (0..size).step_by(SUM_CHUNK) {
                 tab.extend_from_slice(&(byte_off(tp(&dw_parts), (o + c) * prec.bytes()).0 as u64).to_le_bytes());
                 tab.extend_from_slice(&(off(dst, c).0 as u64).to_le_bytes());
-                for v in [size, SUM_CHUNK.min(size - c), plan[r].dw, param as usize] {
+                for v in [size, SUM_CHUNK.min(size - c), plan[l][r].dw, param as usize] {
                     tab.extend_from_slice(&(v as i32).to_le_bytes());
                 }
                 sum_chunks += 1;
@@ -693,9 +768,9 @@ impl BrasaModel {
             sdx,
             unfold: zp(n * m.l * d),
             tmp: zp(n * d),
-            block_in: (0..layers).map(|_| zeros(n * d)).collect(),
+            block_in: rows.iter().map(|n| zeros(n * d)).collect(),
             layers: (0..if recompute { 1 } else { layers })
-                .map(|i| mk(if recompute { any_liquid } else { self.config.is_liquid(i) })).collect(),
+                .map(|i| if recompute { mk(any_liquid, n) } else { mk(self.config.is_liquid(i), rows[i]) }).collect(),
             x_final: zeros(n * d),
             n_final: zp(n * d),
             rstd_final: zeros(n),
@@ -735,7 +810,7 @@ impl BrasaModel {
         self.batch.as_ref().map_or(0, |s| s.generation)
     }
 
-    fn bs(&self) -> &BatchState {
+    pub(crate) fn bs(&self) -> &BatchState {
         self.batch.as_ref().expect("ensure_batch first")
     }
 
@@ -791,6 +866,7 @@ impl BrasaModel {
             Self::narrow(m, tp(&s.folded), tp(&s.folded_h), m.d * m.l * m.d, gpu);
             Self::narrow(m, tp(&self.arena.weights), tp(&s.weights_h), self.arena.len, gpu);
         }
+        self.fold_gains(m.prec, gpu);
     }
 
     /// 16-bit modes: copy `n` F32 values into the format of the products.
@@ -801,7 +877,7 @@ impl BrasaModel {
     }
 
     /// Weight matrix `p` in the format of the products.
-    fn mat(&self, prec: Precision, p: &Param) -> GpuPtr {
+    pub(crate) fn mat(&self, prec: Precision, p: &Param) -> GpuPtr {
         if prec == Precision::F32 { return wp(p); }
         let bytes = wp(p).0 as usize - tp(&self.arena.weights).0 as usize;
         byte_off(tp(&self.bs().weights_h), bytes / 4 * prec.bytes())
@@ -815,7 +891,7 @@ impl BrasaModel {
     fn unfold_embedding(&self, m: &Dims, io: &BatchInput, ctl: GpuPtr, gpu: &mut GpuContext) {
         let s = self.bs();
         let mut a = Args::new()
-            .ptr(io.input.0).ptr(ctl.0).ptr(tp(&s.tab).0).ptr(wp(&self.embed.pos_embed).0)
+            .ptr(io.input.0).ptr(ctl.0).ptr(tp(&s.tab).0).ptr(if self.embed.use_pos { wp(&self.embed.pos_embed).0 } else { std::ptr::null_mut() })
             .ptr(tp(&s.unfold).0)
             .dim(m.b).dim(m.t).dim(io.stride).dim(m.d).dim(m.l);
         unsafe {
@@ -825,7 +901,7 @@ impl BrasaModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_norm(m: &Dims, a_in: GpuPtr, res: GpuPtr, res_rows: bool, sum: GpuPtr, y: GpuPtr, g: GpuPtr, rstd: GpuPtr,
+    pub(crate) fn add_norm(m: &Dims, a_in: GpuPtr, res: GpuPtr, res_rows: bool, sum: GpuPtr, y: GpuPtr, g: GpuPtr, rstd: GpuPtr,
                 eps: f32, gpu: &mut GpuContext) {
         let mut a = Args::new()
             .ptr(a_in.0).ptr(res.0).i32(res_rows as i32).ptr(sum.0).ptr(y.0).ptr(g.0).ptr(rstd.0)
@@ -908,7 +984,8 @@ impl BrasaModel {
             let mut a = Args::new()
                 .ptr(xr.0).ptr(xt.0).ptr(tp(&l.attn).0).ptr(tp(&l.attn_h).0).ptr(tp(&l.lse).0)
                 .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-            gpu.launch_module_kernel(MFMA, k.1[0], (m.n * m.h / k.2[0]) as u32, 64, 0, &mut a).expect("fm_fwd");
+            let name = if m.win > 0 { a = a.dim(m.win); k.2[0] } else { k.1[0] };
+            gpu.launch_module_kernel(MFMA, name, (m.n * m.h / k.3[0]) as u32, 64, 0, &mut a).expect("fm_fwd");
         }
     }
 
@@ -925,11 +1002,13 @@ impl BrasaModel {
             let mut a = Args::new()
                 .ptr(xr.0).ptr(xt.0).ptr(tp(&l.attn).0).ptr(g.0).ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0).ptr(dx.0).ptr(cos.0).ptr(sin.0)
                 .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-            gpu.launch_module_kernel(MFMA, k.1[1], (m.n * m.h / k.2[1]) as u32, 64, 0, &mut a).expect("fm_bwd_row");
+            let name = if m.win > 0 { a = a.dim(m.win); k.2[1] } else { k.1[1] };
+            gpu.launch_module_kernel(MFMA, name, (m.n * m.h / k.3[1]) as u32, 64, 0, &mut a).expect("fm_bwd_row");
             let mut a = Args::new()
                 .ptr(xr.0).ptr(xt.0).ptr(g.0).ptr(gt.0).ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0).ptr(dx.0).ptr(cos.0).ptr(sin.0)
                 .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-            gpu.launch_module_kernel(MFMA, k.1[2], (m.n * m.kv / k.2[2]) as u32, 64, 0, &mut a).expect("fm_bwd_col");
+            let name = if m.win > 0 { a = a.dim(m.win); k.2[2] } else { k.1[2] };
+            gpu.launch_module_kernel(MFMA, name, (m.n * m.kv / k.3[2]) as u32, 64, 0, &mut a).expect("fm_bwd_col");
         }
     }
 
@@ -943,13 +1022,17 @@ impl BrasaModel {
         let null = GpuPtr::null();
         let x_in = tp(&s.block_in[i]);
         let tmp = tp(&s.tmp);
-        if replay && m.prec != Precision::F32 {
+        let enter = self.config.arch.enter(i, self.blocks.len());
+        let stored = replay || matches!(enter, Enter::Down(_));
+        if stored && m.prec != Precision::F32 {
             // The stored block input is F32.
             Self::add_norm(m, null, x_in, true, null, tp(&l.n1), wp(&n1.weight), tp(&l.rstd1), n1.eps, gpu);
-        } else if replay {
+        } else if stored {
             Self::add_norm(m, x_in, null, true, null, tp(&l.n1), wp(&n1.weight), tp(&l.rstd1), n1.eps, gpu);
         } else {
-            let (res, rows) = if i > 0 {
+            let (res, rows) = if let Enter::Up(l) = enter {
+                (self.scale_means(l), true)
+            } else if i > 0 {
                 (tp(&self.lb(i - 1).resid), true)
             } else {
                 // 16-bit modes: the table output and the front bias arrive as one F32 residual.
@@ -986,13 +1069,15 @@ impl BrasaModel {
                     .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&l.lse).0)
                     .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
                 let k = FLASH_KERNELS.iter().find(|k| k.0 == m.dh).unwrap();
-                gpu.launch_module_kernel(FLASH, k.1, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                let name = if m.win > 0 { a = a.dim(m.win); k.2[0] } else { k.1[0] };
+                gpu.launch_module_kernel(FLASH, name, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
                     .expect("flash_train_fwd");
                 if m.prec != Precision::F32 {
                     Self::narrow(m, tp(&l.attn), tp(&l.attn_h), m.n * m.d, gpu);
                 }
             }
-            gemm_plan::fwd(gpu, m.prec, Self::op(m, &l.attn, &l.attn_h), self.mat(m.prec, &at.out_proj.weight), tmp, m.n, m.d, m.d, m.parts[OUT].fwd);
+            gemm_plan::fwd(gpu, m.prec, Self::op(m, &l.attn, &l.attn_h), self.attention_out(m.prec, i), tmp, m.n, m.d, m.d, m.parts[OUT].fwd);
+            self.parallel_forward(i, m, tp(&l.n1), gpu);
         } }
         Self::add_norm(m, tmp, x_in, true, tp(&l.resid), tp(&l.n2), wp(&n2.weight), tp(&l.rstd2), n2.eps, gpu);
         let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("batched step needs SwiGLU") };
@@ -1013,14 +1098,15 @@ impl BrasaModel {
     /// and the step record. Otherwise (held-out evaluation) the sample mean
     /// losses are added to the evaluation accumulator and nothing is recorded.
     fn forward_impl(&mut self, io: &BatchInput, stress: &StressArgs, training: bool, gpu: &mut GpuContext) {
-        let m = self.dims(io.batch, io.seq_len, gpu);
+        let m = self.all_dims(io.batch, io.seq_len, gpu);
         self.last_batch = Some(*io);
         self.last_weighted = stress.weighted();
-        self.prepare_front(&m, training, gpu);
+        self.prepare_front(&m[0], training, gpu);
         self.forward_body(&m, io, stress, training, gpu);
     }
 
-    fn forward_body(&self, m: &Dims, io: &BatchInput, stress: &StressArgs, training: bool, gpu: &mut GpuContext) {
+    fn forward_body(&self, dims: &[Dims; LEVELS], io: &BatchInput, stress: &StressArgs, training: bool, gpu: &mut GpuContext) {
+        let m = &dims[0];
         let s = self.bs();
         let null = GpuPtr::null();
         let ctl = if training { s.ctl } else { null };
@@ -1037,7 +1123,12 @@ impl BrasaModel {
             mem.add_to_front(m.n, tp(&s.tmp), tp(&s.beff), gpu);
         }
         for i in 0..self.blocks.len() {
-            self.block_forward(i, m, false, gpu);
+            match self.config.arch.enter(i, self.blocks.len()) {
+                Enter::Same => {}
+                Enter::Up(l) => self.scale_up(l, &dims[l], &dims[l + 1], io.seq_len, tp(&self.lb(i - 1).resid), ctl, side, gpu),
+                Enter::Down(l) => self.scale_down(l, &dims[l], &dims[l + 1], io.seq_len, tp(&self.lb(i - 1).resid), tp(&s.block_in[i]), ctl, side, gpu),
+            }
+            self.block_forward(i, &dims[self.level(i)], false, gpu);
         }
         let last = self.lb(self.blocks.len() - 1);
         Self::add_norm(m, tp(&s.tmp), tp(&last.resid), true, tp(&s.x_final), tp(&s.n_final),
@@ -1099,7 +1190,7 @@ impl BrasaModel {
             let b = batch.min(n_windows - k);
             let at = |p: GpuPtr| GpuPtr((p.0 as usize + k * stride) as *mut c_void);
             let io = BatchInput { input: at(input), target: at(target), stride, batch: b, seq_len };
-            let m = self.dims(b, seq_len, gpu);
+            let m = self.all_dims(b, seq_len, gpu);
             self.forward_body(&m, &io, &StressArgs::OFF, false, gpu);
             k += b;
         }
@@ -1109,9 +1200,9 @@ impl BrasaModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn norm_backward(m: &Dims, dy: GpuPtr, x: GpuPtr, g: GpuPtr, rstd: GpuPtr, dx: GpuPtr, part: GpuPtr,
+    pub(crate) fn norm_backward(m: &Dims, dy: GpuPtr, x: GpuPtr, g: GpuPtr, rstd: GpuPtr, dx: GpuPtr, part: GpuPtr,
                      part_dx: GpuPtr, dx_h: GpuPtr, acc: bool, gpu: &mut GpuContext) {
-        let (chunk, nb) = norm_chunks(m.n);
+        let (chunk, nb) = (m.chunk, m.nb);
         let mut a = Args::new()
             .ptr(dy.0).ptr(x.0).ptr(g.0).ptr(rstd.0).ptr(dx.0).ptr(part.0).ptr(part_dx.0).ptr(dx_h.0)
             .dim(m.n).dim(m.d).dim(chunk).i32(acc as i32);
@@ -1130,13 +1221,17 @@ impl BrasaModel {
     pub fn backward_batch(&mut self, accumulate: bool, gpu: &mut GpuContext) {
         let io = self.last_batch.expect("backward_batch before forward_batch");
         assert!(!accumulate || self.arch.is_none(), "gradient accumulation is not supported with architecture pieces");
-        let m = self.dims(io.batch, io.seq_len, gpu);
+        let dims = self.all_dims(io.batch, io.seq_len, gpu);
+        let m = dims[0];
         let s = self.bs();
         let beta = if accumulate { 1.0 } else { 0.0 };
         let v = BrasaConfig::VOCAB_SIZE;
         let nl = self.blocks.len();
-        let (_, nb) = norm_chunks(m.n);
-        let seg = |k: usize| off(tp(&s.part), k * nb * m.d);
+        let nb = m.nb;
+        let d = m.d;
+        let segs = 2 * nl + 2 + 2 * self.config.arch.coarse;
+        let seg = |k: usize| off(tp(&s.part), k * nb * d);
+        let side = self.arch.as_ref().map_or(GpuPtr::null(), |a| a.side_of(&io, true));
         let null = GpuPtr::null();
         let (dx, dn) = (tp(&s.dx), tp(&s.dn));
         let half = m.prec != Precision::F32;
@@ -1159,6 +1254,8 @@ impl BrasaModel {
 
         // ── Blocks, last to first ───────────────────────────────────
         for i in (0..nl).rev() {
+            let m = dims[self.level(i)];
+            let (dx, dxp, dxh) = self.level_dx(m.level, m.prec);
             if s.recompute {
                 self.block_forward(i, &m, true, gpu);
             }
@@ -1180,6 +1277,7 @@ impl BrasaModel {
             Self::norm_backward(&m, dn, tp(&l.resid), wp(&n2.weight), tp(&l.rstd2), dx, seg(2 * i + 1), null, dxh, true, gpu);
 
             let at = &blk.attention;
+            self.parallel_backward(i, &m, tp(&l.n1), dxp, gpu);
             let fk = FLASH_KERNELS.iter().find(|k| k.0 == m.dh).unwrap();
             if self.config.is_liquid(i) {
                 self.liquid_backward(i, &m, beta, gpu);
@@ -1187,7 +1285,7 @@ impl BrasaModel {
                 let (o, b) = s.dw_target(&m, 4 * i + 3, gp(&at.out_proj.weight), beta);
                 gemm_plan::dw(gpu, m.prec, dxp, Self::op(&m, &l.attn, &l.attn_h), o, m.n, m.d, m.d, m.parts[OUT].dw, b);
                 // 16-bit modes: through `dn`, which is free here, to the F32 input of the attention kernels.
-                gemm_plan::dx(gpu, m.prec, dxp, self.mat(m.prec, &at.out_proj.weight), if half { dn } else { tp(&s.d_attn) },
+                gemm_plan::dx(gpu, m.prec, dxp, self.attention_out(m.prec, i), if half { dn } else { tp(&s.d_attn) },
                     m.n, m.d, m.d, m.parts[OUT].dx);
                 if let Some(k) = m.mfma {
                     self.mfma_backward(&m, k, l, gpu);
@@ -1201,13 +1299,15 @@ impl BrasaModel {
                         .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0)
                         .ptr(tp(&s.rdot).0).ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
                         .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-                    gpu.launch_module_kernel(FLASH, fk.2, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                    let name = if m.win > 0 { a = a.dim(m.win); fk.2[1] } else { fk.1[1] };
+                    gpu.launch_module_kernel(FLASH, name, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
                         .expect("flash_train_bwd_row");
                     let mut a = Args::new()
                         .ptr(tp(&l.qkv).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0)
                         .ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
                         .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-                    gpu.launch_module_kernel(FLASH, fk.3, (m.b * m.kv * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                    let name = if m.win > 0 { a = a.dim(m.win); fk.2[2] } else { fk.1[2] };
+                    gpu.launch_module_kernel(FLASH, name, (m.b * m.kv * m.tiles) as u32, m.wave as u32, 0, &mut a)
                         .expect("flash_train_bwd_col");
                     if half {
                         Self::narrow(&m, tp(&s.d_qkv), tp(&s.qkv_h), m.n * m.ld, gpu);
@@ -1218,8 +1318,14 @@ impl BrasaModel {
                 gemm_plan::dw(gpu, m.prec, d_qkv, tp(&l.n1), o, m.n, m.ld, m.d, m.parts[QKV].dw, b);
                 gemm_plan::dx(gpu, m.prec, d_qkv, self.mat(m.prec, &at.q_proj.weight), dn, m.n, m.ld, m.d, m.parts[QKV].dx);
             } }
-            let part_dx = if i == 0 { seg(2 * nl + 1) } else { null };
+            self.parallel_join(i, &m, gpu);
+            let part_dx = if i == 0 { seg(segs - 1) } else { null };
             Self::norm_backward(&m, dn, tp(&s.block_in[i]), wp(&n1.weight), tp(&l.rstd1), dx, seg(2 * i), part_dx, dxh, true, gpu);
+            match self.config.arch.enter(i, nl) {
+                Enter::Same => {}
+                Enter::Down(l) => self.scale_down_backward(l, &dims[l], &dims[l + 1], io.seq_len, seg(2 * nl + 2 + 2 * l), side, gpu),
+                Enter::Up(l) => self.scale_up_backward(l, &dims[l], &dims[l + 1], io.seq_len, seg(2 * nl + 1 + 2 * l), side, gpu),
+            }
         }
 
         if let Some((mem, t)) = self.memory.as_ref().and_then(|m| m.tables.as_ref().map(|t| (m, t))) {
@@ -1243,7 +1349,7 @@ impl BrasaModel {
             gemm_plan::dw(gpu, m.prec, dxp, tp(&s.unfold), o, m.n, m.d, lc, m.parts[FRONT].dw, 0.0);
             // The unfolded input is no longer needed: its buffer takes dU.
             gemm_plan::dx(gpu, m.prec, dxp, Self::op(&m, &s.folded, &s.folded_h), tp(&s.unfold), m.n, m.d, lc, m.parts[FRONT].dx);
-            let max_seq = e.pos_embed.shape()[0];
+            let max_seq = if e.use_pos { e.pos_embed.shape()[0] } else { 0 };
             let mut a = Args::new()
                 .ptr(tp(&s.unfold).0).ptr(dn.0).ptr(gp(&e.pos_embed).0).ptr(tp(&s.d_logits).0)
                 .ptr(io.input.0).ptr(s.ctl.0)
@@ -1260,11 +1366,11 @@ impl BrasaModel {
                 gpu.launch_module_kernel(BATCH, kernel!(m.prec, "bb_sum_parts"), s.sum_chunks as u32, BLOCK as u32, 0, &mut a)
                     .expect("bb_sum_parts_f32");
             }
+            self.unfold_gain_gradients(gpu);
             gpu.gemm_f32(wp(&self.conv.gate.weight), tp(&s.d_folded), tp(&s.d_wall), 3 * m.d, lc, m.d, 1.0, 0.0, true, false)
                 .expect("conv dW");
             gpu.gemm_f32(tp(&s.d_folded), tp(&s.wall), gp(&self.conv.gate.weight), m.d, 3 * m.d, lc, 1.0, beta, false, true)
                 .expect("gate dW");
-            let segs = 2 * nl + 2;
             let mut a = Args::new().ptr(tp(&s.part).0).ptr(s.seg_dst.0).dim(segs).dim(nb).dim(m.d).i32(acc);
             gpu.launch_module_kernel(BATCH, "bb_partial_reduce_f32", (segs * m.d).div_ceil(BLOCK / m.wave) as u32, BLOCK as u32, 0, &mut a)
                 .expect("bb_partial_reduce_f32");
@@ -1342,8 +1448,8 @@ impl BrasaModel {
     /// (read them with [`sample_losses`](Self::sample_losses)).
     pub fn forward_eval(&mut self, io: &BatchInput, gpu: &mut GpuContext) {
         self.ensure_batch(io.batch, io.seq_len, 1, gpu);
-        let m = self.dims(io.batch, io.seq_len, gpu);
-        self.prepare_front(&m, false, gpu);
+        let m = self.all_dims(io.batch, io.seq_len, gpu);
+        self.prepare_front(&m[0], false, gpu);
         self.forward_body(&m, io, &StressArgs::OFF, false, gpu);
     }
 
@@ -1369,14 +1475,14 @@ impl BrasaModel {
     /// of one forward-only batch (evaluation tools: device-to-host copies).
     pub fn eval_rows(&mut self, io: &BatchInput, rows: &mut [f32], last_logits: Option<&mut [f32]>, gpu: &mut GpuContext) {
         self.ensure_batch(io.batch, io.seq_len, 1, gpu);
-        let m = self.dims(io.batch, io.seq_len, gpu);
-        self.prepare_front(&m, false, gpu);
+        let m = self.all_dims(io.batch, io.seq_len, gpu);
+        self.prepare_front(&m[0], false, gpu);
         self.forward_body(&m, io, &StressArgs::OFF, false, gpu);
         let s = self.bs();
         unsafe {
-            gpu.copy_d2h(tp(&s.loss_rows), &mut rows[..m.n]).expect("D2H loss rows");
+            gpu.copy_d2h(tp(&s.loss_rows), &mut rows[..m[0].n]).expect("D2H loss rows");
         }
-        if let Some(l) = last_logits { self.logits_row(m.n - 1, l, gpu); }
+        if let Some(l) = last_logits { self.logits_row(m[0].n - 1, l, gpu); }
     }
 
     /// Per-sample loss sums of the last batch (diagnostics: one D2H).

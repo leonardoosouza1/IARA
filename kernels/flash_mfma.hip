@@ -92,7 +92,7 @@ FM_INLINE void fm_each(F&& f) {
 
 // ---- Forward: O = softmax(scale Q K^T) V, lse = log sum exp ----
 // Grid: B * H * T / (16 NA) blocks of 64 threads.
-template <int DH, int NA>
+template <int DH, int NA, bool LOC>
 struct FmFwd {
     static constexpr int CT = DH / 16;
     v4i16 q[NA][CT];
@@ -142,7 +142,7 @@ struct FmFwd {
     }
 
     FM_INLINE void run(const short* __restrict__ XR, const short* __restrict__ XT, float* __restrict__ O,
-                       short* __restrict__ Oh, float* __restrict__ lse, int B, int T, int H, int KV, float scale) {
+                       short* __restrict__ Oh, float* __restrict__ lse, int B, int T, int H, int KV, float scale, int win) {
         const int p = threadIdx.x & 15, g = threadIdx.x >> 4;
         const int nt = T / (16 * NA), ld = (H + 2 * KV) * DH;
         int bh, rank;
@@ -160,12 +160,13 @@ struct FmFwd {
             }
         }
         const float sc = scale * FM_LOG2E;
-        const short* kr = XR + base * ld + (H + hk) * DH + lane_row;
-        const short* vt = XT + (base * ld + (size_t)(H + KV + hk) * DH * 4) + lane_col;
+        const int js = LOC ? max(0, i0 + 16 * NA - win) : 0;             // as ft_first
+        const short* kr = XR + (base + js) * ld + (H + hk) * DH + lane_row;
+        const short* vt = XT + ((base + js) * ld + (size_t)(H + KV + hk) * DH * 4) + lane_col;
         const size_t dk = (size_t)16 * ld;
-        int j0 = 0;
-        for (; j0 < i0; j0 += 16, kr += dk, vt += dk) step<-1>(kr, vt, ld, sc, j0 == 0);
-        fm_each<NA>([&](auto i) { step<i.value>(kr + i.value * dk, vt + i.value * dk, ld, sc, j0 == 0 && i.value == 0); });
+        int j0 = js;
+        for (; j0 < i0; j0 += 16, kr += dk, vt += dk) step<-1>(kr, vt, ld, sc, j0 == js);
+        fm_each<NA>([&](auto i) { step<i.value>(kr + i.value * dk, vt + i.value * dk, ld, sc, j0 == js && i.value == 0); });
         FM_FOR(a, NA) {
             const float sum = fm_sum4(l[a]), inv = 1.f / sum;
             const size_t row = base + i0 + 16 * a + p;
@@ -182,7 +183,7 @@ struct FmFwd {
 
 // ---- Backward, row owner: dQ (rotated back, bf16) and rdot ----
 // Grid: B * H * T / (16 NA) blocks of 64 threads.
-template <int DH, int NA>
+template <int DH, int NA, bool LOC>
 struct FmRow {
     static constexpr int CT = DH / 16;
     v4i16 q[NA][CT], gr[NA][CT];
@@ -222,7 +223,7 @@ struct FmRow {
     FM_INLINE void run(const short* __restrict__ XR, const short* __restrict__ XT, const float* __restrict__ O,
                        const short* __restrict__ G, const float* __restrict__ lse, float* __restrict__ rdot,
                        short* __restrict__ dX, const float* __restrict__ rcos, const float* __restrict__ rsin,
-                       int B, int T, int H, int KV, float scale) {
+                       int B, int T, int H, int KV, float scale, int win) {
         const int p = threadIdx.x & 15, g = threadIdx.x >> 4;
         const int nt = T / (16 * NA), ld = (H + 2 * KV) * DH;
         int bh, rank;
@@ -246,10 +247,11 @@ struct FmRow {
             ls[a] = lse[(size_t)bh * T + i0 + 16 * a + p] * FM_LOG2E;
         }
         const float sc = scale * FM_LOG2E;
-        const short* kr = XR + base * ld + (H + hk) * DH + lane_row;
-        const short* kt = XT + (base * ld + (size_t)(H + hk) * DH * 4) + ((size_t)g * ld + p) * 4;
+        const int js = LOC ? max(0, i0 + 16 * NA - win) : 0;
+        const short* kr = XR + (base + js) * ld + (H + hk) * DH + lane_row;
+        const short* kt = XT + ((base + js) * ld + (size_t)(H + hk) * DH * 4) + ((size_t)g * ld + p) * 4;
         const size_t dk = (size_t)16 * ld;
-        for (int j0 = 0; j0 < i0; j0 += 16, kr += dk, kt += dk) step<-1>(kr, kt, KV, sc);
+        for (int j0 = js; j0 < i0; j0 += 16, kr += dk, kt += dk) step<-1>(kr, kt, KV, sc);
         fm_each<NA>([&](auto i) { step<i.value>(kr + i.value * dk, kt + i.value * dk, KV, sc); });
         FM_FOR(a, NA) {
             const int t = i0 + 16 * a + p;
@@ -263,7 +265,7 @@ struct FmRow {
 
 // ---- Backward, column owner: dK (rotated back) and dV, bf16, reduced to KV heads ----
 // Needs rdot from the row kernel. Grid: B * KV * T / (16 NA) blocks of 64 threads.
-template <int DH, int NA>
+template <int DH, int NA, bool LOC>
 struct FmCol {
     static constexpr int CT = DH / 16;
     v4i16 k[NA][CT], v[NA][CT];
@@ -309,13 +311,14 @@ struct FmCol {
     FM_INLINE void run(const short* __restrict__ XR, const short* __restrict__ XT, const short* __restrict__ G,
                        const short* __restrict__ GT, const float* __restrict__ lse, const float* __restrict__ rdot,
                        short* __restrict__ dX, const float* __restrict__ rcos, const float* __restrict__ rsin,
-                       int B, int T, int H, int KV, float scale) {
+                       int B, int T, int H, int KV, float scale, int win) {
         const int p = threadIdx.x & 15, g = threadIdx.x >> 4;
         const int nt = T / (16 * NA), ld = (H + 2 * KV) * DH, lg = H * DH;
         int bk, tile;
         fm_order(blockIdx.x, B, KV, nt, bk, tile);
         const int b = bk / KV, hk = bk % KV, rep = H / KV;
         const int j0 = tile * 16 * NA;
+        const int iend = LOC ? min(T, j0 + win) : T;
         const size_t base = (size_t)b * T;
         FM_FOR(a, NA) FM_FOR(c, CT) {
             const short* kp = XR + (base + j0 + 16 * a + p) * ld + (H + hk) * DH + 16 * c + 4 * g;
@@ -336,7 +339,7 @@ struct FmCol {
             const size_t dq = (size_t)16 * ld, dg = (size_t)16 * lg;
 #define FM_NEXT qr += dq, qt += dq, gr += dg, gt += dg, lh += 16, rh += 16
             fm_each<NA>([&](auto i) { step<i.value>(qr, qt, gr, gt, lh, rh, sc); FM_NEXT; });
-            for (int i0 = j0 + 16 * NA; i0 < T; i0 += 16) { step<NA>(qr, qt, gr, gt, lh, rh, sc); FM_NEXT; }
+            for (int i0 = j0 + 16 * NA; i0 < iend; i0 += 16) { step<NA>(qr, qt, gr, gt, lh, rh, sc); FM_NEXT; }
         }
         FM_FOR(a, NA) {
             const int t = j0 + 16 * a + p;
@@ -393,23 +396,42 @@ void fm_pack_rows(const short* __restrict__ A, v4i16* __restrict__ Y, int N, int
     }
 }
 
-#define FM_INSTANTIATE(DH, NF, NR, NC)                                                          \
-extern "C" __global__ __launch_bounds__(64)                                                     \
-void fm_fwd_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, float* __restrict__ O, \
-    short* __restrict__ Oh, float* __restrict__ lse, int B, int T, int H, int KV, float scale) { \
-    FmFwd<DH, NF> w; w.run(XR, XT, O, Oh, lse, B, T, H, KV, scale);                             \
-}                                                                                               \
-extern "C" __global__ __launch_bounds__(64)                                                     \
-void fm_bwd_row_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, const float* __restrict__ O, \
-    const short* __restrict__ G, const float* __restrict__ lse, float* __restrict__ rdot, short* __restrict__ dX, \
-    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale) { \
-    FmRow<DH, NR> w; w.run(XR, XT, O, G, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale);        \
-}                                                                                               \
-extern "C" __global__ __launch_bounds__(64)                                                     \
-void fm_bwd_col_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, const short* __restrict__ G, \
-    const short* __restrict__ GT, const float* __restrict__ lse, const float* __restrict__ rdot, short* __restrict__ dX, \
-    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale) { \
-    FmCol<DH, NC> w; w.run(XR, XT, G, GT, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale);       \
+#define FM_INSTANTIATE(DH, NF, NR, NC)                                                              \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_fwd_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, float* __restrict__ O,\
+    short* __restrict__ Oh, float* __restrict__ lse, int B, int T, int H, int KV, float scale) {    \
+    FmFwd<DH, NF, false> w; w.run(XR, XT, O, Oh, lse, B, T, H, KV, scale, 0);                       \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_bwd_row_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, const float* __restrict__ O,\
+    const short* __restrict__ G, const float* __restrict__ lse, float* __restrict__ rdot, short* __restrict__ dX,\
+    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale) {\
+    FmRow<DH, NR, false> w; w.run(XR, XT, O, G, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, 0);  \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_bwd_col_dh##DH(const short* __restrict__ XR, const short* __restrict__ XT, const short* __restrict__ G,\
+    const short* __restrict__ GT, const float* __restrict__ lse, const float* __restrict__ rdot, short* __restrict__ dX,\
+    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale) {\
+    FmCol<DH, NC, false> w; w.run(XR, XT, G, GT, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, 0); \
+}
+
+#define FM_INSTANTIATE_LOCAL(DH, NF, NR, NC)                                                        \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_fwd_dh##DH##_local(const short* __restrict__ XR, const short* __restrict__ XT, float* __restrict__ O,\
+    short* __restrict__ Oh, float* __restrict__ lse, int B, int T, int H, int KV, float scale, int win) {\
+    FmFwd<DH, NF, true> w; w.run(XR, XT, O, Oh, lse, B, T, H, KV, scale, win);                      \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_bwd_row_dh##DH##_local(const short* __restrict__ XR, const short* __restrict__ XT, const float* __restrict__ O,\
+    const short* __restrict__ G, const float* __restrict__ lse, float* __restrict__ rdot, short* __restrict__ dX,\
+    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale, int win) {\
+    FmRow<DH, NR, true> w; w.run(XR, XT, O, G, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win); \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(64)                                                         \
+void fm_bwd_col_dh##DH##_local(const short* __restrict__ XR, const short* __restrict__ XT, const short* __restrict__ G,\
+    const short* __restrict__ GT, const float* __restrict__ lse, const float* __restrict__ rdot, short* __restrict__ dX,\
+    const float* __restrict__ rcos, const float* __restrict__ rsin, int B, int T, int H, int KV, float scale, int win) {\
+    FmCol<DH, NC, true> w; w.run(XR, XT, G, GT, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win);\
 }
 
 // Positions per wave / 16, per kernel. More positions share each load of the walked
@@ -417,6 +439,8 @@ void fm_bwd_col_dh##DH(const short* __restrict__ XR, const short* __restrict__ X
 // per SIMD unit then has registers.
 FM_INSTANTIATE(32, 4, 4, 4)
 FM_INSTANTIATE(64, 4, 4, 4)
+FM_INSTANTIATE_LOCAL(32, 4, 4, 4)
+FM_INSTANTIATE_LOCAL(64, 4, 4, 4)
 
 #else
 // No matrix cores with bf16 operands: flash_train.hip is used.
