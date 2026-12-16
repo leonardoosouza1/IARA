@@ -1,0 +1,128 @@
+# Benchmarks
+
+Status: **in progress**, started 2026-12-16. Rows marked *pending* are not results.
+Every number below was read from a run log unless the row says "reported", which means
+it was measured by the same team but not yet re-read from the log by a second person.
+
+## The two cards
+
+| | Radeon RX 6750 XT | Instinct MI300X |
+|---|---|---|
+| Kind | consumer, RDNA2 (gfx1031) | datacenter, CDNA3 (gfx942) |
+| Compute units | 40 | 304 |
+| Memory | 12 GB | 192 GB |
+| Memory bandwidth | about 0.42 TB/s | about 5.3 TB/s (vendor figure) |
+| Power limit in these runs | 188 W | 750 W |
+| ROCm | 7.2.1 | 7.2.4 |
+| Matrix format used for training | fp16 (bf16 is emulated) | bf16 (matrix cores) |
+
+The same source builds for both. The first 50 training steps in F32 print the same
+losses on both cards (5.7705, 4.7302, 3.3763, 2.6417 at steps 5, 10, 20, 50).
+
+## Training speed
+
+BRASA, a byte-level transformer. Bytes of text per second.
+
+### 9.4 M parameters
+
+| Card | Version | Batch | Format | Bytes/s |
+|---|---|---|---|---|
+| RX 6750 XT | first trainer, one sample at a time | 8 | F32 | 1,632 |
+| RX 6750 XT | whole batch per kernel | 8 | F32 | 88,700 |
+| RX 6750 XT | split matrix products, fused kernels | 8 | F32 | 113,400 |
+| RX 6750 XT | mixed precision | 8 | fp16 | 163,200 |
+| RX 6750 XT | mixed precision | 32 | fp16 | 176,500 (reported) |
+| MI300X | same code | 8 | bf16 | 189,800 |
+| MI300X | same code | 64 | bf16 | 1,056,000 |
+| MI300X | same code | 256 | bf16 | 1,176,000 (hipBLASLt) |
+| MI300X | attention on the matrix cores | 64 | bf16 | 2,220,000 (reported, *checks pending*) |
+
+Why each step helped:
+
+- **Whole batch per kernel (54x).** The first trainer sent one text at a time, and its
+  attention gave each GPU thread a long serial loop. The card showed 99 % use and drew 70 W
+  while doing about 2 % of the work it can do (our estimate).
+- **Mixed precision (1.44x).** Matrix products run in 16 bits; sums, norms, the loss and the
+  master weights stay in 32 bits. Held-out loss after 640 steps is unchanged on three seeds
+  (largest gap 0.00005 bits per byte).
+- **A bigger card needs a bigger batch.** At batch 8 the MI300X is barely faster than the
+  consumer card; at batch 64 it is about 6 times faster than that card's best.
+- **Matrix cores.** On the MI300X, attention was 59 % of the time because it did not use them.
+
+### 118 M parameters
+
+| Card | Batch | Format | Bytes/s |
+|---|---|---|---|
+| MI300X | 64 | bf16 | 149,100 |
+| MI300X, attention on the matrix cores | 64 | bf16 | 164,000 (reported, *checks pending*) |
+
+## What the model learns
+
+Held-out loss in bits per byte (bpb), lower is better. `bzip2 -9` reaches 2.40 on the same file.
+
+### More text, same model (9.4 M parameters, seed 1)
+
+| Text | Card | Time | Held-out bpb |
+|---|---|---|---|
+| 52 MB | RX 6750 XT | about 8 min | 1.890 |
+| 953 MB | MI300X | 15 min | **1.532** |
+
+Batch size (8 against 64) and number of steps also differ between the two rows.
+
+### Better architecture, same text (52 MB, three seeds, each arm at its best learning rate)
+
+| Model | Parameters | Seed 1 | Seed 2 | Seed 3 | Mean gain |
+|---|---|---|---|---|---|
+| Baseline transformer | 9.4 M | 1.890 | 1.898 | 1.884 | |
+| Same size increase in the MLP | 12.6 M | 1.881 | 1.891 | *pending* | |
+| Liquid layers + word-address dictionary | 12.6 M | **1.841** | **1.858** | **1.842** | 0.044 |
+
+On a second held-out file of 4 MB, scored by an independent reviewer, the mean gain is 0.057, in 16 of 16 pieces for every seed.
+At seed 1, liquid layers alone give 0.038 with exactly the baseline's parameter count, so they
+carry most of the gain. The dictionary also keeps a 403 MB table of counts.
+
+*Liquid layers* replace attention in half of the blocks with a gated running summary, a close
+relative of published hybrid models (Griffin, Jamba). The *dictionary* looks up what usually
+follows an address made of the previous words, a relative of hashed n-gram embeddings.
+
+### Does the gain survive more text?
+
+*Pending.* The gap shrinks during training (about 0.20 at step 1,000, 0.044 at the end), so
+52 MB cannot answer this. Runs on 953 MB are in progress on the MI300X.
+
+### Larger model
+
+*Pending.* A model of about 118 M parameters on roughly 10 GB of text.
+
+## Inference
+
+Qwen3-4B, Q4_K_M, same GGUF file, RX 6750 XT, five alternating rounds. llama.cpp build 8746 with
+flash attention on. Conditions in [INFERENCE.md](INFERENCE.md).
+
+| Tokens/s | llama.cpp | IARA | Ratio |
+|---|---|---|---|
+| Generate 100 tokens | 91.3 | **137.7** | 1.51x |
+| Read 512 tokens | 1,497 | **1,975** | 1.32x |
+| Read 2,048 tokens | 1,455 | **1,613** | 1.11x |
+
+One model and one card. MI300X speeds are *pending*; its output matches the RX 6750 XT on the
+seven reference prompts (reported).
+
+## Mistakes worth knowing
+
+- The first comparison of architectures reported a gain of 0.107 bpb. The baseline's learning rate
+  had never been tuned. At its best rate, 16 times higher, the gain became 0.044. Seeds and extra
+  held-out files do not catch this; an independent reviewer did.
+- A monitor at 200 Hz pinned the consumer card's memory clock and halved inference speed.
+- Weighting the loss by "surprise" (per window, per byte, proportional) did not help; these runs used the
+  untuned learning rate and have not been repeated.
+
+## Reproduce
+
+Data: the public Portuguese corpus `Polygl0t/gigaverbo-v2`, subset `edu_high`. The exact flags of
+each run are in the first lines of its log.
+
+```bash
+iara brasa train --preset medium --data TEXT --val-data HELDOUT --batch-size 64 \
+  --precision bf16 --lr 4.8e-3 --epochs 1 --gemm-plan plan.txt --output OUT
+```
