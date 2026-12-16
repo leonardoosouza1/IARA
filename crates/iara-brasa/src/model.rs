@@ -455,6 +455,8 @@ pub struct BrasaModel {
     pub(crate) arena: crate::batched::ParamArena,
     /// Buffers of the whole-batch step (allocated by `ensure_batch`).
     pub(crate) batch: Option<crate::batched::BatchState>,
+    /// Format of the matrix products of the whole-batch step (set before `ensure_batch`).
+    pub precision: crate::precision::Precision,
     /// Parts per matrix product of the whole-batch step (set before `ensure_batch`).
     pub gemm_plan: crate::gemm_plan::GemmPlan,
     /// Input of the last whole-batch forward (read by its backward).
@@ -580,6 +582,7 @@ impl BrasaModel {
             arena,
             batch: None,
             last_batch: None,
+            precision: Default::default(),
             gemm_plan: crate::gemm_plan::GemmPlan::built_in(),
             embed,
             conv,

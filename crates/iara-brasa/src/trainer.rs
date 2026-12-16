@@ -16,6 +16,7 @@ use crate::batched::{BatchInput, StepCtl, STATE_WORDS};
 use crate::config::BrasaConfig;
 use crate::data::ByteDataset;
 use crate::model::BrasaModel;
+use crate::precision::Precision;
 
 // ── Training config ──────────────────────────────────────────────────────
 
@@ -53,6 +54,11 @@ pub struct BrasaTrainConfig {
     /// GEMM plan file (see `gemm_plan.rs`): read if it exists, tuned and
     /// written otherwise. `None` = the built-in table.
     pub gemm_plan: Option<PathBuf>,
+    /// Format of the matrix products (see `precision.rs`).
+    pub precision: crate::precision::Precision,
+    /// Record the launches of a step once and replay them with one call per
+    /// step (same results; `false` = launch every kernel on every step).
+    pub recorded_step: bool,
     /// Seed for weight init and every PRNG of the run (default 42).
     pub seed: u64,
     /// Stop after this many optimizer steps (None = full epochs). The cosine
@@ -122,6 +128,8 @@ impl BrasaTrainConfig {
             grad_accum_steps: 1,
             profile: false,
             gemm_plan: None,
+            precision: Default::default(),
+            recorded_step: true,
             seed: 42,
             max_steps: None,
             val_path: None,
@@ -265,6 +273,11 @@ pub struct BrasaTrainer {
     interval_signal: f64,
     interval_wsum: f64,
     last_s2_ema: f32,
+    /// 16-bit runs: loss scale of the last step, steps skipped after an overflow
+    /// (total, and at the previous log line).
+    last_loss_scale: f32,
+    overflow_skips: u64,
+    overflow_skips_logged: u64,
     /// Pre-clip gradient norm of the last step that trained.
     last_grad_norm: f32,
     /// G5 stop test state (if enabled).
@@ -306,6 +319,15 @@ struct Corpus<'a> {
     /// First window in the device buffer and how many are loaded.
     first: usize,
     loaded: usize,
+}
+
+/// A recorded training step and the conditions it was recorded under. Buffers
+/// and batch size are frozen in the recording, so any change needs a new one.
+struct StepRecorder {
+    enabled: bool,
+    /// Batch size and buffer generation of the last normally launched step.
+    launched: Option<(usize, u64)>,
+    recorded: Option<((usize, u64), iara_hip::RecordedStep)>,
 }
 
 impl<'a> Corpus<'a> {
@@ -391,6 +413,9 @@ impl BrasaTrainer {
             interval_signal: 0.0,
             interval_wsum: 0.0,
             last_s2_ema: f32::NAN,
+            last_loss_scale: 1.0,
+            overflow_skips: 0,
+            overflow_skips_logged: 0,
             last_grad_norm: f32::NAN,
             ric_stop: None,
             config,
@@ -818,8 +843,17 @@ impl BrasaTrainer {
     /// window the host only queues launches. Garimpo runs use windows of one
     /// step (the scheduler needs the loss of every step).
     pub fn train(&mut self, gpu: &mut GpuContext) -> Result<BrasaMetrics, String> {
+        let prec = self.config.precision;
+        if prec != Precision::F32 && self.config.garimpo_enabled {
+            return Err("--garimpo needs --precision f32 (it reads unscaled gradients from memory)".into());
+        }
+        self.model.precision = prec;
         self.ensure_gpu_init(gpu);
         self.prepare_run(gpu)?;
+        if prec != Precision::F32 {
+            println!("  precision: {} matrix products with F32 sums; everything else F32; initial loss scale {}",
+                prec.name(), prec.initial_scale());
+        }
 
         let dataset = ByteDataset::open(&self.config.data_path)
             .map_err(|e| format!("cannot open data: {e}"))?;
@@ -848,22 +882,6 @@ impl BrasaTrainer {
             active_params: n_params,
         };
 
-        // Store every activation when that keeps the card under 80 % of its
-        // VRAM; otherwise keep block inputs only and recompute in the backward.
-        let (free, total) = iara_hip::mem_info().map_err(|e| format!("VRAM query: {e}"))?;
-        let used = total - free;
-        let budget = total / 5 * 4;
-        let stored = self.model.batch_bytes(bsz, seq_len, false);
-        let lean = self.model.batch_bytes(bsz, seq_len, true);
-        let recompute = used + stored > budget;
-        if recompute && used + lean > budget {
-            return Err(format!("batch {bsz} needs {:.1} GB of activations even with recompute; 80 % of VRAM leaves {:.1} GB",
-                lean as f64 / 1e9, budget.saturating_sub(used) as f64 / 1e9));
-        }
-        self.model.set_recompute_blocks(recompute);
-        println!("  activations: {} ({:.2} GB for batch {bsz})",
-            if recompute { "block inputs stored, blocks recomputed in backward" } else { "stored" },
-            (if recompute { lean } else { stored }) as f64 / 1e9);
         // Parts per matrix product: built-in table, or the given file (tuned
         // and written on first use, then only read: same file, same results).
         {
@@ -875,19 +893,41 @@ impl BrasaTrainer {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
                     Err(e) => return Err(format!("cannot read GEMM plan {}: {e}", path.display())),
                 };
-                if !plan.covers(n, &shapes) {
+                if !plan.covers(prec, n, &shapes) {
                     let t = Instant::now();
-                    plan.tune(n, &shapes, gpu)?;
-                    std::fs::write(path, plan.to_text())
+                    plan.tune(prec, n, &shapes, gpu)?;
+                    // Written aside and renamed: a concurrent run never reads half a file.
+                    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+                    std::fs::write(&tmp, plan.to_text()).and_then(|()| std::fs::rename(&tmp, path))
                         .map_err(|e| format!("cannot write GEMM plan {}: {e}", path.display()))?;
                     println!("  gemm plan: tuned for {n} rows in {:.1} s, written to {}", t.elapsed().as_secs_f64(), path.display());
                 }
                 self.model.gemm_plan = plan;
             }
-            let known = shapes.iter().filter(|s| self.model.gemm_plan.get(n, s.0, s.1).is_some()).count();
+            let known = shapes.iter().filter(|s| self.model.gemm_plan.get(prec, n, s.0, s.1).is_some()).count();
             println!("  gemm plan: {known}/{} products planned for {n} rows on {}{}", shapes.len(), iara_kernels::GPU_ARCH,
                 if known < shapes.len() { " (the others run as plain GEMMs; --gemm-plan FILE tunes them once)" } else { "" });
         }
+        // Store every activation when that keeps the card under 80 % of its
+        // VRAM; otherwise keep block inputs only and recompute in the backward.
+        let (free, total) = iara_hip::mem_info().map_err(|e| format!("VRAM query: {e}"))?;
+        let used = total - free;
+        let budget = total / 5 * 4;
+        if !self.model.batch_indexable(bsz, seq_len) {
+            return Err(format!("batch {bsz} x {seq_len} overflows the 32-bit kernel indices; use a smaller --batch-size"));
+        }
+        let parts = self.model.plan_bytes(bsz * seq_len);
+        let stored = self.model.batch_bytes(bsz, seq_len, false).saturating_add(parts);
+        let lean = self.model.batch_bytes(bsz, seq_len, true).saturating_add(parts);
+        let recompute = used + stored > budget;
+        if recompute && used + lean > budget {
+            return Err(format!("batch {bsz} needs {:.1} GB of activations even with recompute; 80 % of VRAM leaves {:.1} GB",
+                lean as f64 / 1e9, budget.saturating_sub(used) as f64 / 1e9));
+        }
+        self.model.set_recompute_blocks(recompute);
+        println!("  activations: {} ({:.2} GB for batch {bsz})",
+            if recompute { "block inputs stored, blocks recomputed in backward" } else { "stored" },
+            (if recompute { lean } else { stored }) as f64 / 1e9);
         // Everything the loop needs is allocated here, once.
         self.model.ensure_batch(bsz, seq_len, MAX_WINDOW, gpu);
         let stress = self.stress_args();
@@ -900,6 +940,13 @@ impl BrasaTrainer {
         let mut ref_tab = vec![0.0f32; if is_s2 { MAX_WINDOW * bsz } else { 0 }];
         let mut host_batch = crate::data::ByteBatch {
             input: Vec::new(), target: Vec::new(), seq_len, batch_size: bsz,
+        };
+
+        // The per-kernel profiler needs separate launches.
+        let mut recorder = StepRecorder {
+            enabled: self.config.recorded_step && !iara_hip::kprof::enabled(),
+            launched: None,
+            recorded: None,
         };
 
         self.interval_start = Instant::now();
@@ -968,7 +1015,7 @@ impl BrasaTrainer {
                 } else {
                     let profiling = self.config.profile && self.global_step < 10;
                     for _ in 0..k {
-                        self.train_step(&io, &stress, profiling, gpu);
+                        self.issue_step(&io, &stress, profiling, &mut recorder, gpu)?;
                     }
                     // ── 4. One read-back for the whole window ───────
                     self.model.read_window(&mut records[..k * STATE_WORDS], gpu);
@@ -1048,9 +1095,51 @@ impl BrasaTrainer {
         }
 
         println!("\ntraining complete: {} steps", self.global_step);
+        if prec != Precision::F32 {
+            println!("{}: {} of {} steps skipped after an overflow, final loss scale {}",
+                prec.name(), self.overflow_skips, self.global_step, self.last_loss_scale);
+        }
         println!("final: {}", last_metrics.log_line());
 
         Ok(last_metrics)
+    }
+
+    /// Issue one step: replay its recording when there is a valid one, else
+    /// launch it. The first step of a batch size always runs normally (it loads
+    /// the kernels and the hipBLAS code); the second is recorded, then replayed.
+    fn issue_step(&mut self, io: &BatchInput, stress: &crate::batched::StressArgs, profiling: bool,
+                  rec: &mut StepRecorder, gpu: &mut GpuContext) -> Result<(), String> {
+        let key = (io.batch, self.model.batch_generation());
+        if !rec.enabled || profiling || rec.launched != Some(key) {
+            self.train_step(io, stress, profiling, gpu);
+            if !profiling { rec.launched = Some(key); }
+            return Ok(());
+        }
+        if rec.recorded.as_ref().is_none_or(|r| r.0 != key) {
+            // SAFETY: the batch buffers, the arena and the corpus outlive the
+            // recorder, and only this thread uses the device.
+            let step = unsafe {
+                gpu.record_step(|g| {
+                    self.train_step(io, stress, false, g);
+                    Ok(())
+                })
+            };
+            match step {
+                Ok((step, ())) => {
+                    println!("  recorded step: {} kernels plus the matrix products, batch {}", step.kernels(), io.batch);
+                    rec.recorded = Some((key, step));
+                }
+                Err(e) => {
+                    println!("  recorded step: not available ({e}); launching every kernel");
+                    rec.enabled = false;
+                    self.train_step(io, stress, false, gpu);
+                    return Ok(());
+                }
+            }
+        }
+        let (_, step) = rec.recorded.as_ref().expect("recorded above");
+        // SAFETY: the key matches, so every recorded pointer is still valid.
+        unsafe { step.replay().map_err(|e| format!("replay of the recorded step: {e}")) }
     }
 
     /// One optimizer step over the whole batch: launches only, no upload, no
@@ -1141,10 +1230,14 @@ impl BrasaTrainer {
             self.interval_wsum += wsum as f64;
             self.last_s2_ema = rec[7];
         }
+        if self.config.precision != Precision::F32 {
+            self.last_loss_scale = rec[13];
+            self.overflow_skips = rec[14] as u64;
+        }
         if rec[11] == 0.0 {
             // Nothing selected: the device skipped the optimizer step.
             self.skipped_steps += 1;
-        } else {
+        } else if rec[12].is_finite() || self.config.precision == Precision::F32 {
             self.last_grad_norm = rec[12];
         }
         if let Some(w) = self.stress_log.as_mut() {
@@ -1167,6 +1260,12 @@ impl BrasaTrainer {
         if self.config.max_grad_norm > 0.0 {
             println!("grad step {} | pre-clip norm {:.4} | max {}",
                 self.global_step, self.last_grad_norm, self.config.max_grad_norm);
+        }
+        if self.config.precision != Precision::F32 {
+            println!("{} step {} | loss_scale {} | overflow_skips {} | overflow_skips_total {}",
+                self.config.precision.name(), self.global_step, self.last_loss_scale,
+                self.overflow_skips - self.overflow_skips_logged, self.overflow_skips);
+            self.overflow_skips_logged = self.overflow_skips;
         }
         if self.config.stress_mode != crate::stress::StressMode::Off {
             println!(

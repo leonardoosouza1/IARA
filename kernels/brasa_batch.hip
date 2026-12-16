@@ -23,7 +23,14 @@
 //
 // Deterministic: fixed summation order, no atomics. Grids depend only on the
 // problem size, never on the number of compute units.
+//
+// Storage formats: kernels that feed or follow a matrix product are templates on
+// the format of those buffers (half.h: F32, fp16 or bf16; macro BB_FORMATS at
+// the end of the file). Their arithmetic is F32 in every format.
 #include "common.h"
+#include "half.h"
+
+#define BB_INLINE __device__ __forceinline__
 
 #define BB_CTL_WORDS   16
 #define BB_CTL_LR      0   // f32 learning rate
@@ -31,6 +38,13 @@
 #define BB_CTL_WARMUP  2   // i32 stress warm-up flag
 #define BB_CTL_SLOT    3   // i32 step index inside the current window
 #define BB_CTL_SAMPLE0 4   // i32 first window of the batch in the corpus
+
+// Loss-scale block (fp16 and bf16 runs; NULL pointer in F32 runs). The scale is
+// a power of two, so scaling and unscaling are exact.
+#define BB_LS_SCALE 0      // factor on the loss gradient of the current step
+#define BB_LS_INV   1      // 1 / scale
+#define BB_LS_GOOD  2      // steps without overflow since the last change
+#define BB_LS_SKIPS 3      // optimizer steps skipped so far
 
 __device__ __forceinline__ size_t bb_first_byte(const int* ctl, int stride) {
     return ctl ? (size_t)ctl[BB_CTL_SAMPLE0] * stride : 0;
@@ -103,10 +117,10 @@ void bb_step_prepare(const int* __restrict__ ctl_tab, int* __restrict__ ctl, int
 // ---- Embedding + causal unfold ----
 // x[b, t, c] = tab[byte(b, t), c] + P[t, c];  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
 // Four channels per thread. U is [N, L*D].
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_embed_unfold_f32(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl,
-                         const float* __restrict__ tab, const float* __restrict__ P,
-                         float* __restrict__ U, int B, int T, int stride, int D, int L) {
+template <class S>
+BB_INLINE void bb_embed_unfold(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl,
+                               const float* __restrict__ tab, const float* __restrict__ P,
+                               typename S::T* __restrict__ U, int B, int T, int stride, int D, int L) {
     const unsigned char* in = bytes + bb_first_byte(ctl, stride);
     const int D4 = D / 4;
     const size_t total = (size_t)B * T * L * D4;
@@ -123,7 +137,7 @@ void bb_embed_unfold_f32(const unsigned char* __restrict__ bytes, const int* __r
             float4 p = load_float4(P + (size_t)t * D + c);
             o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
         }
-        store_float4(U + i * 4, o);
+        S::store4(U + i * 4, o);
     }
 }
 
@@ -144,66 +158,90 @@ void bb_rope_qk_f32(float* __restrict__ X, const float* __restrict__ cs, const f
     }
 }
 
+// ---- Same rotation, from the 16-bit output of the Q|K|V product to F32 ----
+// The attention kernels read F32; V is only widened.
+template <class S>
+BB_INLINE void bb_rope_qk_widen(const typename S::T* __restrict__ A, float* __restrict__ X,
+                                const float* __restrict__ cs, const float* __restrict__ sn,
+                                int N, int T, int H, int KV, int DH) {
+    const int half = DH / 2, heads = H + 2 * KV, ld = heads * DH;
+    GS_LOOP(i, N * heads * half) {
+        int c = i % half, hh = i / half;
+        int h = hh % heads, n = hh / heads, t = n % T;
+        const size_t o = (size_t)n * ld + h * DH + c;
+        float x0 = S::load(A + o), x1 = S::load(A + o + half);
+        if (h < H + KV) {
+            float co = cs[(size_t)t * half + c], si = sn[(size_t)t * half + c];
+            X[o]        = x0 * co - x1 * si;
+            X[o + half] = x1 * co + x0 * si;
+        } else {
+            X[o] = x0;
+            X[o + half] = x1;
+        }
+    }
+}
+
 // ---- Residual add + RMSNorm, out of place, one wave per row ----
 // s = a + res; sum_out = s (if not NULL); y = s * rs * g, rs = rsqrt(mean(s^2) + eps).
+// a:   NULL = only res (a stored F32 input in a 16-bit run).
 // res: NULL = nothing to add; res_rows = 0 broadcasts one row (a bias), 1 = [rows, D].
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_add_rmsnorm_f32(const float* __restrict__ a, const float* __restrict__ res, int res_rows,
-                        float* __restrict__ sum_out, float* __restrict__ y,
-                        const float* __restrict__ g, float* __restrict__ rstd,
-                        int rows, int D, float eps) {
+template <class S>
+BB_INLINE void bb_add_rmsnorm(const typename S::T* __restrict__ a, const float* __restrict__ res, int res_rows,
+                              float* __restrict__ sum_out, typename S::T* __restrict__ y,
+                              const float* __restrict__ g, float* __restrict__ rstd,
+                              int rows, int D, float eps) {
     const int lane = threadIdx.x & (WAVE - 1);
     const int wpb = blockDim.x / WAVE;
     for (int r = blockIdx.x * wpb + threadIdx.x / WAVE; r < rows; r += gridDim.x * wpb) {
-        const float* ar = a + (size_t)r * D;
+        const typename S::T* ar = a ? a + (size_t)r * D : nullptr;
         const float* rr = res ? res + (size_t)(res_rows ? r : 0) * D : nullptr;
         float ss = 0.f;
         for (int d = lane; d < D; d += WAVE) {
-            float v = ar[d];
+            float v = ar ? S::load(ar + d) : 0.f;
             if (rr) v += rr[d];
             ss += v * v;
         }
         ss = wave_sum_f32(ss);
         float rs = rsqrtf(ss / (float)D + eps);
-        float* yr = y + (size_t)r * D;
+        typename S::T* yr = y + (size_t)r * D;
         for (int d = lane; d < D; d += WAVE) {
-            float v = ar[d];
+            float v = ar ? S::load(ar + d) : 0.f;
             if (rr) v += rr[d];
             if (sum_out) sum_out[(size_t)r * D + d] = v;
-            yr[d] = v * rs * g[d];
+            S::store(yr + d, v * rs * g[d]);
         }
         if (lane == 0) rstd[r] = rs;
     }
 }
 
 // ---- SwiGLU on the joint [gate | up] projection: h = silu(gate) * up ----
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_swiglu_f32(const float* __restrict__ gu, float* __restrict__ h, int N, int F) {
+template <class S>
+BB_INLINE void bb_swiglu(const typename S::T* __restrict__ gu, typename S::T* __restrict__ h, int N, int F) {
     GS_LOOP_VEC4(i, N * F) {
         int n = i / F, c = i % F;
-        const float* r = gu + (size_t)n * 2 * F + c;
-        float4 g = load_float4(r), u = load_float4(r + F);
-        store_float4(h + i, {g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y,
+        const typename S::T* r = gu + (size_t)n * 2 * F + c;
+        float4 g = S::load4(r), u = S::load4(r + F);
+        S::store4(h + i, {g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y,
                              g.z / (1.f + expf(-g.z)) * u.z, g.w / (1.f + expf(-g.w)) * u.w});
     }
 }
 
 // ---- SwiGLU backward: d[gate | up] from dh ----
 //   d_up = dh * silu(gate);  d_gate = dh * up * s * (1 + gate * (1 - s)), s = sigmoid(gate)
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_swiglu_bwd_f32(const float* __restrict__ gu, const float* __restrict__ dh,
-                       float* __restrict__ dgu, int N, int F) {
+template <class S>
+BB_INLINE void bb_swiglu_bwd(const typename S::T* __restrict__ gu, const typename S::T* __restrict__ dh,
+                             typename S::T* __restrict__ dgu, int N, int F) {
     GS_LOOP_VEC4(i, N * F) {
         int n = i / F, c = i % F;
         const size_t o = (size_t)n * 2 * F + c;
-        float4 g = load_float4(gu + o), u = load_float4(gu + o + F), d = load_float4(dh + i);
+        float4 g = S::load4(gu + o), u = S::load4(gu + o + F), d = S::load4(dh + i);
         float s0 = 1.f / (1.f + expf(-g.x)), s1 = 1.f / (1.f + expf(-g.y));
         float s2 = 1.f / (1.f + expf(-g.z)), s3 = 1.f / (1.f + expf(-g.w));
-        store_float4(dgu + o, {d.x * u.x * s0 * (1.f + g.x * (1.f - s0)),
+        S::store4(dgu + o, {d.x * u.x * s0 * (1.f + g.x * (1.f - s0)),
                                d.y * u.y * s1 * (1.f + g.y * (1.f - s1)),
                                d.z * u.z * s2 * (1.f + g.z * (1.f - s2)),
                                d.w * u.w * s3 * (1.f + g.w * (1.f - s3))});
-        store_float4(dgu + o + F, {d.x * g.x * s0, d.y * g.y * s1, d.z * g.z * s2, d.w * g.w * s3});
+        S::store4(dgu + o + F, {d.x * g.x * s0, d.y * g.y * s1, d.z * g.z * s2, d.w * g.w * s3});
     }
 }
 
@@ -213,12 +251,13 @@ void bb_swiglu_bwd_f32(const float* __restrict__ gu, const float* __restrict__ d
 // part_dx (may be NULL) = same partial sums of the UPDATED dx (bias gradient of
 // the layer below). Both are added up by bb_partial_reduce_f32.
 // One wave per block; the running sums live in LDS, one owner lane each.
+// dxh (may be NULL): copy of the updated dx in the format of the next products.
 // Launch with 2 * D * 4 bytes of dynamic LDS.
-extern "C" __global__ __launch_bounds__(WAVE)
-void bb_rmsnorm_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
-                        const float* __restrict__ g, const float* __restrict__ rstd,
-                        float* __restrict__ dx, float* __restrict__ part, float* __restrict__ part_dx,
-                        int rows, int D, int chunk, int acc) {
+template <class S>
+BB_INLINE void bb_rmsnorm_bwd(const typename S::T* __restrict__ dy, const float* __restrict__ x,
+                              const float* __restrict__ g, const float* __restrict__ rstd,
+                              float* __restrict__ dx, float* __restrict__ part, float* __restrict__ part_dx,
+                              typename S::T* __restrict__ dxh, int rows, int D, int chunk, int acc) {
     extern __shared__ float lds[];
     float* sg = lds;
     float* sd = lds + D;
@@ -227,20 +266,21 @@ void bb_rmsnorm_bwd_f32(const float* __restrict__ dy, const float* __restrict__ 
     const int r0 = blockIdx.x * chunk, r1 = min(r0 + chunk, rows);
     for (int r = r0; r < r1; r++) {
         const float* xr = x + (size_t)r * D;
-        const float* dyr = dy + (size_t)r * D;
+        const typename S::T* dyr = dy + (size_t)r * D;
         const float rs = rstd[r];
         float s2 = 0.f;
         for (int d = lane; d < D; d += WAVE) {
-            float p = dyr[d] * (xr[d] * rs);
+            float p = S::load(dyr + d) * (xr[d] * rs);
             sg[d] += p;
             s2 += p * g[d];
         }
         float m2 = wave_sum_f32(s2) / (float)D;
         float* dxr = dx + (size_t)r * D;
         for (int d = lane; d < D; d += WAVE) {
-            float v = rs * (dyr[d] * g[d] - (xr[d] * rs) * m2);
+            float v = rs * (S::load(dyr + d) * g[d] - (xr[d] * rs) * m2);
             if (acc) v += dxr[d];
             dxr[d] = v;
+            if (dxh) S::store(dxh + (size_t)r * D + d, v);
             if (part_dx) sd[d] += v;
         }
     }
@@ -271,30 +311,33 @@ void bb_partial_reduce_f32(const float* __restrict__ part, float* const* __restr
 // ---- Cross-entropy forward + backward on byte targets, one wave per row ----
 // target = the byte after the input byte when target_shift = 1, or tgt itself.
 // loss_rows [N]; dlogits = scale * (p - onehot) (NULL: loss only).
+// ls (may be NULL): loss-scale block; its factor multiplies dlogits only.
 // Same arithmetic as softmax_ce_f32.
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_ce_f32(const float* __restrict__ logits, const unsigned char* __restrict__ tgt,
-               const int* __restrict__ ctl, float* __restrict__ loss_rows, float* __restrict__ dlogits,
-               int N, int T, int stride, int V, float scale) {
+template <class S>
+BB_INLINE void bb_ce(const typename S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,
+                     const int* __restrict__ ctl, float* __restrict__ loss_rows,
+                     typename S::T* __restrict__ dlogits, const float* __restrict__ ls,
+                     int N, int T, int stride, int V, float scale) {
+    if (ls) scale *= ls[BB_LS_SCALE];
     const unsigned char* tb = tgt + bb_first_byte(ctl, stride);
     const int lane = threadIdx.x & (WAVE - 1);
     const int wpb = blockDim.x / WAVE;
     for (int row = blockIdx.x * wpb + threadIdx.x / WAVE; row < N; row += gridDim.x * wpb) {
-        const float* x = logits + (size_t)row * V;
+        const typename S::T* x = logits + (size_t)row * V;
         const int t = tb[(size_t)(row / T) * stride + row % T];
         float m = -INFINITY;
-        for (int c = lane; c < V; c += WAVE) m = fmaxf(m, x[c]);
+        for (int c = lane; c < V; c += WAVE) m = fmaxf(m, S::load(x + c));
         m = wave_max_f32(m);
         float s = 0.f;
-        for (int c = lane; c < V; c += WAVE) s += expf(x[c] - m);
+        for (int c = lane; c < V; c += WAVE) s += expf(S::load(x + c) - m);
         s = wave_sum_f32(s);
-        if (lane == (t % WAVE)) loss_rows[row] = (m + logf(s)) - x[t];
+        if (lane == (t % WAVE)) loss_rows[row] = (m + logf(s)) - S::load(x + t);
         if (dlogits) {
-            float* dx = dlogits + (size_t)row * V;
+            typename S::T* dx = dlogits + (size_t)row * V;
             float inv = 1.f / s;
             for (int c = lane; c < V; c += WAVE) {
-                float p = expf(x[c] - m) * inv;
-                dx[c] = scale * (p - (c == t ? 1.f : 0.f));
+                float p = expf(S::load(x + c) - m) * inv;
+                S::store(dx + c, scale * (p - (c == t ? 1.f : 0.f)));
             }
         }
     }
@@ -409,12 +452,12 @@ extern "C" __global__ void bb_loss_stress_f32(
 }
 
 // ---- Per-sample backward weight: dlogits[b, :] *= w[b] for the whole batch ----
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_scale_by_sample_f32(float* __restrict__ d, const float* __restrict__ w, int B, int per_sample) {
+template <class S>
+BB_INLINE void bb_scale_by_sample(typename S::T* __restrict__ d, const float* __restrict__ w, int B, int per_sample) {
     const size_t total = (size_t)B * per_sample;
     const size_t step = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step)
-        d[i] *= w[i / per_sample];
+        S::store(d + i, S::load(d + i) * w[i / per_sample]);
 }
 
 // ---- Fold + position gradient + one-hot bytes, three disjoint index ranges ----
@@ -422,10 +465,10 @@ void bb_scale_by_sample_f32(float* __restrict__ d, const float* __restrict__ w, 
 //   dP[t, c] (acc ? += : =) sum_b dx[b*T + t, c]                  (read from dU)
 //   oh[n, v] = (byte(n) == v): turns the byte scatter-add into a GEMM
 // Rows t >= T of dP (T < max_seq) are zeroed when acc == 0.
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_fold_f32(const float* __restrict__ dU, float* __restrict__ dx, float* __restrict__ dP,
-                 float* __restrict__ oh, const unsigned char* __restrict__ bytes,
-                 const int* __restrict__ ctl, int B, int T, int max_seq, int stride, int D, int L, int acc) {
+template <class S>
+BB_INLINE void bb_fold(const typename S::T* __restrict__ dU, typename S::T* __restrict__ dx, float* __restrict__ dP,
+                       typename S::T* __restrict__ oh, const unsigned char* __restrict__ bytes,
+                       const int* __restrict__ ctl, int B, int T, int max_seq, int stride, int D, int L, int acc) {
     const int N = B * T;
     const int na = N * D, nb = max_seq * D, nc = N * 256;
     GS_LOOP(i, na + nb + nc) {
@@ -433,19 +476,19 @@ void bb_fold_f32(const float* __restrict__ dU, float* __restrict__ dx, float* __
             int n = i / D, c = i % D, t = n % T;
             float s = 0.f;
             for (int j = 0; j < L && t + j < T; j++)
-                s += dU[((size_t)(n + j) * L + j) * D + c];
-            dx[i] = s;
+                s += S::load(dU + ((size_t)(n + j) * L + j) * D + c);
+            S::store(dx + i, s);
         } else if (i < na + nb) {
             int e = i - na, t = e / D, c = e % D;
             float s = 0.f;
             for (int b = 0; b < B && t < T; b++)
                 for (int j = 0; j < L && t + j < T; j++)
-                    s += dU[((size_t)(b * T + t + j) * L + j) * D + c];
+                    s += S::load(dU + ((size_t)(b * T + t + j) * L + j) * D + c);
             dP[e] = acc ? dP[e] + s : s;
         } else {
             int e = i - na - nb, n = e >> 8, v = e & 255;
             const unsigned char* in = bytes + bb_first_byte(ctl, stride);
-            oh[e] = (int)in[(size_t)(n / T) * stride + n % T] == v ? 1.f : 0.f;
+            S::store(oh + e, (int)in[(size_t)(n / T) * stride + n % T] == v ? 1.f : 0.f);
         }
     }
 }
@@ -516,12 +559,12 @@ void bb_front_finish(const float* __restrict__ front, float* __restrict__ gfront
 
 // ---- part[blk] = sum over the block's CHUNK elements of (g * factor)^2 ----
 // factor = state[11], the gradient normalisation (the gradient itself is not
-// rewritten; AdamW applies the same factor).
+// rewritten; AdamW applies the same factor), divided by the loss scale if ls is given.
 extern "C" __global__ __launch_bounds__(256, 4)
 void bb_flat_sumsq(const float* __restrict__ g, const float* __restrict__ state,
-                   float* __restrict__ part, int n, int chunk) {
+                   const float* __restrict__ ls, float* __restrict__ part, int n, int chunk) {
     __shared__ float sh[32];
-    const float a = state[11];
+    const float a = ls ? state[11] * ls[BB_LS_INV] : state[11];
     const int i0 = blockIdx.x * chunk, i1 = min(i0 + chunk, n);
     float ss = 0.f;
     for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
@@ -535,10 +578,17 @@ void bb_flat_sumsq(const float* __restrict__ g, const float* __restrict__ state,
 // ---- Gradient norm, clip scale, Adam step counter and bias corrections ----
 // opt = [norm, clip scale, factor, step_size, sqrt(bc2), decay, active, 0].
 // A step in which no sample trained (factor 0) does not advance Adam.
+//
+// With a loss-scale block, a gradient norm that is not finite means that a
+// 16-bit value overflowed: the step changes neither weights, moments nor the
+// Adam counter, and the scale is halved (not below 1). After `grow_every` steps
+// without overflow it doubles, up to `max_scale`. ring[13], ring[14]: scale used
+// by this step, steps skipped so far.
 extern "C" __global__ __launch_bounds__(256, 4)
 void bb_opt_prepare(const float* __restrict__ part, const float* __restrict__ state,
                     const int* __restrict__ ctl, float* __restrict__ step, float* __restrict__ opt,
-                    float* __restrict__ ring, int np, float b1, float b2, float wd) {
+                    float* __restrict__ ring, float* __restrict__ ls, int np, float b1, float b2, float wd,
+                    int grow_every, float max_scale) {
     __shared__ float sh[32];
     if (blockIdx.x != 0) return;
     float s = 0.f;
@@ -547,8 +597,31 @@ void bb_opt_prepare(const float* __restrict__ part, const float* __restrict__ st
     if (threadIdx.x != 0) return;
     const float* fctl = (const float*)ctl;
     const float lr = fctl[BB_CTL_LR], clip = fctl[BB_CTL_CLIP];
-    const float factor = state[11];
-    const int active = factor != 0.f;
+    const float factor = ls ? state[11] * ls[BB_LS_INV] : state[11];
+    int active = factor != 0.f;
+    if (ls) {
+        const float used = ls[BB_LS_SCALE];
+        float next = used;
+        if (active && !isfinite(s)) {
+            active = 0;
+            next = fmaxf(used * 0.5f, 1.f);
+            ls[BB_LS_GOOD] = 0.f;
+            ls[BB_LS_SKIPS] += 1.f;
+        } else if (active) {
+            ls[BB_LS_GOOD] += 1.f;
+            if (grow_every > 0 && ls[BB_LS_GOOD] >= (float)grow_every) {
+                next = fminf(used * 2.f, max_scale);
+                ls[BB_LS_GOOD] = 0.f;
+            }
+        }
+        ls[BB_LS_SCALE] = next;
+        ls[BB_LS_INV] = 1.f / next;
+        if (ring) {
+            float* r = ring + (size_t)ctl[BB_CTL_SLOT] * 16;
+            r[13] = used;
+            r[14] = ls[BB_LS_SKIPS];
+        }
+    }
     if (active) step[0] += 1.f;
     const float t = step[0];
     const float nrm = sqrtf(s);
@@ -584,18 +657,21 @@ void bb_flat_adamw(float* __restrict__ p, const float* __restrict__ g,
 // ---- Add up the partial weight gradients of the concurrent GEMM parts ----
 // Every product with p > 1 parts wrote p partial matrices one after another.
 // tab[blk] = one chunk of one product: out[i] (acc ? += : =) sum_{q<p} src[q * stride + i],
-// q in increasing order. One block per chunk.
-struct BbSumChunk { const float* src; float* out; int stride, len, parts, acc; };
+// q in increasing order. One block per chunk. src holds the format of the
+// products, out is F32. At most `limit` parts are added (a batch outside the
+// plan runs every product as one part).
+struct BbSumChunk { const void* src; float* out; int stride, len, parts, acc; };
 
-extern "C" __global__ __launch_bounds__(256, 4)
-void bb_sum_parts_f32(const BbSumChunk* __restrict__ tab, int accumulate) {
+template <class S>
+BB_INLINE void bb_sum_parts(const BbSumChunk* __restrict__ tab, int limit, int accumulate) {
     const BbSumChunk ck = tab[blockIdx.x];
-    const int len4 = ck.len / 4;
+    const typename S::T* src = (const typename S::T*)ck.src;
+    const int len4 = ck.len / 4, parts = min(ck.parts, limit);
     const int acc = accumulate && ck.acc;
     for (int i = threadIdx.x; i < len4; i += blockDim.x) {
-        float4 s = load_float4(ck.src + (size_t)i * 4);
-        for (int q = 1; q < ck.parts; q++) {
-            float4 v = load_float4(ck.src + (size_t)q * ck.stride + (size_t)i * 4);
+        float4 s = S::load4(src + (size_t)i * 4);
+        for (int q = 1; q < parts; q++) {
+            float4 v = S::load4(src + (size_t)q * ck.stride + (size_t)i * 4);
             s = {s.x + v.x, s.y + v.y, s.z + v.z, s.w + v.w};
         }
         if (acc) {
@@ -605,3 +681,66 @@ void bb_sum_parts_f32(const BbSumChunk* __restrict__ tab, int accumulate) {
         store_float4(ck.out + (size_t)i * 4, s);
     }
 }
+
+// ---- Kernels per storage format ----
+#define BB_KERNEL extern "C" __global__ __launch_bounds__(256, 4)
+#define BB_FORMATS(X, S)                                                                           \
+BB_KERNEL void bb_embed_unfold_##X(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl, \
+        const float* __restrict__ tab, const float* __restrict__ P, S::T* __restrict__ U,          \
+        int B, int T, int stride, int D, int L) {                                                  \
+    bb_embed_unfold<S>(bytes, ctl, tab, P, U, B, T, stride, D, L);                                 \
+}                                                                                                  \
+BB_KERNEL void bb_add_rmsnorm_##X(const S::T* __restrict__ a, const float* __restrict__ res, int res_rows, \
+        float* __restrict__ sum_out, S::T* __restrict__ y, const float* __restrict__ g,            \
+        float* __restrict__ rstd, int rows, int D, float eps) {                                    \
+    bb_add_rmsnorm<S>(a, res, res_rows, sum_out, y, g, rstd, rows, D, eps);                        \
+}                                                                                                  \
+BB_KERNEL void bb_swiglu_##X(const S::T* __restrict__ gu, S::T* __restrict__ h, int N, int F) {    \
+    bb_swiglu<S>(gu, h, N, F);                                                                     \
+}                                                                                                  \
+BB_KERNEL void bb_swiglu_bwd_##X(const S::T* __restrict__ gu, const S::T* __restrict__ dh,         \
+        S::T* __restrict__ dgu, int N, int F) {                                                    \
+    bb_swiglu_bwd<S>(gu, dh, dgu, N, F);                                                           \
+}                                                                                                  \
+extern "C" __global__ __launch_bounds__(WAVE)                                                      \
+void bb_rmsnorm_bwd_##X(const S::T* __restrict__ dy, const float* __restrict__ x,                  \
+        const float* __restrict__ g, const float* __restrict__ rstd, float* __restrict__ dx,       \
+        float* __restrict__ part, float* __restrict__ part_dx, S::T* __restrict__ dxh,             \
+        int rows, int D, int chunk, int acc) {                                                     \
+    bb_rmsnorm_bwd<S>(dy, x, g, rstd, dx, part, part_dx, dxh, rows, D, chunk, acc);                \
+}                                                                                                  \
+BB_KERNEL void bb_ce_##X(const S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,   \
+        const int* __restrict__ ctl, float* __restrict__ loss_rows, S::T* __restrict__ dlogits,    \
+        const float* __restrict__ ls, int N, int T, int stride, int V, float scale) {              \
+    bb_ce<S>(logits, tgt, ctl, loss_rows, dlogits, ls, N, T, stride, V, scale);                    \
+}                                                                                                  \
+BB_KERNEL void bb_scale_by_sample_##X(S::T* __restrict__ d, const float* __restrict__ w, int B, int per_sample) { \
+    bb_scale_by_sample<S>(d, w, B, per_sample);                                                    \
+}                                                                                                  \
+BB_KERNEL void bb_fold_##X(const S::T* __restrict__ dU, S::T* __restrict__ dx, float* __restrict__ dP, \
+        S::T* __restrict__ oh, const unsigned char* __restrict__ bytes, const int* __restrict__ ctl, \
+        int B, int T, int max_seq, int stride, int D, int L, int acc) {                            \
+    bb_fold<S>(dU, dx, dP, oh, bytes, ctl, B, T, max_seq, stride, D, L, acc);                      \
+}                                                                                                  \
+BB_KERNEL void bb_sum_parts_##X(const BbSumChunk* __restrict__ tab, int limit, int accumulate) {   \
+    bb_sum_parts<S>(tab, limit, accumulate);                                                       \
+}
+
+// Conversions that the F32 step does not need.
+#define BB_HALF_FORMATS(X, S)                                                                      \
+BB_KERNEL void bb_rope_qk_##X(const S::T* __restrict__ A, float* __restrict__ O, const float* __restrict__ cs, \
+        const float* __restrict__ sn, int N, int T, int H, int KV, int DH) {                       \
+    bb_rope_qk_widen<S>(A, O, cs, sn, N, T, H, KV, DH);                                            \
+}                                                                                                  \
+BB_KERNEL void bb_narrow_##X(const float* __restrict__ x, S::T* __restrict__ y, int n) {           \
+    GS_LOOP_VEC4(i, n) S::store4(y + i, load_float4(x + i));                                       \
+}                                                                                                  \
+BB_KERNEL void bb_widen_##X(const S::T* __restrict__ x, float* __restrict__ y, int n) {            \
+    GS_LOOP_VEC4(i, n) store_float4(y + i, S::load4(x + i));                                       \
+}
+
+BB_FORMATS(f32, StoreF32)
+BB_FORMATS(f16, StoreF16)
+BB_FORMATS(bf16, StoreBf16)
+BB_HALF_FORMATS(f16, StoreF16)
+BB_HALF_FORMATS(bf16, StoreBf16)

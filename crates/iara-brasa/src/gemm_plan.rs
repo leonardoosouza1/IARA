@@ -19,8 +19,10 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use iara_hip::blas::sgemm_strided_batched;
+use iara_hip::blas::{gemm_half_strided_batched, sgemm_strided_batched};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
+
+use crate::precision::Precision;
 
 /// Parts used by the three products that share a weight `[M, K]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,9 +44,18 @@ impl Parts {
 const BUILT_IN: &str = include_str!("gemm_plan_builtin.txt");
 
 /// Candidate part counts.
-const CANDIDATES: [usize; 6] = [1, 2, 4, 8, 16, 32];
+const CANDIDATES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
 
-/// Table of part counts keyed by (architecture, N, M, K).
+/// Key of this build's entries: the architecture, with the format of the
+/// products when it is not F32 (`gfx1030/fp16`).
+fn target(prec: Precision) -> String {
+    match prec {
+        Precision::F32 => iara_kernels::GPU_ARCH.to_string(),
+        p => format!("{}/{}", iara_kernels::GPU_ARCH, p.name()),
+    }
+}
+
+/// Table of part counts keyed by (architecture and format, N, M, K).
 #[derive(Clone, Debug, Default)]
 pub struct GemmPlan {
     entries: Vec<(String, usize, usize, usize, Parts)>,
@@ -85,20 +96,21 @@ impl GemmPlan {
     }
 
     /// Parts for weight `[m, k]` and `n` rows, if known.
-    pub fn get(&self, n: usize, m: usize, k: usize) -> Option<Parts> {
+    pub fn get(&self, prec: Precision, n: usize, m: usize, k: usize) -> Option<Parts> {
+        let target = target(prec);
         self.entries.iter()
-            .find(|e| e.0 == iara_kernels::GPU_ARCH && (e.1, e.2, e.3) == (n, m, k))
+            .find(|e| e.0 == target && (e.1, e.2, e.3) == (n, m, k))
             .map(|e| e.4)
     }
 
     /// Whether every `[m, k]` of `shapes` is known for `n` rows.
-    pub fn covers(&self, n: usize, shapes: &[(usize, usize)]) -> bool {
-        shapes.iter().all(|&(m, k)| self.get(n, m, k).is_some())
+    pub fn covers(&self, prec: Precision, n: usize, shapes: &[(usize, usize)]) -> bool {
+        shapes.iter().all(|&(m, k)| self.get(prec, n, m, k).is_some())
     }
 
     /// Measure every candidate for the missing `shapes` and add the fastest
     /// to the table. Allocates three `N x max(M, K)` scratch buffers.
-    pub fn tune(&mut self, n: usize, shapes: &[(usize, usize)], gpu: &mut GpuContext) -> Result<(), String> {
+    pub fn tune(&mut self, prec: Precision, n: usize, shapes: &[(usize, usize)], gpu: &mut GpuContext) -> Result<(), String> {
         let wide = shapes.iter().map(|s| s.0.max(s.1)).max().unwrap_or(1);
         let big = n * wide;
         let alloc = |len: usize| gpu.alloc_f32(len).map_err(|e| format!("GEMM plan scratch: {e}"));
@@ -109,7 +121,7 @@ impl GemmPlan {
         }
         let [x, y, z, w] = bufs;
         for &(m, k) in shapes {
-            if self.get(n, m, k).is_some() { continue; }
+            if self.get(prec, n, m, k).is_some() { continue; }
             let mut best = [1usize; 3];
             for (op, slot) in best.iter_mut().enumerate() {
                 let mut t_best = f64::MAX;
@@ -122,9 +134,9 @@ impl GemmPlan {
                         for _ in 0..3 {
                             unsafe {
                                 match op {
-                                    0 => fwd(gpu, x, w, z, n, m, k, p),
-                                    1 => dx(gpu, x, w, z, n, m, k, p),
-                                    _ => dw(gpu, y, x, z, n, m, k, p, 0.0),
+                                    0 => fwd(gpu, prec, x, w, z, n, m, k, p),
+                                    1 => dx(gpu, prec, x, w, z, n, m, k, p),
+                                    _ => dw(gpu, prec, y, x, z, n, m, k, p, 0.0),
                                 }
                             }
                         }
@@ -132,12 +144,12 @@ impl GemmPlan {
                         if rep > 0 { t = t.min(t0.elapsed().as_secs_f64() / 3.0); }
                     }
                     // Adding up the partial gradients reads p * M * K floats.
-                    if op == 2 && p > 1 { t += (p * m * k * 4) as f64 / 250e9; }
+                    if op == 2 && p > 1 { t += (p * m * k * prec.bytes()) as f64 / 250e9; }
                     // More parts only for a clear gain.
                     if t < 0.97 * t_best { t_best = t; *slot = p; }
                 }
             }
-            self.entries.push((iara_kernels::GPU_ARCH.to_string(), n, m, k,
+            self.entries.push((target(prec), n, m, k,
                 Parts { fwd: best[0], dx: best[1], dw: best[2] }));
         }
         for p in bufs { unsafe { gpu.free(p).map_err(|e| e.to_string())?; } }
@@ -154,9 +166,13 @@ fn i(v: usize) -> i32 {
 /// # Safety
 /// Device pointers of the stated sizes; `p` divides `n`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn fwd(gpu: &mut GpuContext, x: GpuPtr, w: GpuPtr, y: GpuPtr, n: usize, m: usize, k: usize, p: usize) {
+pub unsafe fn fwd(gpu: &mut GpuContext, prec: Precision, x: GpuPtr, w: GpuPtr, y: GpuPtr, n: usize, m: usize, k: usize, p: usize) {
     unsafe {
-        if p == 1 {
+        if let Some(h) = prec.half() {
+            let c = n / p;
+            gemm_half_strided_batched(gpu.blas(), h, (false, true), (i(c), i(m), i(k)), false,
+                (x.0, i(k), (c * k) as i64), (w.0, i(k), 0), (y.0, i(m), (c * m) as i64), i(p)).expect("16-bit GEMM fwd");
+        } else if p == 1 {
             gpu.gemm_f32(x, w, y, n, m, k, 1.0, 0.0, false, true).expect("GEMM fwd");
         } else {
             let c = n / p;
@@ -172,9 +188,13 @@ pub unsafe fn fwd(gpu: &mut GpuContext, x: GpuPtr, w: GpuPtr, y: GpuPtr, n: usiz
 /// # Safety
 /// Device pointers of the stated sizes; `p` divides `n`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn dx(gpu: &mut GpuContext, dy: GpuPtr, w: GpuPtr, d_x: GpuPtr, n: usize, m: usize, k: usize, p: usize) {
+pub unsafe fn dx(gpu: &mut GpuContext, prec: Precision, dy: GpuPtr, w: GpuPtr, d_x: GpuPtr, n: usize, m: usize, k: usize, p: usize) {
     unsafe {
-        if p == 1 {
+        if let Some(h) = prec.half() {
+            let c = n / p;
+            gemm_half_strided_batched(gpu.blas(), h, (false, false), (i(c), i(k), i(m)), false,
+                (dy.0, i(m), (c * m) as i64), (w.0, i(k), 0), (d_x.0, i(k), (c * k) as i64), i(p)).expect("16-bit GEMM dx");
+        } else if p == 1 {
             gpu.gemm_f32(dy, w, d_x, n, k, m, 1.0, 0.0, false, false).expect("GEMM dx");
         } else {
             let c = n / p;
@@ -191,9 +211,14 @@ pub unsafe fn dx(gpu: &mut GpuContext, dy: GpuPtr, w: GpuPtr, d_x: GpuPtr, n: us
 /// # Safety
 /// Device pointers of the stated sizes (`out` holds `p * m * k`); `p` divides `n`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn dw(gpu: &mut GpuContext, dy: GpuPtr, x: GpuPtr, out: GpuPtr, n: usize, m: usize, k: usize, p: usize, beta: f32) {
+pub unsafe fn dw(gpu: &mut GpuContext, prec: Precision, dy: GpuPtr, x: GpuPtr, out: GpuPtr, n: usize, m: usize, k: usize, p: usize, beta: f32) {
     unsafe {
-        if p == 1 {
+        if let Some(h) = prec.half() {
+            assert_eq!(beta, 0.0, "16-bit weight gradients are accumulated by the caller");
+            let c = n / p;
+            gemm_half_strided_batched(gpu.blas(), h, (true, false), (i(m), i(k), i(c)), false,
+                (dy.0, i(m), (c * m) as i64), (x.0, i(k), (c * k) as i64), (out.0, i(k), (m * k) as i64), i(p)).expect("16-bit GEMM dW");
+        } else if p == 1 {
             gpu.gemm_f32(dy, x, out, m, k, n, 1.0, beta, true, false).expect("GEMM dW");
         } else {
             let c = n / p;
@@ -212,8 +237,9 @@ mod tests {
     fn plan_round_trip_and_lookup() {
         let t = format!("{} 8192 512 256 2 4 16\nother 8192 256 256 1 1 1\n", iara_kernels::GPU_ARCH);
         let p = GemmPlan::parse(&t).unwrap();
-        assert_eq!(p.get(8192, 512, 256), Some(Parts { fwd: 2, dx: 4, dw: 16 }));
-        assert_eq!(p.get(8192, 256, 256), None, "other architectures do not apply");
+        assert_eq!(p.get(Precision::F32, 8192, 512, 256), Some(Parts { fwd: 2, dx: 4, dw: 16 }));
+        assert_eq!(p.get(Precision::F32, 8192, 256, 256), None, "other architectures do not apply");
+        assert_eq!(p.get(Precision::Fp16, 8192, 512, 256), None, "other formats do not apply");
         assert_eq!(GemmPlan::parse(&p.to_text()).unwrap().to_text(), p.to_text());
         assert!(GemmPlan::parse("gfx 100 2 2 3 1 1").is_err(), "parts must divide N");
         GemmPlan::built_in();

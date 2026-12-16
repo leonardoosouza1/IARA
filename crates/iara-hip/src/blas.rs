@@ -253,6 +253,83 @@ pub unsafe fn sgemm(
     }
 }
 
+
+// ── Half-precision GEMM ─────────────────────────────────────────────────────
+
+/// 16-bit element type of a half-precision GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfType {
+    /// IEEE binary16.
+    F16,
+    /// bfloat16 (upper half of an F32).
+    Bf16,
+}
+
+type GemmStridedBatchedExFn = unsafe extern "C" fn(
+    *mut c_void, i32, i32, i32, i32, i32, // handle, op A, op B, m, n, k
+    *const c_void, *const c_void, i32, i32, i64, // alpha, A, type, lda, stride
+    *const c_void, i32, i32, i64, // B, type, ldb, stride
+    *const c_void, *mut c_void, i32, i32, i64, // beta, C, type, ldc, stride
+    i32, i32, i32, // batch count, compute type, algorithm
+) -> i32;
+
+/// `hipblasGemmStridedBatchedEx`, resolved once. `None` if hipBLAS is missing
+/// or too old (the function exists since ROCm 5.x).
+fn gemm_strided_batched_ex_fn() -> Option<GemmStridedBatchedExFn> {
+    static F: std::sync::OnceLock<Option<GemmStridedBatchedExFn>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        // Loads hipBLAS with RTLD_GLOBAL, which makes its symbols visible below.
+        crate::dynload::blas().ok()?;
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"hipblasGemmStridedBatchedEx".as_ptr()) };
+        // SAFETY: the signature above is the one declared in hipblas.h.
+        (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, GemmStridedBatchedExFn>(p) })
+    })
+}
+
+/// Strided batched GEMM with 16-bit inputs and output and F32 sums:
+/// `batch_count` products in one call.
+///
+/// Row-major: `C[q] = op(A[q]) @ op(B[q]) + beta * C[q]`, `beta` is 0 or 1.
+/// Leading dimensions and strides count elements. A stride of 0 shares the operand.
+///
+/// # Safety
+/// All pointers must be valid device allocations of the correct size and type.
+pub unsafe fn gemm_half_strided_batched(
+    handle: &BlasHandle,
+    half: HalfType,
+    (trans_a, trans_b): (bool, bool),
+    (m, n, k): (i32, i32, i32),
+    accumulate: bool,
+    (a, lda, stride_a): (*const c_void, i32, i64),
+    (b, ldb, stride_b): (*const c_void, i32, i64),
+    (c, ldc, stride_c): (*mut c_void, i32, i64),
+    batch_count: i32,
+) -> Result<()> {
+    let Some(f) = gemm_strided_batched_ex_fn() else {
+        return Err(HipError::Hip { code: -1, msg: "hipblasGemmStridedBatchedEx is not available".into() });
+    };
+    let ty = match half {
+        HalfType::F16 => ffi::HIP_R_16F,
+        HalfType::Bf16 => ffi::HIP_R_16BF,
+    };
+    let op = |t: bool| if t { ffi::HIPBLAS_OP_T } else { ffi::HIPBLAS_OP_N };
+    // alpha and beta have the compute type.
+    let (one, zero) = (1.0f32, 0.0f32);
+    let beta = if accumulate { &one } else { &zero };
+    // Row-major -> col-major: swap A<->B, transpose flags map directly.
+    let call = || unsafe {
+        f(handle.raw, op(trans_b), op(trans_a), n, m, k,
+            &one as *const f32 as *const c_void, b, ty, ldb, stride_b, a, ty, lda, stride_a,
+            beta as *const f32 as *const c_void, c, ty, ldc, stride_c,
+            batch_count, ffi::HIPBLAS_COMPUTE_32F, ffi::HIPBLAS_GEMM_DEFAULT)
+    };
+    let status = if crate::kprof::enabled() {
+        crate::kprof::measure(crate::kprof::Key::Label("[hipblasGemmStridedBatchedEx]"), call)
+    } else {
+        call()
+    };
+    blas_check(status)
+}
 // ═══════════════════════════════════════════════════════════════════════════
 // hipSOLVER
 // ═══════════════════════════════════════════════════════════════════════════

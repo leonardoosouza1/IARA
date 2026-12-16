@@ -170,3 +170,40 @@ fn batched_gradcheck_all_parameter_groups() {
         assert!(bad.is_empty(), "batched gradient check failed: {bad:?}");
     }
 }
+
+/// Odd batch sizes of the real model, with and without a GEMM plan. Such sizes
+/// are not in the built-in table.
+#[test]
+fn odd_batch_sizes_match_per_sample() {
+    for (b, parts) in [(1, None), (1, Some([32, 16, 32])), (3, None), (3, Some([4, 32, 8])),
+                       (5, Some([2, 8, 16])), (7, None), (7, Some([8, 1, 32]))] {
+        compare_plan(BrasaConfig::medium(), b, 1024, false, 2e-4, parts);
+    }
+}
+
+/// A planned batch, then a smaller one accumulated on top (the short last batch
+/// of an epoch runs outside the plan): the sum of all per-sample gradients.
+#[test]
+fn planned_batch_plus_partial_batch_accumulate() {
+    let (b, rest, t) = (4usize, 3usize, 1024usize);
+    let mut gpu = ctx();
+    let (_, dev) = windows(b + rest, t, &mut gpu);
+    let mut m = model(BrasaConfig::medium(), &mut gpu);
+    let (g0, _) = reference(&mut m, dev, b + rest, t, &mut gpu);
+    let text: String = m.gemm_shapes().iter()
+        .map(|s| format!("{} {} {} {} 2 4 16\n", iara_kernels::GPU_ARCH, b * t, s.0, s.1)).collect();
+    m.gemm_plan = iara_brasa::gemm_plan::GemmPlan::parse(&text).unwrap();
+    assert!(m.plan_bytes(b * t) > 0 && m.plan_bytes(rest * t) == 0);
+    m.ensure_batch(b, t, 2, &mut gpu);
+    let second = GpuPtr((dev.0 as usize + b * (t + 1)) as *mut c_void);
+    for (first_pass, (p, n)) in [(true, (dev, b)), (false, (second, rest)), (false, (dev, b)), (false, (second, rest))] {
+        m.begin_window(&[StepCtl::default()], None, None, &mut gpu);
+        m.forward_batch(&io(p, n, t), &StressArgs::OFF, &mut gpu);
+        m.backward_batch(!first_pass, &mut gpu);
+    }
+    // Every sample was accumulated twice.
+    for ((name, r), (_, g)) in g0.iter().zip(&named_grads(&m)) {
+        let half: Vec<f32> = g.iter().map(|x| x * 0.5).collect();
+        assert!(rel(&half, r) < 2e-4, "{name}: {:.2e}", rel(&half, r));
+    }
+}
