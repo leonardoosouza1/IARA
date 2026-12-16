@@ -225,3 +225,44 @@ void anchor_f32(float* __restrict__ p, const float* __restrict__ p0,
         p[i] = p0[i] + d * keep;
     }
 }
+
+// ---- Multi-tensor global gradient norm: per-block partial sums ----
+// ptrs[q] / lens[q] describe n_tensors device buffers. Each block walks every
+// tensor with the same grid-stride pattern, so the partition (and the
+// summation order) depends only on the grid size: deterministic.
+// part[blockIdx.x] = sum of squares seen by the block. Reduce with clip_scale_f32.
+extern "C" __global__ __launch_bounds__(256, 4)
+void multi_sumsq_partial_f32(const float* const* __restrict__ ptrs,
+                             const int* __restrict__ lens,
+                             int n_tensors, float* __restrict__ part) {
+    __shared__ float sh[32];
+    float s = 0.f;
+    const int stride = gridDim.x * blockDim.x;
+    for (int q = 0; q < n_tensors; q++) {
+        const float* x = ptrs[q];
+        const int n = lens[q];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+            float v = x[i];
+            s += v * v;
+        }
+    }
+    s = block_sum_f32(s, sh);
+    if (threadIdx.x == 0) part[blockIdx.x] = s;
+}
+
+// ---- Multi-tensor in-place scale by a device scalar ----
+// x_q[i] *= sc[1] for every tensor (sc = clip_scale_f32 output). Skips the
+// memory pass entirely when the scale is exactly 1 (norm below the limit).
+extern "C" __global__ __launch_bounds__(256, 4)
+void multi_scale_dev_f32(float* const* __restrict__ ptrs,
+                         const int* __restrict__ lens,
+                         int n_tensors, const float* __restrict__ sc) {
+    const float a = sc[1];
+    if (a == 1.f) return;
+    const int stride = gridDim.x * blockDim.x;
+    for (int q = 0; q < n_tensors; q++) {
+        float* x = ptrs[q];
+        const int n = lens[q];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) x[i] *= a;
+    }
+}

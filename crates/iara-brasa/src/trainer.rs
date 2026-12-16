@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
+use crate::batched::{BatchInput, StepCtl, STATE_WORDS};
 use crate::config::BrasaConfig;
-use crate::data::{ByteDataset, ByteLoader};
+use crate::data::ByteDataset;
 use crate::model::BrasaModel;
 
 // ── Training config ──────────────────────────────────────────────────────
@@ -49,6 +50,57 @@ pub struct BrasaTrainConfig {
     pub grad_accum_steps: usize,
     /// Print per-step GPU profiling for first 10 steps.
     pub profile: bool,
+    /// GEMM plan file (see `gemm_plan.rs`): read if it exists, tuned and
+    /// written otherwise. `None` = the built-in table.
+    pub gemm_plan: Option<PathBuf>,
+    /// Seed for weight init and every PRNG of the run (default 42).
+    pub seed: u64,
+    /// Stop after this many optimizer steps (None = full epochs). The cosine
+    /// horizon is still computed from the full dataset.
+    pub max_steps: Option<u64>,
+    /// Held-out byte file (consecutive non-overlapping windows).
+    pub val_path: Option<PathBuf>,
+    /// Evaluate on the held-out file every N steps (0 = only at the end).
+    pub val_every: usize,
+    /// Stress arm (E1). `Off` = baseline.
+    pub stress_mode: crate::stress::StressMode,
+    /// Scale mode: weight = clamp(loss / threshold, 0.1, max_scale).
+    pub stress_threshold: f32,
+    /// Scale mode: maximum weight.
+    pub stress_max_scale: f32,
+    /// Select mode: EMA coefficient for the per-sample loss threshold.
+    pub stress_ema_alpha: f32,
+    /// Select mode: a sample trains if loss > factor * EMA.
+    pub stress_gate_factor: f32,
+    /// Select mode: steps (from 1) during which every sample trains.
+    pub stress_warmup: u64,
+    /// Write per-step selected counts here (`<step> <count>` lines).
+    pub stress_log: Option<PathBuf>,
+    /// Random mode: per-step counts written by a select run.
+    pub stress_replay: Option<PathBuf>,
+    /// S2 weight arms: weight of gated samples (`w_hi`); others get 1.
+    pub stress_s2_weight: f32,
+    /// G5 stop test on the held-out loss series (needs `val_every > 0`).
+    pub garimpo_stop: bool,
+    /// Actually stop training at the first G5 stop decision (else log only).
+    pub garimpo_stop_act: bool,
+    /// Enable Garimpo-Guided Training (prune neurons during training).
+    pub garimpo_enabled: bool,
+    /// Warmup steps before first Garimpo evaluation.
+    pub garimpo_warmup: u64,
+    /// Steps between Garimpo evaluations.
+    pub garimpo_interval: u64,
+    /// sigma^2 source (grad = per-layer gradient norm variance, main arm).
+    pub garimpo_sigma: crate::garimpo::SigmaSource,
+    /// Freeze rule (ric = the method; magnitude/random = count-matched controls).
+    pub garimpo_mode: crate::garimpo::GarimpoMode,
+    /// Write per-evaluation per-layer frozen counts here.
+    pub garimpo_log: Option<PathBuf>,
+    /// Control modes: frozen counts from a ric run's log.
+    pub garimpo_replay: Option<PathBuf>,
+    /// Debug: verify at every evaluation that frozen rows did not change
+    /// since the previous evaluation (hash of their weights; eval-only D2H).
+    pub garimpo_check: bool,
 }
 
 impl BrasaTrainConfig {
@@ -66,9 +118,33 @@ impl BrasaTrainConfig {
             log_every: 10,
             ckpt_every: 0,
             ckpt_dir: PathBuf::from("/media/llm-data/models/brasa-ckpt"),
-            max_grad_norm: 1.0,
+            max_grad_norm: 0.0,
             grad_accum_steps: 1,
             profile: false,
+            gemm_plan: None,
+            seed: 42,
+            max_steps: None,
+            val_path: None,
+            val_every: 0,
+            stress_mode: crate::stress::StressMode::Off,
+            stress_threshold: 2.0,
+            stress_max_scale: 3.0,
+            stress_ema_alpha: 0.1,
+            stress_gate_factor: 1.0,
+            stress_warmup: 20,
+            stress_log: None,
+            stress_replay: None,
+            stress_s2_weight: 2.0,
+            garimpo_stop: false,
+            garimpo_stop_act: false,
+            garimpo_enabled: false,
+            garimpo_warmup: 200,
+            garimpo_interval: 100,
+            garimpo_sigma: crate::garimpo::SigmaSource::Grad,
+            garimpo_mode: crate::garimpo::GarimpoMode::Ric,
+            garimpo_log: None,
+            garimpo_replay: None,
+            garimpo_check: false,
         }
     }
 
@@ -147,6 +223,125 @@ pub struct BrasaTrainer {
     batch_target_dev: GpuPtr,
     /// Capacity of the pre-allocated batch buffers (in bytes).
     batch_buf_cap: usize,
+    /// Garimpo scheduler (if enabled).
+    garimpo: Option<crate::garimpo::GarimpoScheduler>,
+    /// Per-step device stats: [0] batch loss sum, [1] contributing-sample
+    /// count, [2] current sample weight, [3] select EMA, [4] EMA init flag,
+    /// [5] val loss accumulator, S2 arms: [6] step signal sum, [7] S2 EMA,
+    /// [8] S2 EMA init flag, [9] gated count, [10] weight sum. 16 floats,
+    /// allocated once.
+    stats_dev: GpuPtr,
+    /// Random-mode per-sample 0/1 mask on device `[batch_size]`.
+    mask_dev: GpuPtr,
+    /// Host mirror of the random-mode mask.
+    mask_host: Vec<f32>,
+    /// Scratch for random selection.
+    idx_scratch: Vec<usize>,
+    /// PRNG for the random stress arm (derived from the seed).
+    stress_rng: crate::model::SimpleRng,
+    /// Replayed per-step counts (random mode).
+    stress_replay: Vec<u32>,
+    /// Stress log writer.
+    stress_log: Option<std::io::BufWriter<std::fs::File>>,
+    /// Interval/cumulative stress counters.
+    interval_selected: u64,
+    interval_samples: u64,
+    cum_contrib: u64,
+    skipped_steps: u64,
+    /// Held-out data on device (whole file, uploaded once) and its length.
+    val_dev: GpuPtr,
+    val_len: usize,
+    /// Step at which val was last evaluated.
+    last_val_step: u64,
+    /// garimpo-check state: per-layer hash of frozen rows at the previous evaluation.
+    check_prev: Vec<Option<(u64, u64, usize)>>,
+    check_buf: Vec<f32>,
+    /// S2 arms: online byte-trigram reference (host, data-loader side).
+    s2_ref: Option<crate::stress::TrigramRef>,
+    /// S2 arms: per-sample reference NLL on device `[batch_size]`.
+    ref_dev: GpuPtr,
+    /// S2 arms: interval sums for the stdout log.
+    interval_gated: u64,
+    interval_signal: f64,
+    interval_wsum: f64,
+    last_s2_ema: f32,
+    /// Pre-clip gradient norm of the last step that trained.
+    last_grad_norm: f32,
+    /// G5 stop test state (if enabled).
+    ric_stop: Option<crate::garimpo::RicStop>,
+}
+
+/// FNV-1a hash of selected rows of a `[n_out, fan_in]` matrix (rows where
+/// `select(j)` is true). Returns `(hash, rows_hashed)`.
+fn hash_rows(w: &[f32], n_out: usize, fan_in: usize, select: impl Fn(usize) -> bool) -> (u64, usize) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut rows = 0;
+    for j in 0..n_out {
+        if !select(j) { continue; }
+        rows += 1;
+        for &x in &w[j * fan_in..(j + 1) * fan_in] {
+            for b in x.to_bits().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    (h, rows)
+}
+
+/// Most steps queued between two host synchronisations.
+const MAX_WINDOW: usize = 64;
+
+/// Largest part of the corpus kept in VRAM at once (bytes).
+const CORPUS_VRAM_BYTES: usize = 512 << 20;
+
+/// The training corpus (or a sliding segment of it, when the file is larger
+/// than [`CORPUS_VRAM_BYTES`]) in VRAM, addressed in windows of `stride` bytes.
+struct Corpus<'a> {
+    data: &'a ByteDataset,
+    dev: GpuPtr,
+    stride: usize,
+    /// Windows that fit in the device buffer.
+    cap: usize,
+    /// First window in the device buffer and how many are loaded.
+    first: usize,
+    loaded: usize,
+}
+
+impl<'a> Corpus<'a> {
+    fn new(data: &'a ByteDataset, stride: usize, min_windows: usize, gpu: &mut GpuContext) -> Result<Self, String> {
+        let total = data.len() / stride;
+        if total == 0 {
+            return Err(format!("training file has {} bytes, one window needs {stride}", data.len()));
+        }
+        let cap = (CORPUS_VRAM_BYTES / stride).max(min_windows).min(total);
+        let dev = gpu.alloc_bytes(cap * stride).map_err(|e| format!("alloc corpus: {e}"))?;
+        Ok(Self { data, dev, stride, cap, first: 0, loaded: 0 })
+    }
+
+    /// Make windows `[start, start + n)` resident. Returns the window index
+    /// that sits at the start of the device buffer.
+    fn ensure(&mut self, start: usize, n: usize, gpu: &mut GpuContext) -> Result<usize, String> {
+        if start < self.first || start + n > self.first + self.loaded {
+            let total = self.data.len() / self.stride;
+            let count = self.cap.min(total - start);
+            assert!(n <= count, "corpus segment too small: need {n} windows, have {count}");
+            // The whole file fits: load it from the start, once.
+            let first = if self.cap == total { 0 } else { start };
+            let count = if self.cap == total { total } else { count };
+            let bytes = &self.data.as_slice()[first * self.stride..(first + count) * self.stride];
+            unsafe { gpu.copy_h2d_bytes(bytes, self.dev).map_err(|e| format!("H2D corpus: {e}"))?; }
+            self.first = first;
+            self.loaded = count;
+        }
+        Ok(self.first)
+    }
+}
+
+impl Drop for Corpus<'_> {
+    fn drop(&mut self) {
+        unsafe { iara_hip::ffi::hipFree(self.dev.0); }
+    }
 }
 
 impl BrasaTrainer {
@@ -162,7 +357,6 @@ impl BrasaTrainer {
         println!("  tokens_per_step={}", config.tokens_per_step());
 
         Self {
-            config,
             model,
             global_step: 0,
             accum_loss: 0.0,
@@ -174,6 +368,32 @@ impl BrasaTrainer {
             batch_input_dev: GpuPtr(std::ptr::null_mut()),
             batch_target_dev: GpuPtr(std::ptr::null_mut()),
             batch_buf_cap: 0,
+            garimpo: None,
+            stats_dev: GpuPtr::null(),
+            mask_dev: GpuPtr::null(),
+            mask_host: vec![0.0; config.batch_size.max(1)],
+            idx_scratch: vec![0; config.batch_size.max(1)],
+            stress_rng: crate::model::SimpleRng::new(config.seed ^ 0xbb67_ae85_84ca_a73b),
+            stress_replay: Vec::new(),
+            stress_log: None,
+            interval_selected: 0,
+            interval_samples: 0,
+            cum_contrib: 0,
+            skipped_steps: 0,
+            val_dev: GpuPtr::null(),
+            val_len: 0,
+            last_val_step: u64::MAX,
+            check_prev: Vec::new(),
+            check_buf: Vec::new(),
+            s2_ref: None,
+            ref_dev: GpuPtr::null(),
+            interval_gated: 0,
+            interval_signal: 0.0,
+            interval_wsum: 0.0,
+            last_s2_ema: f32::NAN,
+            last_grad_norm: f32::NAN,
+            ric_stop: None,
+            config,
         }
     }
 
@@ -192,19 +412,378 @@ impl BrasaTrainer {
         if self.gpu_initialized {
             return;
         }
-        println!("  initializing weights (Kaiming uniform, seed=42)...");
-        self.model.init_weights(42, gpu);
+        println!("  initializing weights (Kaiming uniform, seed={})...", self.config.seed);
+        self.model.init_weights(self.config.seed, gpu);
         println!("  initializing RoPE cache...");
         self.model.init_rope_cache(10000.0, gpu);
         println!("  initializing Adam optimizer state...");
         self.model.init_adam(gpu);
+        // Per-step stats buffer + random-mode mask (allocated once).
+        // Layout: see the `stats_dev` field and `stress_s2_weight_f32` ([6..11) S2 slots).
+        self.stats_dev = gpu.alloc_f32(16).expect("alloc stats");
+        unsafe { gpu.fill_f32(self.stats_dev, 0.0, 16).expect("zero stats"); }
+        let b = self.config.batch_size.max(1);
+        self.mask_dev = gpu.alloc_f32(b).expect("alloc stress mask");
+        unsafe { gpu.fill_f32(self.mask_dev, 1.0, b).expect("init stress mask"); }
+        self.ref_dev = gpu.alloc_f32(b).expect("alloc s2 reference");
+        unsafe { gpu.fill_f32(self.ref_dev, 0.0, b).expect("zero s2 reference"); }
         gpu.synchronize().expect("GPU sync after init");
+        self.init_garimpo(gpu);
         self.gpu_initialized = true;
     }
 
-    /// Compute the learning rate for the current step (warmup + cosine).
+    /// Initialize Garimpo scheduler if enabled (device buffers allocated once).
+    fn init_garimpo(&mut self, gpu: &mut GpuContext) {
+        if !self.config.garimpo_enabled { return; }
+        let cfg = crate::garimpo::GarimpoConfig {
+            warmup_steps: self.config.garimpo_warmup,
+            prune_interval: self.config.garimpo_interval.max(1),
+            sigma: self.config.garimpo_sigma,
+            mode: self.config.garimpo_mode,
+            seed: self.config.seed,
+            ..Default::default()
+        };
+        let mut sched = crate::garimpo::GarimpoScheduler::new(cfg);
+        // Track gate_proj [d_ff, d], up_proj [d_ff, d], down_proj [d, d_ff]
+        // of every block; rows = output neurons, fan_in = input dim.
+        for block in &self.model.blocks {
+            for p in block.mlp.params() {
+                let shape = p.shape();
+                assert_eq!(shape.len(), 2, "garimpo expects 2-D MLP weights, got {:?} for {}", shape, p.name());
+                let (n_out, fan_in) = (shape[0], shape[1]);
+                sched.add_layer(
+                    n_out, fan_in,
+                    GpuPtr(p.weight().ptr() as *mut c_void),
+                    GpuPtr(p.grad().ptr() as *mut c_void),
+                    GpuPtr(p.m().ptr() as *mut c_void),
+                    GpuPtr(p.v().ptr() as *mut c_void),
+                    gpu,
+                );
+            }
+        }
+        println!("  garimpo: {} matrices, {} rows tracked, {} params tracked, sigma={:?}, mode={:?}",
+            sched.n_layers(), sched.total_count(), sched.total_tracked_params(),
+            self.config.garimpo_sigma, self.config.garimpo_mode);
+        if let Some(path) = &self.config.garimpo_log {
+            let f = std::fs::File::create(path).expect("cannot create --garimpo-log file");
+            sched.set_log(f);
+        }
+        if let Some(path) = &self.config.garimpo_replay {
+            let text = std::fs::read_to_string(path).expect("cannot read --garimpo-replay file");
+            let rp = crate::garimpo::GarimpoReplay::parse(&text).expect("bad --garimpo-replay file");
+            println!("  garimpo replay: {} evaluations from {}", rp.entries.len(), path.display());
+            sched.set_replay(rp);
+        }
+        self.check_prev = vec![None; sched.n_layers()];
+        if self.config.garimpo_check {
+            let max = (0..sched.n_layers())
+                .filter_map(|i| sched.layer_weight(i).map(|(_, n, f)| n * f)).max().unwrap_or(0);
+            self.check_buf = vec![0.0; max];
+        }
+        self.garimpo = Some(sched);
+    }
+
+    /// garimpo-check: hash frozen and active rows of every tracked matrix.
+    /// When `verify`, compare against the hashes recorded at the previous
+    /// evaluation (frozen set unchanged in between) and print the result.
+    fn garimpo_check(&mut self, step: u64, verify: bool, gpu: &mut GpuContext) {
+        let Some(sched) = self.garimpo.as_ref() else { return; };
+        let mut all_equal = true;
+        let mut frozen_rows = 0usize;
+        let mut active_changed = 0usize;
+        let mut layers_with_frozen = 0usize;
+        for li in 0..sched.n_layers() {
+            let (w, n_out, fan_in) = sched.layer_weight(li).unwrap();
+            let buf = &mut self.check_buf[..n_out * fan_in];
+            unsafe { gpu.copy_d2h(w, buf).expect("D2H garimpo-check weights"); }
+            let mask = sched.frozen_mask(li).unwrap();
+            if verify {
+                if let Some((hf_prev, ha_prev, rows_prev)) = self.check_prev[li] {
+                    // Hash the rows that were frozen when recorded (same mask: decisions only change at evaluations).
+                    let (hf, rows) = hash_rows(buf, n_out, fan_in, |j| mask[j]);
+                    let (ha, _) = hash_rows(buf, n_out, fan_in, |j| !mask[j]);
+                    if rows > 0 {
+                        layers_with_frozen += 1;
+                        frozen_rows += rows;
+                        if hf != hf_prev || rows != rows_prev { all_equal = false; }
+                    }
+                    if ha != ha_prev { active_changed += 1; }
+                }
+            } else {
+                let (hf, rows) = hash_rows(buf, n_out, fan_in, |j| mask[j]);
+                let (ha, _) = hash_rows(buf, n_out, fan_in, |j| !mask[j]);
+                self.check_prev[li] = Some((hf, ha, rows));
+            }
+        }
+        if verify {
+            println!(
+                "garimpo-check step {} | frozen rows {} in {} matrices | frozen weights bit-identical since previous eval: {} | matrices whose active rows changed: {}/{}",
+                step, frozen_rows, layers_with_frozen, if all_equal { "YES" } else { "NO" },
+                active_changed, sched.n_layers(),
+            );
+        }
+    }
+
+    /// Forward-only loss over consecutive non-overlapping windows of the
+    /// held-out file, in whole batches. One scalar D2H. Prints a `val step ...` line.
+    pub fn evaluate_val(&mut self, gpu: &mut GpuContext) -> Option<f64> {
+        if self.val_dev.is_null() { return None; }
+        let seq_len = self.config.model.max_seq_len;
+        let window = seq_len + 1;
+        let n_win = self.val_len / window;
+        if n_win == 0 { return None; }
+        let t_val = Instant::now();
+        let target = GpuPtr((self.val_dev.0 as usize + 1) as *mut c_void);
+        let sum = self.model.eval_batches(
+            self.val_dev, target, window, seq_len, n_win, self.config.batch_size.max(1), gpu);
+        let loss = sum as f64 / n_win as f64;
+        println!("val step {} | loss {:.6} | bpb {:.6} | windows {}",
+            self.global_step, loss, loss / std::f64::consts::LN_2, n_win);
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        self.last_val_step = self.global_step;
+        // Keep training throughput (bytes/s) free of eval time.
+        self.interval_start += t_val.elapsed();
+        Some(loss)
+    }
+
+    /// Upload the held-out file once and set up stress logging/replay.
+    fn prepare_run(&mut self, gpu: &mut GpuContext) -> Result<(), String> {
+        if let Some(path) = &self.config.val_path {
+            let data = std::fs::read(path).map_err(|e| format!("cannot read val data: {e}"))?;
+            let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val: {e}"))?;
+            unsafe { gpu.copy_h2d_bytes(&data, ptr).map_err(|e| format!("H2D val: {e}"))?; }
+            self.val_dev = ptr;
+            self.val_len = data.len();
+            println!("  val: {} ({} bytes, {} windows of {})", path.display(), data.len(),
+                data.len() / (self.config.model.max_seq_len + 1), self.config.model.max_seq_len + 1);
+        }
+        use crate::stress::StressMode;
+        let mode = self.config.stress_mode;
+        if mode != StressMode::Off {
+            println!("  stress: mode={:?} threshold={} max_scale={} ema_alpha={} gate_factor={} warmup={}",
+                mode, self.config.stress_threshold, self.config.stress_max_scale,
+                self.config.stress_ema_alpha, self.config.stress_gate_factor, self.config.stress_warmup);
+        }
+        if mode.needs_replay() {
+            let path = self.config.stress_replay.as_ref()
+                .ok_or("--stress-mode random|s2-*-random needs --stress-replay FILE")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read stress replay: {e}"))?;
+            self.stress_replay = crate::stress::parse_stress_replay(&text)?;
+            println!("  stress replay: {} steps from {}", self.stress_replay.len(), path.display());
+        }
+        if mode.is_s2() {
+            let (w_lo, w_hi) = mode.s2_weights(self.config.stress_s2_weight);
+            println!("  stress s2: w_lo={} w_hi={} normalisation={:?} replay/log count = {} | reference = online byte trigram (k=4, back-off to bigram/unigram)",
+                w_lo, w_hi, mode.normalisation(),
+                if mode.s2_count_is_gated() { "gated (up-weighted) samples" } else { "trained samples" });
+            self.s2_ref = Some(crate::stress::TrigramRef::new());
+        }
+        if let Some(path) = &self.config.stress_log {
+            let f = std::fs::File::create(path).map_err(|e| format!("cannot create stress log: {e}"))?;
+            let mut w = std::io::BufWriter::new(f);
+            if mode.is_s2() {
+                use std::io::Write;
+                writeln!(w, "# step count gated trained weight_sum mean_s2 ema_s2_after_step | count = {} | mode {:?}",
+                    if mode.s2_count_is_gated() { "gated" } else { "trained" }, mode)
+                    .map_err(|e| format!("stress log: {e}"))?;
+            }
+            self.stress_log = Some(w);
+        }
+        if self.config.garimpo_stop {
+            if self.val_dev.is_null() || self.config.val_every == 0 {
+                return Err("--garimpo-stop needs --val-data and --val-every N > 0".into());
+            }
+            println!("  garimpo-stop (G5): test on the held-out loss every {} steps from the 20th check; act={}",
+                self.config.val_every, self.config.garimpo_stop_act);
+            self.ric_stop = Some(crate::garimpo::RicStop::new());
+        }
+        Ok(())
+    }
+
+    /// Stress arm of this run in the form the batched kernel takes.
+    fn stress_args(&self) -> crate::batched::StressArgs {
+        use crate::stress::{Normalisation, StressMode};
+        let c = &self.config;
+        let mode = c.stress_mode;
+        if mode == StressMode::Off {
+            return crate::batched::StressArgs::OFF;
+        }
+        let norm = match mode.normalisation() {
+            Normalisation::BatchSize => 0,
+            Normalisation::Count => 1,
+            Normalisation::WeightSum => 2,
+        };
+        let (family, p0, p1, p2) = if mode.is_s2() {
+            let (w_lo, w_hi) = mode.s2_weights(c.stress_s2_weight);
+            (2, w_lo, w_hi, 0.0)
+        } else {
+            (1, c.stress_threshold, 0.1, c.stress_max_scale)
+        };
+        crate::batched::StressArgs {
+            code: family | mode.kernel_code() << 4 | norm << 8,
+            p0, p1, p2,
+            ema_alpha: c.stress_ema_alpha,
+            gate_factor: c.stress_gate_factor,
+        }
+    }
+
+    /// Number of steps that can be queued before the host must look at the
+    /// device: up to the next logging / evaluation / checkpoint boundary.
+    fn window_len(&self, full_batches_left: usize, max_steps: u64) -> usize {
+        if self.garimpo.is_some() || (self.config.profile && self.global_step < 10) {
+            return 1;
+        }
+        let g = self.global_step;
+        let mut w = MAX_WINDOW as u64;
+        for every in [self.config.log_every as u64, self.config.val_every as u64, self.config.ckpt_every as u64] {
+            if every > 0 { w = w.min(every - g % every); }
+        }
+        w.min(max_steps - g).min(full_batches_left as u64).max(1) as usize
+    }
+
+    /// Per-sample REFERENCE path (not used by `train`; kept so tests can
+    /// compare the batched step against it).
+    ///
+    /// Forward + (weighted) backward for every sample of the batch already
+    /// in `batch_input_dev`/`batch_target_dev`. Gradients accumulate; the
+    /// batch loss sum goes to `stats[0]`, the contributing count to `stats[1]`.
+    /// No D2H. Returns (fwd, bwd) host times (only meaningful when profiling).
+    fn accumulate_batch_reference(
+        &mut self,
+        batch_size: usize,
+        seq_len: usize,
+        profiling: bool,
+        gpu: &mut GpuContext,
+    ) -> (std::time::Duration, std::time::Duration) {
+        use crate::stress::StressMode;
+        let mode = self.config.stress_mode;
+        let stress_on = mode != StressMode::Off;
+        let warmup = self.global_step < self.config.stress_warmup;
+        let w_dev = GpuPtr((self.stats_dev.0 as usize + 2 * 4) as *mut c_void);
+        let mut t_fwd = std::time::Duration::ZERO;
+        let mut t_bwd = std::time::Duration::ZERO;
+        for s in 0..batch_size {
+            let offset = s * seq_len;
+            let in_ptr = GpuPtr((self.batch_input_dev.0 as usize + offset) as *mut c_void);
+            let tgt_ptr = GpuPtr((self.batch_target_dev.0 as usize + offset) as *mut c_void);
+
+            let tf = Instant::now();
+            self.model.forward_loss_gpu_dev_accum(in_ptr, tgt_ptr, seq_len, self.stats_dev, gpu);
+            if profiling { gpu.synchronize().ok(); }
+            t_fwd += tf.elapsed();
+
+            if mode.is_s2() {
+                // S2 = loss - ref_nll[s], gate and EMA on device; the weight
+                // scales only this sample's backward seed.
+                let (w_lo, w_hi) = mode.s2_weights(self.config.stress_s2_weight);
+                unsafe {
+                    gpu.stress_s2_weight(
+                        self.model.last_loss_sum_dev(), self.stats_dev, self.mask_dev, self.ref_dev,
+                        s, batch_size, mode.kernel_code(), 1.0 / seq_len as f32,
+                        w_lo, w_hi, self.config.stress_ema_alpha, self.config.stress_gate_factor, warmup,
+                    ).expect("stress_s2_weight");
+                }
+                self.model.scale_backward_seed(w_dev, gpu);
+            } else if stress_on {
+                // Weight computed on device from this sample's loss; it scales
+                // only this sample's backward seed (backward is linear in it).
+                unsafe {
+                    gpu.stress_sample_weight(
+                        self.model.last_loss_sum_dev(), self.stats_dev, self.mask_dev,
+                        s, mode.kernel_code(), 1.0 / seq_len as f32,
+                        self.config.stress_threshold, 0.1, self.config.stress_max_scale,
+                        self.config.stress_ema_alpha, self.config.stress_gate_factor, warmup,
+                    ).expect("stress_sample_weight");
+                }
+                self.model.scale_backward_seed(w_dev, gpu);
+            }
+
+            let tb = Instant::now();
+            self.model.backward_gpu(gpu);
+            if profiling { gpu.synchronize().ok(); }
+            t_bwd += tb.elapsed();
+        }
+        (t_fwd, t_bwd)
+    }
+
+    /// Test/diagnostic helper (not used in training): run the batched training
+    /// forward/backward (`one_call`) or the per-sample reference path on a host batch with an optional random-mode mask, and return all
+    /// parameter gradients concatenated plus the per-sample weights (read
+    /// back one D2H per sample — diagnostic only).
+    pub fn debug_accumulate(
+        &mut self,
+        input: &[u8],
+        target: &[u8],
+        batch_size: usize,
+        seq_len: usize,
+        mask: Option<&[f32]>,
+        one_call: bool,
+        gpu: &mut GpuContext,
+    ) -> (Vec<f32>, Vec<f32>) {
+        self.ensure_gpu_init(gpu);
+        let total = batch_size * seq_len;
+        if total > self.batch_buf_cap {
+            self.batch_input_dev = gpu.alloc_bytes(total).expect("alloc");
+            self.batch_target_dev = gpu.alloc_bytes(total).expect("alloc");
+            self.batch_buf_cap = total;
+        }
+        unsafe {
+            gpu.copy_h2d_bytes(&input[..total], self.batch_input_dev).unwrap();
+            gpu.copy_h2d_bytes(&target[..total], self.batch_target_dev).unwrap();
+            gpu.fill_f32(self.stats_dev, 0.0, 5).unwrap();
+            if let Some(m) = mask { gpu.copy_h2d(m, self.mask_dev).unwrap(); }
+        }
+        self.model.zero_grad(gpu);
+        let mut weights = Vec::new();
+        // Same per-sample path as training, one sample at a time so the weight can be read.
+        let saved_in = self.batch_input_dev;
+        let saved_tgt = self.batch_target_dev;
+        if one_call {
+            // Exactly the training calls: whole batch, one forward and one backward.
+            let stress = self.stress_args();
+            self.model.ensure_batch(batch_size, seq_len, 1, gpu);
+            self.model.begin_window(&[StepCtl::default()], mask, None, gpu);
+            let io = BatchInput {
+                input: saved_in, target: saved_tgt, stride: seq_len, batch: batch_size, seq_len,
+            };
+            self.model.forward_batch(&io, &stress, gpu);
+            self.model.backward_batch(false, gpu);
+            weights = self.model.sample_weights(batch_size);
+        }
+        for s in 0..(if one_call { 0 } else { batch_size }) {
+            // Shift the batch pointers so the reference path sees sample s as index 0,
+            // but the kernel must see the real sample index for the mask: handled by
+            // passing a 1-sample batch whose mask slot 0 holds mask[s].
+            self.batch_input_dev = GpuPtr((saved_in.0 as usize + s * seq_len) as *mut c_void);
+            self.batch_target_dev = GpuPtr((saved_tgt.0 as usize + s * seq_len) as *mut c_void);
+            if let Some(m) = mask {
+                unsafe { gpu.copy_h2d(&m[s..s + 1], self.mask_dev).unwrap(); }
+            }
+            self.accumulate_batch_reference(1, seq_len, false, gpu);
+            let mut w = [0.0f32; 1];
+            unsafe { gpu.copy_d2h(GpuPtr((self.stats_dev.0 as usize + 8) as *mut c_void), &mut w).unwrap(); }
+            weights.push(w[0]);
+        }
+        self.batch_input_dev = saved_in;
+        self.batch_target_dev = saved_tgt;
+        let mut grads = Vec::new();
+        for p in self.model.params() {
+            let mut g = vec![0.0f32; p.len()];
+            unsafe { gpu.copy_d2h(GpuPtr(p.grad().ptr() as *mut c_void), &mut g).unwrap(); }
+            grads.extend_from_slice(&g);
+        }
+        (grads, weights)
+    }
+
+    /// Learning rate at the current step.
     fn current_lr(&self) -> f32 {
-        let step = self.global_step as f32;
+        self.lr_at(self.global_step)
+    }
+
+    /// Learning rate of step index `step` (warmup + cosine).
+    fn lr_at(&self, step: u64) -> f32 {
+        let step = step as f32;
         let warmup = self.config.warmup_steps as f32;
 
         if step < warmup {
@@ -230,8 +809,17 @@ impl BrasaTrainer {
     ///
     /// Opens the data file, iterates through epochs, and trains the model.
     /// Returns the final metrics.
+    ///
+    /// Steps are issued in windows that end at the next logging, evaluation
+    /// or checkpoint boundary. The corpus lives in VRAM, and everything the
+    /// steps of a window need from the host (learning rates, corpus
+    /// positions, random-arm masks, S2 reference NLLs) is uploaded once before
+    /// the window; the per-step records are read back once after it. Inside a
+    /// window the host only queues launches. Garimpo runs use windows of one
+    /// step (the scheduler needs the loss of every step).
     pub fn train(&mut self, gpu: &mut GpuContext) -> Result<BrasaMetrics, String> {
         self.ensure_gpu_init(gpu);
+        self.prepare_run(gpu)?;
 
         let dataset = ByteDataset::open(&self.config.data_path)
             .map_err(|e| format!("cannot open data: {e}"))?;
@@ -241,14 +829,15 @@ impl BrasaTrainer {
 
         let n_params = self.model.n_params();
         let seq_len = self.config.model.max_seq_len;
+        let stride = seq_len + 1;
+        let bsz = self.config.batch_size.max(1);
+        let n_samples = dataset.num_samples(seq_len);
+        let batches_per_epoch = dataset.num_batches(bsz, seq_len);
 
-        // Compute total training steps for cosine decay horizon.
-        {
-            let probe_loader = ByteLoader::new(&dataset, self.config.batch_size, seq_len);
-            let steps_per_epoch = probe_loader.batches_per_epoch() as u64;
-            self.total_steps = steps_per_epoch * self.config.epochs as u64;
-            println!("  total_steps={} (cosine decay horizon)", self.total_steps);
-        }
+        // Total training steps for the cosine decay horizon.
+        self.total_steps = batches_per_epoch as u64 * self.config.epochs as u64;
+        println!("  total_steps={} (cosine decay horizon)", self.total_steps);
+
         let mut last_metrics = BrasaMetrics {
             step: 0,
             epoch: 0,
@@ -259,133 +848,139 @@ impl BrasaTrainer {
             active_params: n_params,
         };
 
+        // Store every activation when that keeps the card under 80 % of its
+        // VRAM; otherwise keep block inputs only and recompute in the backward.
+        let (free, total) = iara_hip::mem_info().map_err(|e| format!("VRAM query: {e}"))?;
+        let used = total - free;
+        let budget = total / 5 * 4;
+        let stored = self.model.batch_bytes(bsz, seq_len, false);
+        let lean = self.model.batch_bytes(bsz, seq_len, true);
+        let recompute = used + stored > budget;
+        if recompute && used + lean > budget {
+            return Err(format!("batch {bsz} needs {:.1} GB of activations even with recompute; 80 % of VRAM leaves {:.1} GB",
+                lean as f64 / 1e9, budget.saturating_sub(used) as f64 / 1e9));
+        }
+        self.model.set_recompute_blocks(recompute);
+        println!("  activations: {} ({:.2} GB for batch {bsz})",
+            if recompute { "block inputs stored, blocks recomputed in backward" } else { "stored" },
+            (if recompute { lean } else { stored }) as f64 / 1e9);
+        // Parts per matrix product: built-in table, or the given file (tuned
+        // and written on first use, then only read: same file, same results).
+        {
+            let n = bsz * seq_len;
+            let shapes = self.model.gemm_shapes();
+            if let Some(path) = &self.config.gemm_plan {
+                let mut plan = match std::fs::read_to_string(path) {
+                    Ok(t) => crate::gemm_plan::GemmPlan::parse(&t)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                    Err(e) => return Err(format!("cannot read GEMM plan {}: {e}", path.display())),
+                };
+                if !plan.covers(n, &shapes) {
+                    let t = Instant::now();
+                    plan.tune(n, &shapes, gpu)?;
+                    std::fs::write(path, plan.to_text())
+                        .map_err(|e| format!("cannot write GEMM plan {}: {e}", path.display()))?;
+                    println!("  gemm plan: tuned for {n} rows in {:.1} s, written to {}", t.elapsed().as_secs_f64(), path.display());
+                }
+                self.model.gemm_plan = plan;
+            }
+            let known = shapes.iter().filter(|s| self.model.gemm_plan.get(n, s.0, s.1).is_some()).count();
+            println!("  gemm plan: {known}/{} products planned for {n} rows on {}{}", shapes.len(), iara_kernels::GPU_ARCH,
+                if known < shapes.len() { " (the others run as plain GEMMs; --gemm-plan FILE tunes them once)" } else { "" });
+        }
+        // Everything the loop needs is allocated here, once.
+        self.model.ensure_batch(bsz, seq_len, MAX_WINDOW, gpu);
+        let stress = self.stress_args();
+        let is_s2 = self.config.stress_mode.is_s2();
+        let needs_replay = self.config.stress_mode.needs_replay();
+        let mut corpus = Corpus::new(&dataset, stride, bsz * MAX_WINDOW, gpu)?;
+        let mut ctl = vec![StepCtl::default(); MAX_WINDOW];
+        let mut records = vec![0.0f32; MAX_WINDOW * STATE_WORDS];
+        let mut mask_tab = vec![0.0f32; if needs_replay { MAX_WINDOW * bsz } else { 0 }];
+        let mut ref_tab = vec![0.0f32; if is_s2 { MAX_WINDOW * bsz } else { 0 }];
+        let mut host_batch = crate::data::ByteBatch {
+            input: Vec::new(), target: Vec::new(), seq_len, batch_size: bsz,
+        };
+
         self.interval_start = Instant::now();
 
-        for epoch in 0..self.config.epochs {
-            let mut loader = ByteLoader::new(&dataset, self.config.batch_size, seq_len);
-
+        let max_steps = self.config.max_steps.unwrap_or(u64::MAX);
+        let mut stopped_early = false;
+        'epochs: for epoch in 0..self.config.epochs {
             println!("epoch {}/{}: {} batches",
-                epoch + 1, self.config.epochs, loader.batches_per_epoch());
+                epoch + 1, self.config.epochs, batches_per_epoch);
 
-            while let Some(batch) = loader.next_batch() {
-                let bytes_in_batch = batch.batch_size * batch.seq_len;
-                let profiling = self.config.profile && self.global_step < 10;
+            let mut batch_idx = 0usize;
+            while batch_idx < batches_per_epoch {
+                if self.global_step >= max_steps {
+                    break 'epochs;
+                }
+                // ── 1. Window: full batches, or the short last batch alone ──
+                let full_left = (n_samples / bsz).saturating_sub(batch_idx);
+                let (b, k) = if full_left > 0 {
+                    (bsz, self.window_len(full_left, max_steps))
+                } else {
+                    (n_samples - batch_idx * bsz, 1)
+                };
+                let sample0 = batch_idx * bsz;
+                let base = corpus.ensure(sample0, b * k, gpu)?;
 
-                // ── 1. Zero gradients ───────────────────────────────
-                let t0 = Instant::now();
-                self.model.zero_grad(gpu);
-                if profiling { gpu.synchronize().ok(); }
-                let t_zero_grad = t0.elapsed();
-
-                // ── 2. Forward + loss on GPU ────────────────────────
-                let t1 = Instant::now();
-                let total_bytes = batch.batch_size * batch.seq_len;
-                if total_bytes > self.batch_buf_cap {
-                    if !self.batch_input_dev.is_null() {
-                        unsafe {
-                            iara_hip::ffi::hipFree(self.batch_input_dev.0);
-                            iara_hip::ffi::hipFree(self.batch_target_dev.0);
+                // ── 2. Host inputs of every step, one upload ────────
+                for i in 0..k {
+                    let step = self.global_step + i as u64;
+                    ctl[i] = StepCtl {
+                        lr: self.lr_at(step),
+                        clip: self.config.max_grad_norm,
+                        warmup: step < self.config.stress_warmup,
+                        sample0: sample0 + i * b - base,
+                    };
+                    if needs_replay {
+                        // Random arms: k = count replayed from the paired run for this step.
+                        let cnt = *self.stress_replay.get(step as usize)
+                            .ok_or_else(|| format!("stress replay has no entry for step {}", step + 1))?;
+                        if cnt as usize > b {
+                            return Err(format!("stress replay count {cnt} > batch {b} at step {}", step + 1));
                         }
+                        crate::stress::random_mask(&mut self.mask_host, b, cnt as usize,
+                            &mut self.stress_rng, &mut self.idx_scratch);
+                        mask_tab[i * b..(i + 1) * b].copy_from_slice(&self.mask_host[..b]);
                     }
-                    self.batch_input_dev = gpu.alloc_bytes(total_bytes)
-                        .expect("alloc batch input bytes");
-                    self.batch_target_dev = gpu.alloc_bytes(total_bytes)
-                        .expect("alloc batch target bytes");
-                    self.batch_buf_cap = total_bytes;
-                }
-                unsafe {
-                    gpu.copy_h2d_bytes(&batch.input[..total_bytes], self.batch_input_dev)
-                        .expect("H2D batch input");
-                    gpu.copy_h2d_bytes(&batch.target[..total_bytes], self.batch_target_dev)
-                        .expect("H2D batch target");
-                }
-                if profiling { gpu.synchronize().ok(); }
-                let t_h2d = t1.elapsed();
-
-                let loss_accum_dev = self.model.loss_accum_dev(gpu);
-                unsafe {
-                    gpu.fill_f32(loss_accum_dev, 0.0, 1)
-                        .expect("zero loss accumulator");
-                }
-
-                let t2 = Instant::now();
-                let mut t_fwd_total = std::time::Duration::ZERO;
-                let mut t_bwd_total = std::time::Duration::ZERO;
-
-                for s in 0..batch.batch_size {
-                    let offset = s * batch.seq_len;
-                    let in_ptr = GpuPtr((self.batch_input_dev.0 as usize + offset) as *mut c_void);
-                    let tgt_ptr = GpuPtr((self.batch_target_dev.0 as usize + offset) as *mut c_void);
-
-                    let tf = Instant::now();
-                    self.model.forward_loss_gpu_dev_accum(
-                        in_ptr, tgt_ptr, batch.seq_len, loss_accum_dev, gpu,
-                    );
-                    if profiling { gpu.synchronize().ok(); }
-                    t_fwd_total += tf.elapsed();
-
-                    let tb = Instant::now();
-                    self.model.backward_gpu(gpu);
-                    if profiling { gpu.synchronize().ok(); }
-                    t_bwd_total += tb.elapsed();
-                }
-                let t_fwd_bwd = t2.elapsed();
-
-                // Single D2H for the entire batch loss.
-                let mut batch_loss_buf = [0.0f32; 1];
-                unsafe {
-                    gpu.copy_d2h(loss_accum_dev, &mut batch_loss_buf)
-                        .expect("D2H batch loss");
-                }
-                let mean_loss = batch_loss_buf[0] as f64 / batch.batch_size as f64;
-
-                // ── 3b. Scale gradients by 1/batch_size ────────────
-                let t3 = Instant::now();
-                if batch.batch_size > 1 {
-                    let scale = 1.0 / batch.batch_size as f32;
-                    for p in self.model.params_mut() {
-                        let n = p.len();
-                        let g_ptr = GpuPtr(p.grad().ptr() as *mut c_void);
-                        unsafe {
-                            gpu.scale_f32(g_ptr, g_ptr, scale, n)
-                                .expect("scale gradients by 1/batch_size");
-                        }
+                    if let Some(r) = self.s2_ref.as_mut() {
+                        // Scored with the counts of previous steps, then added.
+                        // Depends on the data only, so a window can be prepared ahead.
+                        dataset.fill_batch(batch_idx + i, bsz, seq_len, &mut host_batch);
+                        let n = b * seq_len;
+                        r.score_then_add(&host_batch.input[..n], &host_batch.target[..n],
+                            b, seq_len, &mut ref_tab[i * b..(i + 1) * b]);
                     }
                 }
-                if profiling { gpu.synchronize().ok(); }
-                let t_grad_scale = t3.elapsed();
+                self.model.begin_window(&ctl[..k],
+                    needs_replay.then(|| &mask_tab[..k * b]), is_s2.then(|| &ref_tab[..k * b]), gpu);
 
-                // ── 4. AdamW optimizer step ──────────────────────────
-                let t4 = Instant::now();
-                let lr = self.current_lr();
-                self.model.adam_step(
-                    lr, 0.9, 0.999, 1e-8, self.config.weight_decay, gpu,
-                );
-                if profiling { gpu.synchronize().ok(); }
-                let t_adam = t4.elapsed();
-
-                if profiling {
-                    let t_total = t0.elapsed();
-                    eprintln!("[profile step {}] total={:.1}ms | zero_grad={:.1}ms h2d={:.1}ms fwd={:.1}ms bwd={:.1}ms grad_scale={:.1}ms adam={:.1}ms | fwd/sample={:.1}ms bwd/sample={:.1}ms",
-                        self.global_step,
-                        t_total.as_secs_f64() * 1000.0,
-                        t_zero_grad.as_secs_f64() * 1000.0,
-                        t_h2d.as_secs_f64() * 1000.0,
-                        t_fwd_total.as_secs_f64() * 1000.0,
-                        t_bwd_total.as_secs_f64() * 1000.0,
-                        t_grad_scale.as_secs_f64() * 1000.0,
-                        t_adam.as_secs_f64() * 1000.0,
-                        t_fwd_total.as_secs_f64() * 1000.0 / batch.batch_size as f64,
-                        t_bwd_total.as_secs_f64() * 1000.0 / batch.batch_size as f64,
-                    );
+                // ── 3. Queue the steps ──────────────────────────────
+                let io = BatchInput {
+                    input: corpus.dev,
+                    target: GpuPtr((corpus.dev.0 as usize + 1) as *mut c_void),
+                    stride, batch: b, seq_len,
+                };
+                if self.garimpo.is_some() {
+                    self.garimpo_step(&io, &stress, &mut records[..STATE_WORDS], gpu)?;
+                } else {
+                    let profiling = self.config.profile && self.global_step < 10;
+                    for _ in 0..k {
+                        self.train_step(&io, &stress, profiling, gpu);
+                    }
+                    // ── 4. One read-back for the whole window ───────
+                    self.model.read_window(&mut records[..k * STATE_WORDS], gpu);
                 }
 
-                // Accumulate metrics.
-                self.accum_loss += mean_loss;
-                self.accum_count += 1;
-                self.interval_bytes += bytes_in_batch;
-
-                self.global_step += 1;
+                // ── 5. Bookkeeping, step by step ────────────────────
+                for rec in records[..k * STATE_WORDS].chunks_exact(STATE_WORDS) {
+                    self.record_step(rec, b)?;
+                    self.interval_bytes += b * seq_len;
+                    self.global_step += 1;
+                }
+                batch_idx += k;
 
                 // Logging.
                 if self.config.log_every > 0
@@ -393,8 +988,26 @@ impl BrasaTrainer {
                 {
                     last_metrics = self.emit_metrics(epoch);
                     println!("{}", last_metrics.log_line());
-                    use std::io::Write;
-                    std::io::stdout().flush().ok();
+                    self.log_interval();
+                }
+
+                // Held-out evaluation.
+                if self.config.val_every > 0
+                    && self.global_step % self.config.val_every as u64 == 0
+                {
+                    let v = self.evaluate_val(gpu);
+                    // G5 stop test: host arithmetic on the scalar just read.
+                    if let (Some(rs), Some(v)) = (self.ric_stop.as_mut(), v) {
+                        if let Some(d) = rs.observe(self.global_step, v) {
+                            println!("{}", d.log_line(rs.first_stop()));
+                            use std::io::Write;
+                            std::io::stdout().flush().ok();
+                            if d.stop && self.config.garimpo_stop_act {
+                                println!("garimpo-stop: stopping training at step {} (--garimpo-stop-act)", self.global_step);
+                                stopped_early = true;
+                            }
+                        }
+                    }
                 }
 
                 // Checkpoint.
@@ -403,7 +1016,25 @@ impl BrasaTrainer {
                 {
                     self.save_checkpoint()?;
                 }
+                if stopped_early {
+                    break 'epochs;
+                }
             }
+        }
+        if let Some(rs) = self.ric_stop.as_ref() {
+            println!("garimpo-stop summary | first_stop {} | checks {} | acted {}",
+                rs.first_stop().map_or("none".to_string(), |s| s.to_string()),
+                rs.checks(), stopped_early);
+        }
+
+        if let Some(w) = self.stress_log.as_mut() {
+            use std::io::Write;
+            w.flush().map_err(|e| format!("stress log: {e}"))?;
+        }
+
+        // Final held-out evaluation (skip if just evaluated at this step).
+        if self.config.val_path.is_some() && self.last_val_step != self.global_step {
+            self.evaluate_val(gpu);
         }
 
         // Final checkpoint.
@@ -420,6 +1051,155 @@ impl BrasaTrainer {
         println!("final: {}", last_metrics.log_line());
 
         Ok(last_metrics)
+    }
+
+    /// One optimizer step over the whole batch: launches only, no upload, no
+    /// read-back, no allocation. With `profiling`, waits after each phase and
+    /// prints its time.
+    fn train_step(&mut self, io: &BatchInput, stress: &crate::batched::StressArgs, profiling: bool, gpu: &mut GpuContext) {
+        let t0 = Instant::now();
+        let mut mark = [std::time::Duration::ZERO; 3];
+        self.model.forward_batch(io, stress, gpu);
+        if profiling { gpu.synchronize().ok(); mark[0] = t0.elapsed(); }
+        self.model.backward_batch(false, gpu);
+        if profiling { gpu.synchronize().ok(); mark[1] = t0.elapsed(); }
+        self.model.optimizer_step_batch(0.9, 0.999, 1e-8, self.config.weight_decay, gpu);
+        if profiling {
+            gpu.synchronize().ok();
+            mark[2] = t0.elapsed();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            eprintln!("[profile step {}] total={:.1}ms | fwd={:.1}ms bwd={:.1}ms opt={:.1}ms | batch={}",
+                self.global_step, ms(mark[2]), ms(mark[0]), ms(mark[1] - mark[0]), ms(mark[2] - mark[1]), io.batch);
+        }
+    }
+
+    /// One step of a Garimpo run: the same batched forward/backward, then
+    /// tracking, evaluation and the masked per-parameter AdamW.
+    fn garimpo_step(&mut self, io: &BatchInput, stress: &crate::batched::StressArgs, rec: &mut [f32], gpu: &mut GpuContext) -> Result<(), String> {
+        let step_no = self.global_step + 1;
+        self.model.forward_batch(io, stress, gpu);
+        self.model.backward_batch(false, gpu);
+        self.model.normalise_grads_batch(gpu);
+        self.model.read_window(rec, gpu);
+        let mean_loss = rec[0] as f64 / io.batch as f64;
+        // EMA sees the normalised gradient before any freeze mask and
+        // the weights before this step's AdamW update.
+        let is_eval = {
+            let sched = self.garimpo.as_mut().unwrap();
+            sched.record_loss(mean_loss as f32);
+            sched.track(gpu);
+            sched.should_evaluate(step_no)
+        };
+        if is_eval {
+            if self.config.garimpo_check {
+                self.garimpo_check(step_no, true, gpu);
+            }
+            let stats = self.garimpo.as_mut().unwrap().evaluate(step_no, gpu)?;
+            println!("{}", stats.log_line());
+            if self.config.garimpo_check {
+                self.garimpo_check(step_no, false, gpu);
+            }
+            use std::io::Write;
+            std::io::stdout().flush().ok();
+        }
+        // After normalisation and tracking, before AdamW.
+        self.model.clip_grad_norm(self.config.max_grad_norm, gpu);
+        if self.config.max_grad_norm > 0.0
+            && self.config.log_every > 0 && step_no % self.config.log_every as u64 == 0
+        {
+            rec[12] = self.model.last_grad_norm(gpu).unwrap_or(f32::NAN);
+        }
+        let lr = self.lr_at(self.global_step);
+        let masks = self.garimpo.as_ref().unwrap().masks();
+        self.model.adam_step_masked(lr, 0.9, 0.999, 1e-8, self.config.weight_decay, masks, gpu);
+        Ok(())
+    }
+
+    /// Host bookkeeping of one finished step from its device record.
+    fn record_step(&mut self, rec: &[f32], bsz: usize) -> Result<(), String> {
+        let step_no = self.global_step + 1;
+        let mode = self.config.stress_mode;
+        let is_s2 = mode.is_s2();
+        let mean_loss = rec[0] as f64 / bsz as f64;
+        let count = rec[1] as u64;
+        let gated = if is_s2 { rec[9] as u64 } else { 0 };
+        let wsum = rec[10];
+        // Count written to the log and replayed by the paired control.
+        let log_count = if is_s2 && mode.s2_count_is_gated() { gated } else { count };
+        if mode.needs_replay() {
+            let k = self.stress_replay[self.global_step as usize];
+            if log_count != k as u64 {
+                return Err(format!("random arm: device counted {log_count} samples, replay says {k} (step {step_no})"));
+            }
+        }
+        self.interval_selected += count;
+        self.interval_samples += bsz as u64;
+        self.cum_contrib += count;
+        if is_s2 {
+            self.interval_gated += gated;
+            self.interval_signal += rec[6] as f64;
+            self.interval_wsum += wsum as f64;
+            self.last_s2_ema = rec[7];
+        }
+        if rec[11] == 0.0 {
+            // Nothing selected: the device skipped the optimizer step.
+            self.skipped_steps += 1;
+        } else {
+            self.last_grad_norm = rec[12];
+        }
+        if let Some(w) = self.stress_log.as_mut() {
+            use std::io::Write;
+            if is_s2 {
+                writeln!(w, "{step_no} {log_count} {gated} {count} {wsum} {:.6} {:.6}",
+                    rec[6] / bsz as f32, rec[7])
+                    .map_err(|e| format!("stress log: {e}"))?;
+            } else {
+                writeln!(w, "{step_no} {count}").map_err(|e| format!("stress log: {e}"))?;
+            }
+        }
+        self.accum_loss += mean_loss;
+        self.accum_count += 1;
+        Ok(())
+    }
+
+    /// Gradient-norm and stress lines of a logging step; resets the interval counters.
+    fn log_interval(&mut self) {
+        if self.config.max_grad_norm > 0.0 {
+            println!("grad step {} | pre-clip norm {:.4} | max {}",
+                self.global_step, self.last_grad_norm, self.config.max_grad_norm);
+        }
+        if self.config.stress_mode != crate::stress::StressMode::Off {
+            println!(
+                "stress step {} | selected_frac {:.4} | selected {}/{} | contrib_backward_cum {} | skipped_steps {}",
+                self.global_step,
+                self.interval_selected as f64 / self.interval_samples.max(1) as f64,
+                self.interval_selected, self.interval_samples,
+                self.cum_contrib, self.skipped_steps,
+            );
+            if self.config.stress_mode.is_s2() {
+                let n = self.interval_samples.max(1) as f64;
+                println!(
+                    "s2 step {} | gated_frac {:.4} | gated {}/{} | trained {}/{} | mean_s2 {:.5} | ema_s2 {:.5} | mean_weight {:.4}",
+                    self.global_step,
+                    self.interval_gated as f64 / n,
+                    self.interval_gated, self.interval_samples,
+                    self.interval_selected, self.interval_samples,
+                    self.interval_signal / n, self.last_s2_ema,
+                    self.interval_wsum / n,
+                );
+            }
+            if let Some(w) = self.stress_log.as_mut() {
+                use std::io::Write;
+                w.flush().ok();
+            }
+        }
+        self.interval_selected = 0;
+        self.interval_samples = 0;
+        self.interval_gated = 0;
+        self.interval_signal = 0.0;
+        self.interval_wsum = 0.0;
+        use std::io::Write;
+        std::io::stdout().flush().ok();
     }
 
     /// Compute and reset metrics for the current logging interval.
@@ -607,6 +1387,11 @@ impl Drop for BrasaTrainer {
         }
         if !self.batch_target_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.batch_target_dev.0); }
+        }
+        for p in [self.stats_dev, self.mask_dev, self.val_dev, self.ref_dev] {
+            if !p.is_null() {
+                unsafe { iara_hip::ffi::hipFree(p.0); }
+            }
         }
     }
 }

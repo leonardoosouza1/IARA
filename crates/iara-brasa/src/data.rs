@@ -88,6 +88,12 @@ impl ByteDataset {
         self.len == 0
     }
 
+    /// The whole file as a byte slice.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` maps `len` readable bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
     /// Read one byte at the given index.
     #[inline]
     fn byte_at(&self, idx: usize) -> u8 {

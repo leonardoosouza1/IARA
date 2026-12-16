@@ -1,0 +1,607 @@
+// brasa_batch.hip — Whole-batch BRASA training kernels. The number of
+// launches of a step does not depend on the batch size B.
+//
+// Row index n = b * T + t, N = B * T rows.
+//
+// Per-step values live in a small device block `ctl` (see BB_CTL_*), so the
+// launch arguments of a step never change and the step can be replayed as one
+// recorded graph. `ctl_tab` holds one row per step of the current window and a
+// device counter selects the row.
+//
+// Input bytes: byte(b, t) = bytes[s0 * stride + b * stride + t], with
+// s0 = ctl[BB_CTL_SAMPLE0] (0 when ctl is NULL). stride = T + 1 for windows of
+// a corpus that already lives in VRAM, T for packed batches.
+//
+// Parameters live in one contiguous arena, in BrasaModel::params() order, so
+// gradient scaling, clipping and AdamW are single flat passes. The conv front
+// is the contiguous run
+//   [w0 | b0 | w1 | b1 | w2 | b2 | Wg | bg]
+//   w_q [C, C, K_q], b_q [C], Wg [C, 3C] (gate), bg [C].
+// conv + gate is linear in the unfolded input, so the two are folded into one
+// matrix per step: M [C, L*C] = Wg @ Wall, beff = Wg @ b + bg, where
+// Wall [3C, L*C] holds the conv weights lag-major (zero where lag >= K_q).
+//
+// Deterministic: fixed summation order, no atomics. Grids depend only on the
+// problem size, never on the number of compute units.
+#include "common.h"
+
+#define BB_CTL_WORDS   16
+#define BB_CTL_LR      0   // f32 learning rate
+#define BB_CTL_CLIP    1   // f32 maximum gradient norm (<= 0: no clipping)
+#define BB_CTL_WARMUP  2   // i32 stress warm-up flag
+#define BB_CTL_SLOT    3   // i32 step index inside the current window
+#define BB_CTL_SAMPLE0 4   // i32 first window of the batch in the corpus
+
+__device__ __forceinline__ size_t bb_first_byte(const int* ctl, int stride) {
+    return ctl ? (size_t)ctl[BB_CTL_SAMPLE0] * stride : 0;
+}
+
+struct BbFront {
+    int C, K[3], L;
+    __device__ __forceinline__ BbFront(int C_, int ks) : C(C_) {
+        K[0] = ks & 255; K[1] = (ks >> 8) & 255; K[2] = (ks >> 16) & 255;
+        L = max(K[0], max(K[1], K[2]));
+    }
+    __device__ __forceinline__ size_t w(int q) const {
+        size_t o = 0;
+        for (int i = 0; i < q; i++) o += (size_t)C * C * K[i] + C;
+        return o;
+    }
+    __device__ __forceinline__ size_t b(int q) const { return w(q) + (size_t)C * C * K[q]; }
+    __device__ __forceinline__ size_t gate() const { return w(3); }
+    __device__ __forceinline__ size_t gate_bias() const { return gate() + (size_t)3 * C * C; }
+};
+
+// ---- Start of a step: every batch-independent preparation in one launch ----
+//   ctl = ctl_tab[counter]; counter += 1                     (skipped when ctl_tab is NULL)
+//   beff[c]    = bg[c] + sum_{q,co} Wg[c, q*C + co] * b_q[co]          one wave per c
+//   tab[v, c]  = sum_k raw[v, k] W[k, c]      for all 256 byte values
+//   Wall[q*C + co, j*C + ci] = w_q[co, ci, j] (0 for j >= K_q)
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_step_prepare(const int* __restrict__ ctl_tab, int* __restrict__ ctl, int* __restrict__ counter,
+                     const float* __restrict__ E, const float* __restrict__ W, float* __restrict__ tab,
+                     const float* __restrict__ front, float* __restrict__ Wall, float* __restrict__ beff,
+                     int E_dim, int C, int ks) {
+    const BbFront f(C, ks);
+    if (ctl_tab && blockIdx.x == 0 && threadIdx.x < BB_CTL_WORDS) {
+        const int c = *counter;
+        ctl[threadIdx.x] = ctl_tab[c * BB_CTL_WORDS + threadIdx.x];
+    }
+    {
+        const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
+        const float* Wg = front + f.gate();
+        for (int c = blockIdx.x * wpb + threadIdx.x / WAVE; c < C; c += gridDim.x * wpb) {
+            float s = 0.f;
+            for (int e = lane; e < 3 * C; e += WAVE)
+                s += Wg[(size_t)c * 3 * C + e] * front[f.b(e / C) + e % C];
+            s = wave_sum_f32(s);
+            if (lane == 0) beff[c] = s + front[f.gate_bias() + c];
+        }
+    }
+    const int nt = 256 * C;
+    GS_LOOP(i, nt + 3 * C * f.L * C) {
+        if (i < nt) {
+            int v = i / C, c = i % C;
+            float s = 0.f;
+            for (int k = 0; k < E_dim; k++) s += E[v * E_dim + k] * W[(size_t)k * C + c];
+            for (int j = 0; j < 8; j++)
+                if ((v >> j) & 1) s += W[(size_t)(E_dim + j) * C + c];
+            tab[i] = s;
+        } else {
+            int e = i - nt;
+            int r = e / (f.L * C), m = e % (f.L * C);
+            int q = r / C, co = r % C, j = m / C, ci = m % C;
+            Wall[e] = j < f.K[q] ? front[f.w(q) + ((size_t)co * C + ci) * f.K[q] + j] : 0.f;
+        }
+    }
+    if (ctl_tab && blockIdx.x == 0) {
+        __syncthreads();
+        if (threadIdx.x == 0) *counter += 1;
+    }
+}
+
+// ---- Embedding + causal unfold ----
+// x[b, t, c] = tab[byte(b, t), c] + P[t, c];  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
+// Four channels per thread. U is [N, L*D].
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_embed_unfold_f32(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl,
+                         const float* __restrict__ tab, const float* __restrict__ P,
+                         float* __restrict__ U, int B, int T, int stride, int D, int L) {
+    const unsigned char* in = bytes + bb_first_byte(ctl, stride);
+    const int D4 = D / 4;
+    const size_t total = (size_t)B * T * L * D4;
+    const size_t step = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+        int c = (int)(i % D4) * 4;
+        unsigned int r = (unsigned int)(i / D4);
+        int j = (int)(r % L);
+        int n = (int)(r / L);
+        int b = n / T, t = n % T - j;
+        float4 o = {0.f, 0.f, 0.f, 0.f};
+        if (t >= 0) {
+            float4 e = load_float4(tab + (size_t)in[(size_t)b * stride + t] * D + c);
+            float4 p = load_float4(P + (size_t)t * D + c);
+            o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
+        }
+        store_float4(U + i * 4, o);
+    }
+}
+
+// ---- RoPE on Q and K of the joint [Q | K | V] buffer, in place, one launch ----
+// X [N, LD], LD = (H + 2*KV) * DH; cos/sin [T, DH/2]. One thread per rotated pair.
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_rope_qk_f32(float* __restrict__ X, const float* __restrict__ cs, const float* __restrict__ sn,
+                    int N, int T, int H, int KV, int DH) {
+    const int half = DH / 2, heads = H + KV, ld = (H + 2 * KV) * DH;
+    GS_LOOP(i, N * heads * half) {
+        int c = i % half, hh = i / half;
+        int h = hh % heads, n = hh / heads, t = n % T;
+        float* r = X + (size_t)n * ld + h * DH + c;
+        float co = cs[(size_t)t * half + c], si = sn[(size_t)t * half + c];
+        float x0 = r[0], x1 = r[half];
+        r[0]    = x0 * co - x1 * si;
+        r[half] = x1 * co + x0 * si;
+    }
+}
+
+// ---- Residual add + RMSNorm, out of place, one wave per row ----
+// s = a + res; sum_out = s (if not NULL); y = s * rs * g, rs = rsqrt(mean(s^2) + eps).
+// res: NULL = nothing to add; res_rows = 0 broadcasts one row (a bias), 1 = [rows, D].
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_add_rmsnorm_f32(const float* __restrict__ a, const float* __restrict__ res, int res_rows,
+                        float* __restrict__ sum_out, float* __restrict__ y,
+                        const float* __restrict__ g, float* __restrict__ rstd,
+                        int rows, int D, float eps) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int r = blockIdx.x * wpb + threadIdx.x / WAVE; r < rows; r += gridDim.x * wpb) {
+        const float* ar = a + (size_t)r * D;
+        const float* rr = res ? res + (size_t)(res_rows ? r : 0) * D : nullptr;
+        float ss = 0.f;
+        for (int d = lane; d < D; d += WAVE) {
+            float v = ar[d];
+            if (rr) v += rr[d];
+            ss += v * v;
+        }
+        ss = wave_sum_f32(ss);
+        float rs = rsqrtf(ss / (float)D + eps);
+        float* yr = y + (size_t)r * D;
+        for (int d = lane; d < D; d += WAVE) {
+            float v = ar[d];
+            if (rr) v += rr[d];
+            if (sum_out) sum_out[(size_t)r * D + d] = v;
+            yr[d] = v * rs * g[d];
+        }
+        if (lane == 0) rstd[r] = rs;
+    }
+}
+
+// ---- SwiGLU on the joint [gate | up] projection: h = silu(gate) * up ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_swiglu_f32(const float* __restrict__ gu, float* __restrict__ h, int N, int F) {
+    GS_LOOP_VEC4(i, N * F) {
+        int n = i / F, c = i % F;
+        const float* r = gu + (size_t)n * 2 * F + c;
+        float4 g = load_float4(r), u = load_float4(r + F);
+        store_float4(h + i, {g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y,
+                             g.z / (1.f + expf(-g.z)) * u.z, g.w / (1.f + expf(-g.w)) * u.w});
+    }
+}
+
+// ---- SwiGLU backward: d[gate | up] from dh ----
+//   d_up = dh * silu(gate);  d_gate = dh * up * s * (1 + gate * (1 - s)), s = sigmoid(gate)
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_swiglu_bwd_f32(const float* __restrict__ gu, const float* __restrict__ dh,
+                       float* __restrict__ dgu, int N, int F) {
+    GS_LOOP_VEC4(i, N * F) {
+        int n = i / F, c = i % F;
+        const size_t o = (size_t)n * 2 * F + c;
+        float4 g = load_float4(gu + o), u = load_float4(gu + o + F), d = load_float4(dh + i);
+        float s0 = 1.f / (1.f + expf(-g.x)), s1 = 1.f / (1.f + expf(-g.y));
+        float s2 = 1.f / (1.f + expf(-g.z)), s3 = 1.f / (1.f + expf(-g.w));
+        store_float4(dgu + o, {d.x * u.x * s0 * (1.f + g.x * (1.f - s0)),
+                               d.y * u.y * s1 * (1.f + g.y * (1.f - s1)),
+                               d.z * u.z * s2 * (1.f + g.z * (1.f - s2)),
+                               d.w * u.w * s3 * (1.f + g.w * (1.f - s3))});
+        store_float4(dgu + o + F, {d.x * g.x * s0, d.y * g.y * s1, d.z * g.z * s2, d.w * g.w * s3});
+    }
+}
+
+// ---- RMSNorm backward + residual gradient add + gain-gradient partial sums ----
+// dx[r] (acc ? += : =) rs * (dy*g - xh * mean(dy*g*xh)), xh = x * rs.
+// part[blockIdx.x, d] = sum over this block's CHUNK consecutive rows of dy * xh;
+// part_dx (may be NULL) = same partial sums of the UPDATED dx (bias gradient of
+// the layer below). Both are added up by bb_partial_reduce_f32.
+// One wave per block; the running sums live in LDS, one owner lane each.
+// Launch with 2 * D * 4 bytes of dynamic LDS.
+extern "C" __global__ __launch_bounds__(WAVE)
+void bb_rmsnorm_bwd_f32(const float* __restrict__ dy, const float* __restrict__ x,
+                        const float* __restrict__ g, const float* __restrict__ rstd,
+                        float* __restrict__ dx, float* __restrict__ part, float* __restrict__ part_dx,
+                        int rows, int D, int chunk, int acc) {
+    extern __shared__ float lds[];
+    float* sg = lds;
+    float* sd = lds + D;
+    const int lane = threadIdx.x;
+    for (int d = lane; d < D; d += WAVE) { sg[d] = 0.f; sd[d] = 0.f; }
+    const int r0 = blockIdx.x * chunk, r1 = min(r0 + chunk, rows);
+    for (int r = r0; r < r1; r++) {
+        const float* xr = x + (size_t)r * D;
+        const float* dyr = dy + (size_t)r * D;
+        const float rs = rstd[r];
+        float s2 = 0.f;
+        for (int d = lane; d < D; d += WAVE) {
+            float p = dyr[d] * (xr[d] * rs);
+            sg[d] += p;
+            s2 += p * g[d];
+        }
+        float m2 = wave_sum_f32(s2) / (float)D;
+        float* dxr = dx + (size_t)r * D;
+        for (int d = lane; d < D; d += WAVE) {
+            float v = rs * (dyr[d] * g[d] - (xr[d] * rs) * m2);
+            if (acc) v += dxr[d];
+            dxr[d] = v;
+            if (part_dx) sd[d] += v;
+        }
+    }
+    for (int d = lane; d < D; d += WAVE) {
+        part[(size_t)blockIdx.x * D + d] = sg[d];
+        if (part_dx) part_dx[(size_t)blockIdx.x * D + d] = sd[d];
+    }
+}
+
+// ---- Add up the partial column sums of every segment in one launch ----
+// dst[s][c] (acc ? += : =) sum_{k < nb} part[s, k, c]; the last segment is
+// always written (scratch, not a parameter gradient). One wave per (s, c).
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_partial_reduce_f32(const float* __restrict__ part, float* const* __restrict__ dst,
+                           int S, int nb, int D, int acc) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int i = blockIdx.x * wpb + threadIdx.x / WAVE; i < S * D; i += gridDim.x * wpb) {
+        int s = i / D, c = i % D;
+        const float* p = part + (size_t)s * nb * D + c;
+        float v = 0.f;
+        for (int k = lane; k < nb; k += WAVE) v += p[(size_t)k * D];
+        v = wave_sum_f32(v);
+        if (lane == 0) dst[s][c] = (acc && s < S - 1) ? dst[s][c] + v : v;
+    }
+}
+
+// ---- Cross-entropy forward + backward on byte targets, one wave per row ----
+// target = the byte after the input byte when target_shift = 1, or tgt itself.
+// loss_rows [N]; dlogits = scale * (p - onehot) (NULL: loss only).
+// Same arithmetic as softmax_ce_f32.
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_ce_f32(const float* __restrict__ logits, const unsigned char* __restrict__ tgt,
+               const int* __restrict__ ctl, float* __restrict__ loss_rows, float* __restrict__ dlogits,
+               int N, int T, int stride, int V, float scale) {
+    const unsigned char* tb = tgt + bb_first_byte(ctl, stride);
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int row = blockIdx.x * wpb + threadIdx.x / WAVE; row < N; row += gridDim.x * wpb) {
+        const float* x = logits + (size_t)row * V;
+        const int t = tb[(size_t)(row / T) * stride + row % T];
+        float m = -INFINITY;
+        for (int c = lane; c < V; c += WAVE) m = fmaxf(m, x[c]);
+        m = wave_max_f32(m);
+        float s = 0.f;
+        for (int c = lane; c < V; c += WAVE) s += expf(x[c] - m);
+        s = wave_sum_f32(s);
+        if (lane == (t % WAVE)) loss_rows[row] = (m + logf(s)) - x[t];
+        if (dlogits) {
+            float* dx = dlogits + (size_t)row * V;
+            float inv = 1.f / s;
+            for (int c = lane; c < V; c += WAVE) {
+                float p = expf(x[c] - m) * inv;
+                dx[c] = scale * (p - (c == t ? 1.f : 0.f));
+            }
+        }
+    }
+}
+
+// ---- Per-sample losses + batched stress weights, one block of 256 threads ----
+// 1. loss_sum[b] = sum_t loss_rows[b*T + t] (same partition and order as the
+//    per-sample path's reduce_sum_f32).
+// 2. Thread 0 walks the B samples IN ORDER with exactly the per-sample
+//    arithmetic of stress_sample_weight_f32 / stress_s2_weight_f32.
+//
+// code = family | mode << 4 | norm << 8 | keep << 12
+//   family 0: no stress (w = 1)
+//   family 1: stress_sample_weight_f32, mode 0 scale / 1 select / 2 random;
+//             p0 = threshold, p1 = min_scale, p2 = max_scale
+//   family 2: stress_s2_weight_f32, mode 0 gate / 1 random; p0 = w_lo, p1 = w_hi
+//   norm 0: 1/B, 1: 1/(samples with w > 0), 2: 1/(sum of w)
+//   keep 1: do not reset state[0], state[1] (held-out evaluation over many batches)
+//
+// state: slots of the per-sample kernels, plus
+//   [0]  sum over samples of loss_sum * inv_n     [1] contributing samples
+//   [11] gradient normalisation factor; 0 = no sample trained, skip the optimizer
+// mask / ref_nll are [window, B] tables read at row ctl[SLOT]; the 16 state
+// floats go to ring[SLOT * 16 ..], which the host reads on logging steps only.
+extern "C" __global__ void bb_loss_stress_f32(
+    const float* __restrict__ loss_rows, float* __restrict__ loss_sum, float* __restrict__ state,
+    float* __restrict__ w_out, const float* __restrict__ mask, const float* __restrict__ ref_nll,
+    float* __restrict__ ring, const int* __restrict__ ctl,
+    int B, int T, int code, float p0, float p1, float p2, float ema_alpha, float gate_factor
+) {
+    __shared__ float sh[32];
+    if (blockIdx.x != 0) return;
+    const float inv_n = 1.0f / (float)T;
+    for (int b = 0; b < B; b++) {
+        const float* l = loss_rows + (size_t)b * T;
+        float s = 0.f;
+        for (int i = threadIdx.x; i < T; i += blockDim.x) s += l[i];
+        float t = block_sum_f32(s, sh);
+        if (threadIdx.x == 0) loss_sum[b] = t;
+    }
+    if (threadIdx.x != 0) return;
+
+    const int family = code & 15, mode = (code >> 4) & 15, norm = (code >> 8) & 15;
+    const int slot = ctl ? ctl[BB_CTL_SLOT] : 0, warmup = ctl ? ctl[BB_CTL_WARMUP] : 0;
+    if (!((code >> 12) & 1)) { state[0] = 0.f; state[1] = 0.f; }
+    if (family == 2) { state[6] = 0.f; state[9] = 0.f; state[10] = 0.f; }
+    for (int s = 0; s < B; s++) {
+        const float ls = loss_sum[s];
+        state[0] += inv_n * ls;
+        float w = 1.f;
+        if (family == 1) {
+            float loss = ls * inv_n;
+            if (mode == 0) {
+                w = fminf(fmaxf(loss / p0, p1), p2);
+            } else if (mode == 1) {
+                if (warmup || state[4] == 0.f) {
+                    w = 1.f;
+                } else {
+                    w = (loss > state[3] * gate_factor) ? 1.f : 0.f;
+                }
+                if (state[4] == 0.f) {
+                    state[3] = loss;
+                    state[4] = 1.f;
+                } else {
+                    state[3] = ema_alpha * loss + (1.f - ema_alpha) * state[3];
+                }
+            } else {
+                w = mask[(size_t)slot * B + s];
+            }
+            state[2] = w;
+            if (w > 0.f) state[1] += 1.f;
+        } else if (family == 2) {
+            float sig = ls * inv_n - ref_nll[(size_t)slot * B + s];
+            int gated;
+            if (mode == 0) {
+                if (warmup || state[8] == 0.f) {
+                    gated = 0;
+                    w = 1.f;
+                } else {
+                    float ema = state[7];
+                    float thr = ema + (gate_factor - 1.f) * fabsf(ema);
+                    gated = sig > thr ? 1 : 0;
+                    w = gated ? p1 : p0;
+                }
+            } else {
+                gated = mask[(size_t)slot * B + s] > 0.f ? 1 : 0;
+                w = gated ? p1 : p0;
+            }
+            state[2] = w;
+            if (w > 0.f) state[1] += 1.f;
+            if (gated) state[9] += 1.f;
+            state[10] += w;
+            state[6] += sig;
+        } else {
+            state[1] += 1.f;
+        }
+        if (w_out) w_out[s] = w;
+    }
+    if (family == 2) {
+        float m = state[6] / (float)B;
+        if (state[8] == 0.f || warmup) {
+            state[7] = m;
+            state[8] = 1.f;
+        } else {
+            state[7] = ema_alpha * m + (1.f - ema_alpha) * state[7];
+        }
+    }
+    float den = norm == 0 ? (float)B : (norm == 1 ? state[1] : state[10]);
+    state[11] = den > 0.f ? 1.f / den : 0.f;
+    if (ring)
+        for (int k = 0; k < 16; k++) ring[(size_t)slot * 16 + k] = state[k];
+}
+
+// ---- Per-sample backward weight: dlogits[b, :] *= w[b] for the whole batch ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_scale_by_sample_f32(float* __restrict__ d, const float* __restrict__ w, int B, int per_sample) {
+    const size_t total = (size_t)B * per_sample;
+    const size_t step = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step)
+        d[i] *= w[i / per_sample];
+}
+
+// ---- Fold + position gradient + one-hot bytes, three disjoint index ranges ----
+//   dx[n, c] = sum_{j < L, t + j < T} dU[n + j, j*D + c]         (embedding gradient)
+//   dP[t, c] (acc ? += : =) sum_b dx[b*T + t, c]                  (read from dU)
+//   oh[n, v] = (byte(n) == v): turns the byte scatter-add into a GEMM
+// Rows t >= T of dP (T < max_seq) are zeroed when acc == 0.
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_fold_f32(const float* __restrict__ dU, float* __restrict__ dx, float* __restrict__ dP,
+                 float* __restrict__ oh, const unsigned char* __restrict__ bytes,
+                 const int* __restrict__ ctl, int B, int T, int max_seq, int stride, int D, int L, int acc) {
+    const int N = B * T;
+    const int na = N * D, nb = max_seq * D, nc = N * 256;
+    GS_LOOP(i, na + nb + nc) {
+        if (i < na) {
+            int n = i / D, c = i % D, t = n % T;
+            float s = 0.f;
+            for (int j = 0; j < L && t + j < T; j++)
+                s += dU[((size_t)(n + j) * L + j) * D + c];
+            dx[i] = s;
+        } else if (i < na + nb) {
+            int e = i - na, t = e / D, c = e % D;
+            float s = 0.f;
+            for (int b = 0; b < B && t < T; b++)
+                for (int j = 0; j < L && t + j < T; j++)
+                    s += dU[((size_t)(b * T + t + j) * L + j) * D + c];
+            dP[e] = acc ? dP[e] + s : s;
+        } else {
+            int e = i - na - nb, n = e >> 8, v = e & 255;
+            const unsigned char* in = bytes + bb_first_byte(ctl, stride);
+            oh[e] = (int)in[(size_t)(n / T) * stride + n % T] == v ? 1.f : 0.f;
+        }
+    }
+}
+
+// ---- End of the backward: unpack the folded front into parameter gradients ----
+// Inputs: dWall [3C, L*C] = Wg^T dM, G [256, C] = sum of the embedding gradient
+// per byte value, sdx [C] = sum over rows of d(front output).
+//   gw_q[co, ci, j] = dWall[q*C + co, j*C + ci]
+//   gb_q[co]        = sum_c Wg[c, q*C + co] * sdx[c]
+//   gWg[c, e]      += sdx[c] * b[e]     (gWg already holds dM @ Wall^T)
+//   gbg[c]          = sdx[c]
+//   gW[k, c]        = sum_v raw[v, k] G[v, c]
+//   gE[v, k]        = sum_c G[v, c] W[k, c]
+// acc != 0 accumulates instead of writing.
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_front_finish(const float* __restrict__ front, float* __restrict__ gfront,
+                     const float* __restrict__ dWall, const float* __restrict__ sdx,
+                     const float* __restrict__ E, const float* __restrict__ W,
+                     const float* __restrict__ G, float* __restrict__ gE, float* __restrict__ gW,
+                     int E_dim, int C, int ks, int acc) {
+    const BbFront f(C, ks);
+    const int nconv = (int)f.gate();                 // w0 b0 w1 b1 w2 b2
+    const int ng = 3 * C * C + C;                    // Wg bg
+    const int nW = (E_dim + 8) * C, nE = 256 * E_dim;
+    GS_LOOP(i, nconv + ng + nW + nE) {
+        float s = 0.f;
+        if (i < nconv) {
+            int q = i < (int)f.w(1) ? 0 : (i < (int)f.w(2) ? 1 : 2);
+            int e = i - (int)f.w(q), K = f.K[q];
+            if (e < C * C * K) {
+                int j = e % K, ci = (e / K) % C, co = e / (K * C);
+                s = dWall[((size_t)(q * C + co) * f.L + j) * C + ci];
+            } else {
+                int co = e - C * C * K;
+                const float* Wg = front + f.gate() + q * C + co;
+                for (int c = 0; c < C; c++) s += Wg[(size_t)c * 3 * C] * sdx[c];
+            }
+            gfront[i] = acc ? gfront[i] + s : s;
+        } else if (i < nconv + ng) {
+            int e = i - nconv;
+            if (e < 3 * C * C) {
+                int c = e / (3 * C), r = e % (3 * C);
+                gfront[i] += sdx[c] * front[f.b(r / C) + r % C];
+            } else {
+                s = sdx[e - 3 * C * C];
+                gfront[i] = acc ? gfront[i] + s : s;
+            }
+        } else if (i < nconv + ng + nW) {
+            int e = i - nconv - ng, k = e / C, c = e % C;
+            if (k < E_dim) {
+                for (int v = 0; v < 256; v++) s += E[v * E_dim + k] * G[(size_t)v * C + c];
+            } else {
+                for (int v = 0; v < 256; v++)
+                    if ((v >> (k - E_dim)) & 1) s += G[(size_t)v * C + c];
+            }
+            gW[e] = acc ? gW[e] + s : s;
+        } else {
+            int e = i - nconv - ng - nW, v = e / E_dim, k = e % E_dim;
+            for (int c = 0; c < C; c++) s += G[(size_t)v * C + c] * W[(size_t)k * C + c];
+            gE[e] = acc ? gE[e] + s : s;
+        }
+    }
+}
+
+// ============================================================================
+// Optimizer over the flat parameter arena: three launches for any model.
+// ============================================================================
+
+// ---- part[blk] = sum over the block's CHUNK elements of (g * factor)^2 ----
+// factor = state[11], the gradient normalisation (the gradient itself is not
+// rewritten; AdamW applies the same factor).
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_flat_sumsq(const float* __restrict__ g, const float* __restrict__ state,
+                   float* __restrict__ part, int n, int chunk) {
+    __shared__ float sh[32];
+    const float a = state[11];
+    const int i0 = blockIdx.x * chunk, i1 = min(i0 + chunk, n);
+    float ss = 0.f;
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+        float v = g[i] * a;
+        ss += v * v;
+    }
+    ss = block_sum_f32(ss, sh);
+    if (threadIdx.x == 0) part[blockIdx.x] = ss;
+}
+
+// ---- Gradient norm, clip scale, Adam step counter and bias corrections ----
+// opt = [norm, clip scale, factor, step_size, sqrt(bc2), decay, active, 0].
+// A step in which no sample trained (factor 0) does not advance Adam.
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_opt_prepare(const float* __restrict__ part, const float* __restrict__ state,
+                    const int* __restrict__ ctl, float* __restrict__ step, float* __restrict__ opt,
+                    float* __restrict__ ring, int np, float b1, float b2, float wd) {
+    __shared__ float sh[32];
+    if (blockIdx.x != 0) return;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < np; i += blockDim.x) s += part[i];
+    s = block_sum_f32(s, sh);
+    if (threadIdx.x != 0) return;
+    const float* fctl = (const float*)ctl;
+    const float lr = fctl[BB_CTL_LR], clip = fctl[BB_CTL_CLIP];
+    const float factor = state[11];
+    const int active = factor != 0.f;
+    if (active) step[0] += 1.f;
+    const float t = step[0];
+    const float nrm = sqrtf(s);
+    opt[0] = nrm;
+    opt[1] = (clip > 0.f && nrm > clip) ? clip / (nrm + 1e-6f) : 1.f;
+    opt[2] = factor;
+    opt[3] = lr / (1.f - powf(b1, t));
+    opt[4] = sqrtf(1.f - powf(b2, t));
+    opt[5] = 1.f - lr * wd;
+    opt[6] = active ? 1.f : 0.f;
+    if (ring) ring[(size_t)ctl[BB_CTL_SLOT] * 16 + 12] = nrm;
+}
+
+// ---- AdamW over the arena: same arithmetic as adam_step_f32 applied to the
+// normalised, clipped gradient ((g * factor) * clip) ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_flat_adamw(float* __restrict__ p, const float* __restrict__ g,
+                   float* __restrict__ m, float* __restrict__ v,
+                   const float* __restrict__ opt, int n, float b1, float b2, float eps) {
+    if (opt[6] == 0.f) return;
+    const float clip = opt[1], factor = opt[2], step_size = opt[3], sbc2 = opt[4], decay = opt[5];
+    GS_LOOP(i, n) {
+        float gi = g[i] * factor;
+        gi = gi * clip;
+        float mi = b1 * m[i] + (1.f - b1) * gi;
+        float vi = b2 * v[i] + (1.f - b2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        p[i] = p[i] * decay - step_size * mi / (sqrtf(vi) / sbc2 + eps);
+    }
+}
+
+// ---- Add up the partial weight gradients of the concurrent GEMM parts ----
+// Every product with p > 1 parts wrote p partial matrices one after another.
+// tab[blk] = one chunk of one product: out[i] (acc ? += : =) sum_{q<p} src[q * stride + i],
+// q in increasing order. One block per chunk.
+struct BbSumChunk { const float* src; float* out; int stride, len, parts, acc; };
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_sum_parts_f32(const BbSumChunk* __restrict__ tab, int accumulate) {
+    const BbSumChunk ck = tab[blockIdx.x];
+    const int len4 = ck.len / 4;
+    const int acc = accumulate && ck.acc;
+    for (int i = threadIdx.x; i < len4; i += blockDim.x) {
+        float4 s = load_float4(ck.src + (size_t)i * 4);
+        for (int q = 1; q < ck.parts; q++) {
+            float4 v = load_float4(ck.src + (size_t)q * ck.stride + (size_t)i * 4);
+            s = {s.x + v.x, s.y + v.y, s.z + v.z, s.w + v.w};
+        }
+        if (acc) {
+            float4 o = load_float4(ck.out + (size_t)i * 4);
+            s = {s.x + o.x, s.y + o.y, s.z + o.z, s.w + o.w};
+        }
+        store_float4(ck.out + (size_t)i * 4, s);
+    }
+}

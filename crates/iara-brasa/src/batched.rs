@@ -1,0 +1,951 @@
+//! Whole-batch BRASA training step.
+//!
+//! One forward and one backward for `[B, T]` at once: the number of kernel
+//! launches does not depend on the batch size. Per-sample losses `[B]` and
+//! per-sample backward weights `[B]` stay available on the device (stress arms).
+//!
+//! Differences from the per-sample reference path in `model.rs` (kept, and
+//! compared against in `tests/gpu_batched.rs`):
+//!
+//! - Attention never materialises the `T x T` scores (`flash_train.hip`): the
+//!   forward keeps one log-sum-exp per query and the backward recomputes the
+//!   scores. Stored scores would cost `B*H*T*T*4` bytes per layer (256 MB per
+//!   layer at B=8, H=8, T=1024).
+//! - Q|K|V and gate|up are each ONE projection, because the parameters live in
+//!   one contiguous arena ([`ParamArena`]). KV heads are indexed, not expanded.
+//! - The three convs and the gate projection are linear, so they are folded
+//!   into one `[C, L*C]` matrix per step and applied as a single GEMM to the
+//!   causally unfolded embedding.
+//! - Gradients are written, not accumulated, unless `accumulate` is set, so
+//!   there is no zeroing pass.
+//! - Normalisation, clipping and AdamW are flat passes over the arena.
+//! - The matrix products run in concurrent parts chosen by `gemm_plan.rs`.
+//!
+//! Fusions that were measured and rejected (RX 6750 XT, medium model):
+//! - projection + activation or RoPE in a hand-written GEMM: 1.9x to 3.4x slower
+//!   than rocBLAS on the same products (B = 8);
+//! - row and column attention backward in one launch: 1794 us vs 1514 us at
+//!   B = 8, 8097 us vs 6204 us at B = 32.
+//!
+//! Every value that changes from step to step (learning rate, clip limit,
+//! warm-up flag, corpus position) is read from the device block [`StepCtl`],
+//! and every pointer is fixed, so the launch sequence of a step is constant.
+
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+use iara_hip::kernel::Args;
+use iara_nn::param::Param;
+use iara_nn::transformer::{MlpBlock, NormLayer};
+use iara_tensor::{DType, Tensor};
+
+use crate::config::BrasaConfig;
+use crate::gemm_plan::{self, Parts};
+use crate::model::BrasaModel;
+
+const FLASH: &str = "flash_train";
+const BATCH: &str = "brasa_batch";
+const BLOCK: usize = 256;
+/// Elements per block of the gradient-norm pass (fixed: deterministic sums).
+const SUMSQ_CHUNK: usize = 8192;
+
+/// f32 slots of one per-step record (`bb_loss_stress_f32` / `bb_opt_prepare`).
+pub const STATE_WORDS: usize = 16;
+
+fn off(p: GpuPtr, floats: usize) -> GpuPtr {
+    GpuPtr((p.0 as usize + floats * 4) as *mut c_void)
+}
+
+fn tp(t: &Tensor) -> GpuPtr {
+    GpuPtr(t.ptr() as *mut c_void)
+}
+
+fn wp(p: &Param) -> GpuPtr {
+    tp(p.weight())
+}
+
+fn gp(p: &Param) -> GpuPtr {
+    tp(p.grad())
+}
+
+fn zeros(n: usize) -> Tensor {
+    Tensor::zeros(&[n.max(1)], DType::F32).unwrap_or_else(|e| panic!("batched: alloc {n} floats: {e}"))
+}
+
+/// Blocks for a grid-stride kernel over `n` items, `per_thread` items each.
+fn grid(n: usize, per_thread: usize) -> u32 {
+    n.div_ceil(BLOCK * per_thread).max(1) as u32
+}
+
+// ── Parameter arena ─────────────────────────────────────────────────
+
+/// All parameters of a model in four contiguous device buffers (weights,
+/// gradients, Adam m, Adam v), in `BrasaModel::params()` order.
+///
+/// Must outlive the parameters that point into it (both are owned by
+/// [`BrasaModel`]; parameter tensors are pool-backed and never free).
+pub struct ParamArena {
+    weights: Tensor,
+    grads: Tensor,
+    m: Tensor,
+    v: Tensor,
+    /// Elements per buffer.
+    pub len: usize,
+}
+
+impl ParamArena {
+    /// Move every parameter (weight, grad, m, v) into fresh contiguous buffers.
+    pub fn relocate(mut params: Vec<&mut Param>) -> Self {
+        // 16-byte alignment per tensor (float4 loads). Products of d_model are
+        // multiples of 4, so neighbouring projections stay adjacent.
+        let pad = |n: usize| n.next_multiple_of(4);
+        let len: usize = params.iter().map(|p| pad(p.len())).sum();
+        let arena = Self { weights: zeros(len), grads: zeros(len), m: zeros(len), v: zeros(len), len };
+        let mut o = 0usize;
+        for p in params.iter_mut() {
+            assert_eq!(p.dtype(), DType::F32, "{}: the arena holds F32 parameters", p.name());
+            let n = p.len();
+            let shape = p.shape().to_vec();
+            for (buf, which) in [(&arena.weights, 0), (&arena.grads, 1), (&arena.m, 2), (&arena.v, 3)] {
+                let dst = off(tp(buf), o);
+                let slot = match which {
+                    0 => p.weight_mut(),
+                    1 => p.grad_mut(),
+                    2 => p.m_mut(),
+                    _ => p.v_mut(),
+                };
+                unsafe {
+                    iara_hip::error::hip_check(iara_hip::ffi::hipMemcpy(
+                        dst.0, slot.ptr() as *const c_void, n * 4, iara_hip::ffi::HIP_MEMCPY_D2D,
+                    )).expect("arena: copy parameter");
+                    *slot = Tensor::from_pool_ptr(dst.0 as *mut u8, shape.clone(), DType::F32);
+                }
+            }
+            o += pad(n);
+        }
+        arena
+    }
+
+    /// Start of the contiguous gradient buffer (`len` floats).
+    pub fn grads(&self) -> GpuPtr {
+        tp(&self.grads)
+    }
+}
+
+// ── Per-step control block ──────────────────────────────────────────
+
+/// Values that change from step to step. One row of the device control table
+/// (`BB_CTL_*` in `brasa_batch.hip`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepCtl {
+    /// Learning rate of the step.
+    pub lr: f32,
+    /// Maximum global gradient norm (`<= 0` = no clipping).
+    pub clip: f32,
+    /// Stress warm-up flag.
+    pub warmup: bool,
+    /// First window of the batch in the input buffer (in units of `stride`).
+    pub sample0: usize,
+}
+
+/// Batched form of the stress kernels' scalar arguments (constant over a run).
+#[derive(Clone, Copy, Debug)]
+pub struct StressArgs {
+    /// `family | mode << 4 | norm << 8` (see `bb_loss_stress_f32`).
+    pub code: i32,
+    /// threshold / w_lo.
+    pub p0: f32,
+    /// min scale / w_hi.
+    pub p1: f32,
+    /// max scale.
+    pub p2: f32,
+    /// EMA coefficient.
+    pub ema_alpha: f32,
+    /// Gate factor.
+    pub gate_factor: f32,
+}
+
+impl StressArgs {
+    /// No stress: every sample has weight 1, gradients normalised by 1/B.
+    pub const OFF: Self = Self { code: 0, p0: 0.0, p1: 0.0, p2: 0.0, ema_alpha: 0.0, gate_factor: 0.0 };
+
+    /// Whether the weights can differ from 1.
+    fn weighted(&self) -> bool {
+        self.code & 15 != 0
+    }
+}
+
+/// Where a batch comes from: `input[(sample0 + b) * stride + t]`,
+/// `target[(sample0 + b) * stride + t]` (device u8).
+#[derive(Clone, Copy, Debug)]
+pub struct BatchInput {
+    /// Device input bytes.
+    pub input: GpuPtr,
+    /// Device target bytes (`input + 1` for windows of a corpus).
+    pub target: GpuPtr,
+    /// Distance between consecutive samples in bytes.
+    pub stride: usize,
+    /// Number of samples B.
+    pub batch: usize,
+    /// Sequence length T.
+    pub seq_len: usize,
+}
+
+// ── Buffers ─────────────────────────────────────────────────────────
+
+/// Activations of one block, `N = B*T` rows.
+struct LayerBufs {
+    n1: Tensor,
+    rstd1: Tensor,
+    qkv: Tensor,
+    lse: Tensor,
+    attn: Tensor,
+    resid: Tensor,
+    n2: Tensor,
+    rstd2: Tensor,
+    gu: Tensor,
+    hidden: Tensor,
+}
+
+/// Device buffers of the batched step. Allocated once for a `[B, T]`
+/// capacity; smaller batches reuse them.
+pub struct BatchState {
+    cap_batch: usize,
+    cap_seq: usize,
+    recompute: bool,
+
+    // Front (batch independent).
+    tab: Tensor,
+    wall: Tensor,
+    folded: Tensor,
+    beff: Tensor,
+    d_folded: Tensor,
+    d_wall: Tensor,
+    g_tab: Tensor,
+    sdx: Tensor,
+
+    // Forward.
+    unfold: Tensor,
+    tmp: Tensor,
+    block_in: Vec<Tensor>,
+    layers: Vec<LayerBufs>,
+    x_final: Tensor,
+    n_final: Tensor,
+    rstd_final: Tensor,
+    logits: Tensor,
+    loss_rows: Tensor,
+    sample_loss: Tensor,
+    weights: Tensor,
+
+    // Backward.
+    d_logits: Tensor,
+    dx: Tensor,
+    dn: Tensor,
+    d_qkv: Tensor,
+    d_attn: Tensor,
+    rdot: Tensor,
+    d_gu: Tensor,
+    d_hidden: Tensor,
+    part: Tensor,
+    seg_dst: GpuPtr,
+
+    // Step control.
+    window: usize,
+    ctl_tab: GpuPtr,
+    ctl: GpuPtr,
+    counter: GpuPtr,
+    mask_tab: Tensor,
+    ref_tab: Tensor,
+    state: Tensor,
+    eval_state: Tensor,
+    ring: Tensor,
+    opt: Tensor,
+    opt_part: Tensor,
+
+    // GEMM plan of the full batch: parts per product, partial weight
+    // gradients (offset of each product) and the chunk table that adds them up.
+    plan_n: usize,
+    plan: [Parts; 6],
+    dw_parts: Tensor,
+    dw_off: Vec<usize>,
+    sum_tab: GpuPtr,
+    sum_chunks: usize,
+    /// Host staging for the control table (reused).
+    ctl_host: Vec<i32>,
+}
+
+impl Drop for BatchState {
+    fn drop(&mut self) {
+        for p in [self.seg_dst, self.ctl_tab, self.ctl, self.counter, self.sum_tab] {
+            if !p.is_null() {
+                unsafe { iara_hip::ffi::hipFree(p.0); }
+            }
+        }
+    }
+}
+
+// Matrix products of the step, as indices into `Dims::parts`.
+const QKV: usize = 0;
+const OUT: usize = 1;
+const GATE_UP: usize = 2;
+const DOWN: usize = 3;
+const FRONT: usize = 4;
+const HEAD: usize = 5;
+
+/// Elements per block of the partial-gradient sum.
+const SUM_CHUNK: usize = 4096;
+
+impl BatchState {
+    /// Where weight gradient `idx` is written and with which beta: straight
+    /// into `grad`, or into its partial matrices when the product runs in parts.
+    fn dw_target(&self, m: &Dims, idx: usize, grad: GpuPtr, beta: f32) -> (GpuPtr, f32) {
+        match self.dw_off[idx] {
+            usize::MAX => (grad, beta),
+            _ if !m.planned => (grad, beta),
+            o => (off(tp(&self.dw_parts), o), 0.0),
+        }
+    }
+}
+
+/// Rows per block of the RMSNorm backward and the resulting block count.
+fn norm_chunks(n: usize) -> (usize, usize) {
+    let chunk = n.div_ceil(1024).max(8);
+    (chunk, n.div_ceil(chunk))
+}
+
+/// Attention head widths with an instantiated `flash_train` kernel set:
+/// `(d_head, forward, row backward, column backward)`.
+const FLASH_KERNELS: [(usize, &str, &str, &str); 4] = [
+    (8, "flash_train_fwd_dh8", "flash_train_bwd_row_dh8", "flash_train_bwd_col_dh8"),
+    (16, "flash_train_fwd_dh16", "flash_train_bwd_row_dh16", "flash_train_bwd_col_dh16"),
+    (32, "flash_train_fwd_dh32", "flash_train_bwd_row_dh32", "flash_train_bwd_col_dh32"),
+    (64, "flash_train_fwd_dh64", "flash_train_bwd_row_dh64", "flash_train_bwd_col_dh64"),
+];
+
+/// Whether the batched step supports this configuration (RMSNorm + SwiGLU
+/// blocks, three convs, `d_head` in 8/16/32/64, `d_model` a multiple of 4).
+pub fn batched_supported(c: &BrasaConfig) -> bool {
+    c.conv_kernels.len() == 3
+        && c.d_model % 4 == 0
+        && c.d_model % c.n_heads == 0
+        && c.d_ff % 4 == 0
+        && FLASH_KERNELS.iter().any(|k| k.0 == c.d_model / c.n_heads)
+}
+
+/// Dimensions used by every launch of a step.
+#[derive(Clone, Copy)]
+struct Dims {
+    b: usize,
+    t: usize,
+    n: usize,
+    d: usize,
+    h: usize,
+    kv: usize,
+    dh: usize,
+    ff: usize,
+    /// Number of lags of the folded front (largest conv kernel).
+    l: usize,
+    /// Conv kernel sizes packed as `k0 | k1 << 8 | k2 << 16`.
+    ks: i32,
+    /// Width of the joint Q|K|V projection.
+    ld: usize,
+    scale: f32,
+    tiles: usize,
+    wave: usize,
+    /// Concurrent parts of each matrix product (index: `QKV`, `OUT`, ...).
+    parts: [Parts; 6],
+    /// Whether `parts` follows the plan (batch of the planned size).
+    planned: bool,
+}
+
+impl BrasaModel {
+    fn dims(&self, batch: usize, seq_len: usize, gpu: &GpuContext) -> Dims {
+        let c = &self.config;
+        let dh = c.d_model / c.n_heads;
+        let k = &c.conv_kernels;
+        let wave = gpu.wave_size() as usize;
+        let n = batch * seq_len;
+        let plan = self.batch.as_ref().filter(|s| s.plan_n == n).map(|s| s.plan);
+        Dims {
+            b: batch, t: seq_len, n: batch * seq_len,
+            d: c.d_model, h: c.n_heads, kv: c.n_kv_heads, dh, ff: c.d_ff,
+            l: *k.iter().max().unwrap(),
+            ks: (k[0] | k[1] << 8 | k[2] << 16) as i32,
+            ld: (c.n_heads + 2 * c.n_kv_heads) * dh,
+            scale: 1.0 / (dh as f32).sqrt(),
+            tiles: seq_len.div_ceil(wave),
+            wave,
+            parts: plan.unwrap_or([Parts::ONE; 6]),
+            planned: plan.is_some(),
+        }
+    }
+
+    /// Weight shapes `[M, K]` of the step's matrix products over the batch:
+    /// Q|K|V, attention output, gate|up, down, folded conv front, head.
+    pub fn gemm_shapes(&self) -> [(usize, usize); 6] {
+        let c = &self.config;
+        let d = c.d_model;
+        let l = *c.conv_kernels.iter().max().unwrap_or(&1);
+        [((c.n_heads + 2 * c.n_kv_heads) * (d / c.n_heads), d), (d, d), (2 * c.d_ff, d), (d, c.d_ff),
+         (d, l * d), (BrasaConfig::VOCAB_SIZE, d)]
+    }
+
+    /// Device bytes of the batched buffers for `[batch, seq_len]`, with stored
+    /// activations (`recompute = false`) or activation checkpointing.
+    pub fn batch_bytes(&self, batch: usize, seq_len: usize, recompute: bool) -> usize {
+        let c = &self.config;
+        let (d, ff) = (c.d_model, c.d_ff);
+        let dh = d / c.n_heads;
+        let ld = (c.n_heads + 2 * c.n_kv_heads) * dh;
+        let l = *c.conv_kernels.iter().max().unwrap_or(&1);
+        let per_layer = 4 * d + ld + 3 * ff + c.n_heads + 2;
+        let layers = if recompute { 1 } else { c.n_layers };
+        let shared = l * d + 6 * d + 2 * BrasaConfig::VOCAB_SIZE + ld + 3 * ff + c.n_heads + 2;
+        batch * seq_len * 4 * (per_layer * layers + c.n_layers * d + shared)
+    }
+
+    /// Allocate the batched buffers for `[batch, seq_len]` and `window`
+    /// steps of control data, if the current ones are too small.
+    pub fn ensure_batch(&mut self, batch: usize, seq_len: usize, window: usize, gpu: &mut GpuContext) {
+        let recompute = self.recompute_blocks;
+        if let Some(s) = &self.batch {
+            if s.cap_batch >= batch && s.cap_seq >= seq_len && s.window >= window && s.recompute == recompute {
+                return;
+            }
+        }
+        assert!(batched_supported(&self.config), "batched BRASA step: unsupported configuration {:?}", self.config);
+        assert!(seq_len <= self.config.max_seq_len, "seq_len {seq_len} > max_seq_len {}", self.config.max_seq_len);
+        let (b, t, w) = match &self.batch {
+            Some(s) => (batch.max(s.cap_batch), seq_len.max(s.cap_seq), window.max(s.window)),
+            None => (batch, seq_len, window.max(1)),
+        };
+        // The stress state survives a reallocation (EMA across a capacity change).
+        let carry = self.batch.take().map(|old| old.state.to_host_f32().expect("stress state D2H"));
+
+        let m = self.dims(b, t, gpu);
+        let (n, d) = (m.n, m.d);
+        let layers = self.config.n_layers;
+        let segs = 2 * layers + 2; // two norms per block, final norm, d(front output)
+        let max_parts = 1024usize.max(norm_chunks(n).1).min(n.div_ceil(8).max(1));
+        let mk = || LayerBufs {
+            n1: zeros(n * d),
+            rstd1: zeros(n),
+            qkv: zeros(n * m.ld),
+            lse: zeros(b * m.h * t),
+            attn: zeros(n * d),
+            resid: zeros(n * d),
+            n2: zeros(n * d),
+            rstd2: zeros(n),
+            gu: zeros(n * 2 * m.ff),
+            hidden: zeros(n * m.ff),
+        };
+        let sdx = zeros(d);
+        // Destination of every partial column sum: norm gains in block order,
+        // then the final norm, then the scratch row for the front bias.
+        let mut dst: Vec<u8> = Vec::with_capacity(segs * 8);
+        for blk in &self.blocks {
+            for nl in [&blk.norm1, &blk.norm2] {
+                let NormLayer::RMS(r) = nl else { panic!("batched step needs RMSNorm") };
+                dst.extend_from_slice(&(gp(&r.weight).0 as u64).to_le_bytes());
+            }
+        }
+        dst.extend_from_slice(&(gp(&self.final_norm.weight).0 as u64).to_le_bytes());
+        dst.extend_from_slice(&(tp(&sdx).0 as u64).to_le_bytes());
+        let seg_dst = gpu.alloc_bytes(dst.len()).expect("alloc segment table");
+        unsafe { gpu.copy_h2d_bytes(&dst, seg_dst).expect("H2D segment table"); }
+        let ctl_tab = gpu.alloc_i32(w * STATE_WORDS).expect("alloc ctl table");
+        let ctl = gpu.alloc_i32(STATE_WORDS).expect("alloc ctl");
+        let counter = gpu.alloc_i32(1).expect("alloc ctl counter");
+        unsafe {
+            gpu.copy_h2d_i32(&[0; STATE_WORDS], ctl).expect("zero ctl");
+            gpu.copy_h2d_i32(&[0], counter).expect("zero counter");
+        }
+        let mut state = zeros(STATE_WORDS);
+        if let Some(c) = carry {
+            state.upload_f32(&c).expect("restore stress state");
+        }
+        // ── GEMM plan: partial weight gradients and their sum table ──
+        let shapes = self.gemm_shapes();
+        let plan = shapes.map(|(mm, kk)| self.gemm_plan.get(n, mm, kk).unwrap_or(Parts::ONE));
+        let g_tab = zeros(256 * d);
+        let d_folded = zeros(d * m.l * d);
+        // Same order as the `dw_target` indices used by the backward.
+        let mut products = vec![(HEAD, gp(&self.head.weight), true)];
+        for blk in &self.blocks {
+            let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("batched step needs SwiGLU") };
+            products.push((DOWN, gp(&mlp.down_proj.weight), true));
+            products.push((GATE_UP, gp(&mlp.gate_proj.weight), true));
+            products.push((OUT, gp(&blk.attention.out_proj.weight), true));
+            products.push((QKV, gp(&blk.attention.q_proj.weight), true));
+        }
+        products.push((FRONT, tp(&d_folded), false));
+        products.push((HEAD, tp(&g_tab), false));
+        let mut dw_off = vec![usize::MAX; products.len()];
+        let mut total = 0usize;
+        for (slot, &(r, _, _)) in dw_off.iter_mut().zip(&products) {
+            if plan[r].dw > 1 {
+                *slot = total;
+                total += plan[r].dw * shapes[r].0 * shapes[r].1;
+            }
+        }
+        let dw_parts = zeros(total);
+        let mut tab: Vec<u8> = Vec::new();
+        let mut sum_chunks = 0usize;
+        for (&o, &(r, dst, param)) in dw_off.iter().zip(&products) {
+            if o == usize::MAX { continue; }
+            let size = shapes[r].0 * shapes[r].1;
+            for c in (0..size).step_by(SUM_CHUNK) {
+                tab.extend_from_slice(&(off(tp(&dw_parts), o + c).0 as u64).to_le_bytes());
+                tab.extend_from_slice(&(off(dst, c).0 as u64).to_le_bytes());
+                for v in [size, SUM_CHUNK.min(size - c), plan[r].dw, param as usize] {
+                    tab.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+                sum_chunks += 1;
+            }
+        }
+        let sum_tab = if tab.is_empty() { GpuPtr::null() } else { gpu.alloc_bytes(tab.len()).expect("alloc sum table") };
+        if !tab.is_empty() {
+            unsafe { gpu.copy_h2d_bytes(&tab, sum_tab).expect("H2D sum table"); }
+        }
+        self.batch = Some(BatchState {
+            cap_batch: b, cap_seq: t, recompute,
+            tab: zeros(256 * d),
+            wall: zeros(3 * d * m.l * d),
+            folded: zeros(d * m.l * d),
+            beff: zeros(d),
+            d_folded,
+            d_wall: zeros(3 * d * m.l * d),
+            g_tab,
+            sdx,
+            unfold: zeros(n * m.l * d),
+            tmp: zeros(n * d),
+            block_in: (0..layers).map(|_| zeros(n * d)).collect(),
+            layers: (0..if recompute { 1 } else { layers }).map(|_| mk()).collect(),
+            x_final: zeros(n * d),
+            n_final: zeros(n * d),
+            rstd_final: zeros(n),
+            logits: zeros(n * BrasaConfig::VOCAB_SIZE),
+            loss_rows: zeros(n),
+            sample_loss: zeros(b),
+            weights: zeros(b),
+            d_logits: zeros(n * BrasaConfig::VOCAB_SIZE),
+            dx: zeros(n * d),
+            dn: zeros(n * d),
+            d_qkv: zeros(n * m.ld),
+            d_attn: zeros(n * d),
+            rdot: zeros(b * m.h * t),
+            d_gu: zeros(n * 2 * m.ff),
+            d_hidden: zeros(n * m.ff),
+            part: zeros(segs * max_parts * d),
+            seg_dst,
+            window: w,
+            ctl_tab, ctl, counter,
+            mask_tab: zeros(w * b),
+            ref_tab: zeros(w * b),
+            state,
+            eval_state: zeros(STATE_WORDS),
+            ring: zeros(w * STATE_WORDS),
+            opt: zeros(8),
+            opt_part: zeros(self.arena.len.div_ceil(SUMSQ_CHUNK)),
+            ctl_host: vec![0; w * STATE_WORDS],
+            plan_n: n,
+            plan, dw_parts, dw_off, sum_tab, sum_chunks,
+        });
+    }
+
+    fn bs(&self) -> &BatchState {
+        self.batch.as_ref().expect("ensure_batch first")
+    }
+
+    /// Upload the control rows of the next `steps.len()` steps and rewind the
+    /// device step counter. Optional `[steps, B]` tables: random-arm masks and
+    /// S2 reference NLLs.
+    pub fn begin_window(&mut self, steps: &[StepCtl], mask: Option<&[f32]>, ref_nll: Option<&[f32]>, gpu: &mut GpuContext) {
+        let s = self.batch.as_mut().expect("ensure_batch first");
+        assert!(steps.len() <= s.window, "window of {} steps > capacity {}", steps.len(), s.window);
+        for (k, c) in steps.iter().enumerate() {
+            let r = &mut s.ctl_host[k * STATE_WORDS..(k + 1) * STATE_WORDS];
+            r[0] = c.lr.to_bits() as i32;
+            r[1] = c.clip.to_bits() as i32;
+            r[2] = c.warmup as i32;
+            r[3] = k as i32;
+            r[4] = i32::try_from(c.sample0).expect("corpus position overflows i32");
+        }
+        unsafe {
+            gpu.copy_h2d_i32(&s.ctl_host[..steps.len() * STATE_WORDS], s.ctl_tab).expect("H2D ctl table");
+            gpu.copy_h2d_i32(&[0], s.counter).expect("H2D ctl counter");
+            if let Some(m) = mask { gpu.copy_h2d(m, tp(&s.mask_tab)).expect("H2D mask table"); }
+            if let Some(r) = ref_nll { gpu.copy_h2d(r, tp(&s.ref_tab)).expect("H2D reference table"); }
+        }
+    }
+
+    /// Records of the first `out.len() / STATE_WORDS` steps of the window
+    /// (one device-to-host copy; waits for those steps to finish).
+    pub fn read_window(&self, out: &mut [f32], gpu: &mut GpuContext) {
+        unsafe { gpu.copy_d2h(tp(&self.bs().ring), out).expect("D2H step records"); }
+    }
+
+    /// Batch-independent preparation: control row (training only), byte
+    /// table, lag-major conv weights, folded bias, then the folded matrix.
+    fn prepare_front(&self, m: &Dims, training: bool, gpu: &mut GpuContext) {
+        let s = self.bs();
+        let e = &self.embed;
+        let front = wp(&self.conv.convs[0].weight);
+        let total = 256 * m.d + 3 * m.d * m.l * m.d;
+        let ctl_tab = if training { s.ctl_tab } else { GpuPtr::null() };
+        let mut a = Args::new()
+            .ptr(ctl_tab.0).ptr(s.ctl.0).ptr(s.counter.0)
+            .ptr(wp(&e.embed_table).0).ptr(wp(&e.proj.weight).0).ptr(tp(&s.tab).0)
+            .ptr(front.0).ptr(tp(&s.wall).0).ptr(tp(&s.beff).0)
+            .dim(e.byte_embed_dim).dim(m.d).i32(m.ks);
+        unsafe {
+            gpu.launch_module_kernel(BATCH, "bb_step_prepare", grid(total, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_step_prepare");
+            // folded [d, l*d] = Wg [d, 3d] @ Wall [3d, l*d]
+            gpu.gemm_f32(wp(&self.conv.gate.weight), tp(&s.wall), tp(&s.folded),
+                m.d, m.l * m.d, 3 * m.d, 1.0, 0.0, false, false).expect("fold conv front");
+        }
+    }
+
+    fn unfold_embedding(&self, m: &Dims, io: &BatchInput, ctl: GpuPtr, gpu: &mut GpuContext) {
+        let s = self.bs();
+        let mut a = Args::new()
+            .ptr(io.input.0).ptr(ctl.0).ptr(tp(&s.tab).0).ptr(wp(&self.embed.pos_embed).0)
+            .ptr(tp(&s.unfold).0)
+            .dim(m.b).dim(m.t).dim(io.stride).dim(m.d).dim(m.l);
+        unsafe {
+            gpu.launch_module_kernel(BATCH, "bb_embed_unfold_f32", grid(m.n * m.l * m.d / 4, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_embed_unfold_f32");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_norm(m: &Dims, a_in: GpuPtr, res: GpuPtr, res_rows: bool, sum: GpuPtr, y: GpuPtr, g: GpuPtr, rstd: GpuPtr,
+                eps: f32, gpu: &mut GpuContext) {
+        let mut a = Args::new()
+            .ptr(a_in.0).ptr(res.0).i32(res_rows as i32).ptr(sum.0).ptr(y.0).ptr(g.0).ptr(rstd.0)
+            .dim(m.n).dim(m.d).f32(eps);
+        let g = m.n.div_ceil(BLOCK / m.wave) as u32;
+        unsafe {
+            gpu.launch_module_kernel(BATCH, "bb_add_rmsnorm_f32", g, BLOCK as u32, 0, &mut a)
+                .expect("bb_add_rmsnorm_f32");
+        }
+    }
+
+    /// Buffers of block `i` (shared by every block in recompute mode).
+    fn lb(&self, i: usize) -> &LayerBufs {
+        let s = self.bs();
+        &s.layers[if s.recompute { 0 } else { i }]
+    }
+
+    fn rms<'a>(nl: &'a NormLayer) -> &'a iara_nn::norm::RmsNorm {
+        match nl {
+            NormLayer::RMS(r) => r,
+            NormLayer::LN(_) => panic!("batched step needs RMSNorm"),
+        }
+    }
+
+    /// Block `i`: `tmp` (+ the pending residual) -> `tmp`. With `replay`, the
+    /// block input comes from `block_in[i]` and the last projection is skipped.
+    fn block_forward(&self, i: usize, m: &Dims, replay: bool, gpu: &mut GpuContext) {
+        let s = self.bs();
+        let l = self.lb(i);
+        let blk = &self.blocks[i];
+        let (n1, n2) = (Self::rms(&blk.norm1), Self::rms(&blk.norm2));
+        let null = GpuPtr::null();
+        let x_in = tp(&s.block_in[i]);
+        let tmp = tp(&s.tmp);
+        if replay {
+            Self::add_norm(m, x_in, null, true, null, tp(&l.n1), wp(&n1.weight), tp(&l.rstd1), n1.eps, gpu);
+        } else {
+            let (res, rows) = if i == 0 { (tp(&s.beff), false) } else { (tp(&self.lb(i - 1).resid), true) };
+            Self::add_norm(m, tmp, res, rows, x_in, tp(&l.n1), wp(&n1.weight), tp(&l.rstd1), n1.eps, gpu);
+        }
+        let at = &blk.attention;
+        unsafe {
+            gemm_plan::fwd(gpu, tp(&l.n1), wp(&at.q_proj.weight), tp(&l.qkv), m.n, m.ld, m.d, m.parts[QKV].fwd);
+            let mut a = Args::new()
+                .ptr(tp(&l.qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
+                .dim(m.n).dim(m.t).dim(m.h).dim(m.kv).dim(m.dh);
+            gpu.launch_module_kernel(BATCH, "bb_rope_qk_f32", grid(m.n * (m.h + m.kv) * m.dh / 2, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_rope_qk_f32");
+            let mut a = Args::new()
+                .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&l.lse).0)
+                .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
+            let k = FLASH_KERNELS.iter().find(|k| k.0 == m.dh).unwrap();
+            gpu.launch_module_kernel(FLASH, k.1, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                .expect("flash_train_fwd");
+            gemm_plan::fwd(gpu, tp(&l.attn), wp(&at.out_proj.weight), tmp, m.n, m.d, m.d, m.parts[OUT].fwd);
+        }
+        Self::add_norm(m, tmp, x_in, true, tp(&l.resid), tp(&l.n2), wp(&n2.weight), tp(&l.rstd2), n2.eps, gpu);
+        let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("batched step needs SwiGLU") };
+        unsafe {
+            gemm_plan::fwd(gpu, tp(&l.n2), wp(&mlp.gate_proj.weight), tp(&l.gu), m.n, 2 * m.ff, m.d, m.parts[GATE_UP].fwd);
+            let mut a = Args::new().ptr(tp(&l.gu).0).ptr(tp(&l.hidden).0).dim(m.n).dim(m.ff);
+            gpu.launch_module_kernel(BATCH, "bb_swiglu_f32", grid(m.n * m.ff / 4, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_swiglu_f32");
+            if !replay {
+                gemm_plan::fwd(gpu, tp(&l.hidden), wp(&mlp.down_proj.weight), tmp, m.n, m.d, m.ff, m.parts[DOWN].fwd);
+            }
+        }
+    }
+
+    /// Forward of a whole batch up to the per-sample losses and weights.
+    ///
+    /// `training`: take the next control row of the window, write `d_logits`
+    /// and the step record. Otherwise (held-out evaluation) the sample mean
+    /// losses are added to the evaluation accumulator and nothing is recorded.
+    fn forward_impl(&mut self, io: &BatchInput, stress: &StressArgs, training: bool, gpu: &mut GpuContext) {
+        let m = self.dims(io.batch, io.seq_len, gpu);
+        self.last_batch = Some(*io);
+        self.prepare_front(&m, training, gpu);
+        self.forward_body(&m, io, stress, training, gpu);
+    }
+
+    fn forward_body(&self, m: &Dims, io: &BatchInput, stress: &StressArgs, training: bool, gpu: &mut GpuContext) {
+        let s = self.bs();
+        let null = GpuPtr::null();
+        let ctl = if training { s.ctl } else { null };
+        self.unfold_embedding(m, io, ctl, gpu);
+        unsafe {
+            gemm_plan::fwd(gpu, tp(&s.unfold), tp(&s.folded), tp(&s.tmp), m.n, m.d, m.l * m.d, m.parts[FRONT].fwd);
+        }
+        for i in 0..self.blocks.len() {
+            self.block_forward(i, m, false, gpu);
+        }
+        let last = self.lb(self.blocks.len() - 1);
+        Self::add_norm(m, tp(&s.tmp), tp(&last.resid), true, tp(&s.x_final), tp(&s.n_final),
+            wp(&self.final_norm.weight), tp(&s.rstd_final), self.final_norm.eps, gpu);
+        let v = BrasaConfig::VOCAB_SIZE;
+        unsafe {
+            gemm_plan::fwd(gpu, tp(&s.n_final), wp(&self.head.weight), tp(&s.logits), m.n, v, m.d, m.parts[HEAD].fwd);
+            let d_logits = if training { tp(&s.d_logits) } else { null };
+            let mut a = Args::new()
+                .ptr(tp(&s.logits).0).ptr(io.target.0).ptr(ctl.0).ptr(tp(&s.loss_rows).0).ptr(d_logits.0)
+                .dim(m.n).dim(m.t).dim(io.stride).dim(v).f32(1.0 / m.t as f32);
+            gpu.launch_module_kernel(BATCH, "bb_ce_f32", m.n.div_ceil(BLOCK / m.wave) as u32, BLOCK as u32, 0, &mut a)
+                .expect("bb_ce_f32");
+            let (state, ring, w, code) = if training {
+                (tp(&s.state), tp(&s.ring), tp(&s.weights), stress.code)
+            } else {
+                (tp(&s.eval_state), null, null, 1 << 12)
+            };
+            let mut a = Args::new()
+                .ptr(tp(&s.loss_rows).0).ptr(tp(&s.sample_loss).0).ptr(state.0).ptr(w.0)
+                .ptr(tp(&s.mask_tab).0).ptr(tp(&s.ref_tab).0).ptr(ring.0).ptr(ctl.0)
+                .dim(m.b).dim(m.t).i32(code).f32(stress.p0).f32(stress.p1).f32(stress.p2)
+                .f32(stress.ema_alpha).f32(stress.gate_factor);
+            gpu.launch_module_kernel(BATCH, "bb_loss_stress_f32", 1, BLOCK as u32, 0, &mut a)
+                .expect("bb_loss_stress_f32");
+            if training && stress.weighted() {
+                let mut a = Args::new().ptr(tp(&s.d_logits).0).ptr(tp(&s.weights).0).dim(m.b).dim(m.t * v);
+                gpu.launch_module_kernel(BATCH, "bb_scale_by_sample_f32", grid(m.n * v, 4), BLOCK as u32, 0, &mut a)
+                    .expect("bb_scale_by_sample_f32");
+            }
+        }
+    }
+
+    /// Training forward of the next step of the window.
+    pub fn forward_batch(&mut self, io: &BatchInput, stress: &StressArgs, gpu: &mut GpuContext) {
+        self.forward_impl(io, stress, true, gpu);
+    }
+
+    /// Sum over `n_windows` consecutive samples of the mean loss per sample,
+    /// forward only, in batches of at most `batch`. One scalar D2H.
+    pub fn eval_batches(&mut self, input: GpuPtr, target: GpuPtr, stride: usize, seq_len: usize,
+                        n_windows: usize, batch: usize, gpu: &mut GpuContext) -> f32 {
+        self.ensure_batch(batch.min(n_windows), seq_len, 1, gpu);
+        unsafe { gpu.fill_f32(tp(&self.bs().eval_state), 0.0, STATE_WORDS).expect("zero eval state"); }
+        let full = self.dims(batch, seq_len, gpu);
+        self.prepare_front(&full, false, gpu);
+        let mut k = 0;
+        while k < n_windows {
+            let b = batch.min(n_windows - k);
+            let at = |p: GpuPtr| GpuPtr((p.0 as usize + k * stride) as *mut c_void);
+            let io = BatchInput { input: at(input), target: at(target), stride, batch: b, seq_len };
+            let m = self.dims(b, seq_len, gpu);
+            self.forward_body(&m, &io, &StressArgs::OFF, false, gpu);
+            k += b;
+        }
+        let mut out = [0.0f32; 1];
+        unsafe { gpu.copy_d2h(tp(&self.bs().eval_state), &mut out).expect("D2H eval loss"); }
+        out[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn norm_backward(m: &Dims, dy: GpuPtr, x: GpuPtr, g: GpuPtr, rstd: GpuPtr, dx: GpuPtr, part: GpuPtr,
+                     part_dx: GpuPtr, acc: bool, gpu: &mut GpuContext) {
+        let (chunk, nb) = norm_chunks(m.n);
+        let mut a = Args::new()
+            .ptr(dy.0).ptr(x.0).ptr(g.0).ptr(rstd.0).ptr(dx.0).ptr(part.0).ptr(part_dx.0)
+            .dim(m.n).dim(m.d).dim(chunk).i32(acc as i32);
+        unsafe {
+            gpu.launch_module_kernel(BATCH, "bb_rmsnorm_bwd_f32", nb as u32, m.wave as u32, (2 * m.d * 4) as u32, &mut a)
+                .expect("bb_rmsnorm_bwd_f32");
+        }
+    }
+
+    /// Backward of the last [`forward_batch`](Self::forward_batch).
+    ///
+    /// Gradients of every parameter are written (or added to the existing
+    /// ones when `accumulate`). They are sums over the batch of the weighted
+    /// per-sample mean-loss gradients: the normalisation factor is applied by
+    /// [`optimizer_step_batch`](Self::optimizer_step_batch).
+    pub fn backward_batch(&mut self, accumulate: bool, gpu: &mut GpuContext) {
+        let io = self.last_batch.expect("backward_batch before forward_batch");
+        let m = self.dims(io.batch, io.seq_len, gpu);
+        let s = self.bs();
+        let beta = if accumulate { 1.0 } else { 0.0 };
+        let v = BrasaConfig::VOCAB_SIZE;
+        let nl = self.blocks.len();
+        let (_, nb) = norm_chunks(m.n);
+        let seg = |k: usize| off(tp(&s.part), k * nb * m.d);
+        let null = GpuPtr::null();
+        let (dx, dn) = (tp(&s.dx), tp(&s.dn));
+
+        // ── Head and final norm ─────────────────────────────────────
+        unsafe {
+            let (o, b) = s.dw_target(&m, 0, gp(&self.head.weight), beta);
+            gemm_plan::dw(gpu, tp(&s.d_logits), tp(&s.n_final), o, m.n, v, m.d, m.parts[HEAD].dw, b);
+            gemm_plan::dx(gpu, tp(&s.d_logits), wp(&self.head.weight), dn, m.n, v, m.d, m.parts[HEAD].dx);
+        }
+        Self::norm_backward(&m, dn, tp(&s.x_final), wp(&self.final_norm.weight), tp(&s.rstd_final), dx,
+            seg(2 * nl), null, false, gpu);
+
+        // ── Blocks, last to first ───────────────────────────────────
+        for i in (0..nl).rev() {
+            if s.recompute {
+                self.block_forward(i, &m, true, gpu);
+            }
+            let l = self.lb(i);
+            let blk = &self.blocks[i];
+            let (n1, n2) = (Self::rms(&blk.norm1), Self::rms(&blk.norm2));
+            let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("batched step needs SwiGLU") };
+            unsafe {
+                let (o, b) = s.dw_target(&m, 4 * i + 1, gp(&mlp.down_proj.weight), beta);
+                gemm_plan::dw(gpu, dx, tp(&l.hidden), o, m.n, m.d, m.ff, m.parts[DOWN].dw, b);
+                gemm_plan::dx(gpu, dx, wp(&mlp.down_proj.weight), tp(&s.d_hidden), m.n, m.d, m.ff, m.parts[DOWN].dx);
+                let mut a = Args::new().ptr(tp(&l.gu).0).ptr(tp(&s.d_hidden).0).ptr(tp(&s.d_gu).0).dim(m.n).dim(m.ff);
+                gpu.launch_module_kernel(BATCH, "bb_swiglu_bwd_f32", grid(m.n * m.ff / 4, 4), BLOCK as u32, 0, &mut a)
+                    .expect("bb_swiglu_bwd_f32");
+                let (o, b) = s.dw_target(&m, 4 * i + 2, gp(&mlp.gate_proj.weight), beta);
+                gemm_plan::dw(gpu, tp(&s.d_gu), tp(&l.n2), o, m.n, 2 * m.ff, m.d, m.parts[GATE_UP].dw, b);
+                gemm_plan::dx(gpu, tp(&s.d_gu), wp(&mlp.gate_proj.weight), dn, m.n, 2 * m.ff, m.d, m.parts[GATE_UP].dx);
+            }
+            Self::norm_backward(&m, dn, tp(&l.resid), wp(&n2.weight), tp(&l.rstd2), dx, seg(2 * i + 1), null, true, gpu);
+
+            let at = &blk.attention;
+            let k = FLASH_KERNELS.iter().find(|k| k.0 == m.dh).unwrap();
+            unsafe {
+                let (o, b) = s.dw_target(&m, 4 * i + 3, gp(&at.out_proj.weight), beta);
+                gemm_plan::dw(gpu, dx, tp(&l.attn), o, m.n, m.d, m.d, m.parts[OUT].dw, b);
+                gemm_plan::dx(gpu, dx, wp(&at.out_proj.weight), tp(&s.d_attn), m.n, m.d, m.d, m.parts[OUT].dx);
+                let mut a = Args::new()
+                    .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0)
+                    .ptr(tp(&s.rdot).0).ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
+                    .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
+                gpu.launch_module_kernel(FLASH, k.2, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                    .expect("flash_train_bwd_row");
+                let mut a = Args::new()
+                    .ptr(tp(&l.qkv).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0)
+                    .ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
+                    .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
+                gpu.launch_module_kernel(FLASH, k.3, (m.b * m.kv * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                    .expect("flash_train_bwd_col");
+                let (o, b) = s.dw_target(&m, 4 * i + 4, gp(&at.q_proj.weight), beta);
+                gemm_plan::dw(gpu, tp(&s.d_qkv), tp(&l.n1), o, m.n, m.ld, m.d, m.parts[QKV].dw, b);
+                gemm_plan::dx(gpu, tp(&s.d_qkv), wp(&at.q_proj.weight), dn, m.n, m.ld, m.d, m.parts[QKV].dx);
+            }
+            let part_dx = if i == 0 { seg(2 * nl + 1) } else { null };
+            Self::norm_backward(&m, dn, tp(&s.block_in[i]), wp(&n1.weight), tp(&l.rstd1), dx, seg(2 * i), part_dx, true, gpu);
+        }
+
+        // ── Front: folded matrix, embedding, then the shared reductions ─
+        let e = &self.embed;
+        let acc = accumulate as i32;
+        let lc = m.l * m.d;
+        unsafe {
+            let (o, _) = s.dw_target(&m, 4 * nl + 1, tp(&s.d_folded), 0.0);
+            gemm_plan::dw(gpu, dx, tp(&s.unfold), o, m.n, m.d, lc, m.parts[FRONT].dw, 0.0);
+            // The unfolded input is no longer needed: its buffer takes dU.
+            gemm_plan::dx(gpu, dx, tp(&s.folded), tp(&s.unfold), m.n, m.d, lc, m.parts[FRONT].dx);
+            let max_seq = e.pos_embed.shape()[0];
+            let mut a = Args::new()
+                .ptr(tp(&s.unfold).0).ptr(dn.0).ptr(gp(&e.pos_embed).0).ptr(tp(&s.d_logits).0)
+                .ptr(io.input.0).ptr(s.ctl.0)
+                .dim(m.b).dim(m.t).dim(max_seq).dim(io.stride).dim(m.d).dim(m.l).i32(acc);
+            gpu.launch_module_kernel(BATCH, "bb_fold_f32", grid(m.n * m.d + max_seq * m.d + m.n * 256, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_fold_f32");
+            // Gradient per byte value: one-hot^T @ d(embedding).
+            let (o, _) = s.dw_target(&m, 4 * nl + 2, tp(&s.g_tab), 0.0);
+            gemm_plan::dw(gpu, tp(&s.d_logits), dn, o, m.n, 256, m.d, m.parts[HEAD].dw, 0.0);
+            // Partial weight gradients of every product -> gradients, one launch.
+            if m.planned && s.sum_chunks > 0 {
+                let mut a = Args::new().ptr(s.sum_tab.0).i32(acc);
+                gpu.launch_module_kernel(BATCH, "bb_sum_parts_f32", s.sum_chunks as u32, BLOCK as u32, 0, &mut a)
+                    .expect("bb_sum_parts_f32");
+            }
+            gpu.gemm_f32(wp(&self.conv.gate.weight), tp(&s.d_folded), tp(&s.d_wall), 3 * m.d, lc, m.d, 1.0, 0.0, true, false)
+                .expect("conv dW");
+            gpu.gemm_f32(tp(&s.d_folded), tp(&s.wall), gp(&self.conv.gate.weight), m.d, 3 * m.d, lc, 1.0, beta, false, true)
+                .expect("gate dW");
+            let segs = 2 * nl + 2;
+            let mut a = Args::new().ptr(tp(&s.part).0).ptr(s.seg_dst.0).dim(segs).dim(nb).dim(m.d).i32(acc);
+            gpu.launch_module_kernel(BATCH, "bb_partial_reduce_f32", (segs * m.d).div_ceil(BLOCK / m.wave) as u32, BLOCK as u32, 0, &mut a)
+                .expect("bb_partial_reduce_f32");
+            let c0 = &self.conv.convs[0].weight;
+            let mut a = Args::new()
+                .ptr(wp(c0).0).ptr(gp(c0).0).ptr(tp(&s.d_wall).0).ptr(tp(&s.sdx).0)
+                .ptr(wp(&e.embed_table).0).ptr(wp(&e.proj.weight).0).ptr(tp(&s.g_tab).0)
+                .ptr(gp(&e.embed_table).0).ptr(gp(&e.proj.weight).0)
+                .dim(e.byte_embed_dim).dim(m.d).i32(m.ks).i32(acc);
+            let kk: usize = self.conv.convs.iter().map(|c| c.kernel_size).sum();
+            let total = m.d * m.d * (kk + 3) + 4 * m.d + (e.byte_embed_dim + 8) * m.d + 256 * e.byte_embed_dim;
+            gpu.launch_module_kernel(BATCH, "bb_front_finish", grid(total, 4), BLOCK as u32, 0, &mut a)
+                .expect("bb_front_finish");
+        }
+    }
+
+    /// Normalise (factor of the step record), clip and apply AdamW: three
+    /// launches. Learning rate and clip limit come from the control row. A
+    /// step in which no sample trained changes nothing.
+    pub fn optimizer_step_batch(&mut self, beta1: f32, beta2: f32, eps: f32, wd: f32, gpu: &mut GpuContext) {
+        let s = self.bs();
+        let ar = &self.arena;
+        let np = ar.len.div_ceil(SUMSQ_CHUNK);
+        unsafe {
+            let mut a = Args::new().ptr(tp(&ar.grads).0).ptr(tp(&s.state).0).ptr(tp(&s.opt_part).0).dim(ar.len).dim(SUMSQ_CHUNK);
+            gpu.launch_module_kernel(BATCH, "bb_flat_sumsq", np as u32, BLOCK as u32, 0, &mut a).expect("bb_flat_sumsq");
+            let mut a = Args::new()
+                .ptr(tp(&s.opt_part).0).ptr(tp(&s.state).0).ptr(s.ctl.0).ptr(self.adam_step_dev.0)
+                .ptr(tp(&s.opt).0).ptr(tp(&s.ring).0).dim(np).f32(beta1).f32(beta2).f32(wd);
+            gpu.launch_module_kernel(BATCH, "bb_opt_prepare", 1, BLOCK as u32, 0, &mut a).expect("bb_opt_prepare");
+            let mut a = Args::new()
+                .ptr(tp(&ar.weights).0).ptr(tp(&ar.grads).0).ptr(tp(&ar.m).0).ptr(tp(&ar.v).0)
+                .ptr(tp(&s.opt).0).dim(ar.len).f32(beta1).f32(beta2).f32(eps);
+            gpu.launch_module_kernel(BATCH, "bb_flat_adamw", grid(ar.len, 16), BLOCK as u32, 0, &mut a).expect("bb_flat_adamw");
+        }
+    }
+
+    /// Multiply the stored gradient by the step's normalisation factor (one
+    /// launch). Only for consumers that read gradients from memory (Garimpo).
+    pub fn normalise_grads_batch(&mut self, gpu: &mut GpuContext) {
+        let factor = off(tp(&self.bs().state), 11);
+        unsafe { gpu.scale_by_dev_scalar(self.arena.grads(), factor, self.arena.len).expect("normalise gradients"); }
+    }
+
+    /// Per-sample loss sums of the last batch (diagnostics: one D2H).
+    pub fn sample_losses(&self, batch: usize) -> Vec<f32> {
+        self.bs().sample_loss.to_host_f32().expect("D2H sample losses")[..batch].to_vec()
+    }
+
+    /// Per-sample weights of the last batch (diagnostics: one D2H).
+    pub fn sample_weights(&self, batch: usize) -> Vec<f32> {
+        self.bs().weights.to_host_f32().expect("D2H sample weights")[..batch].to_vec()
+    }
+
+    /// Stress/step state on the device (diagnostics and tests).
+    pub fn batch_state_dev(&self) -> GpuPtr {
+        tp(&self.bs().state)
+    }
+}

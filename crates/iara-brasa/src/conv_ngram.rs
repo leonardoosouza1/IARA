@@ -239,25 +239,20 @@ impl ConvNgram {
             conv.forward_gpu(x, conv_scratches[i].view(), seq_len, gpu);
         }
 
-        // Concatenate conv outputs into concat_scratch.
+        // Concatenate conv outputs into concat_scratch via fused kernel.
         // concat_scratch[t, ki*d + c] = conv_scratches[ki][t, c]
-        // This is a series of D2D copies (one per kernel per row).
-        let row_bytes = d * size_of::<f32>();
-        for ki in 0..n_k {
-            let src_base = conv_scratches[ki].ptr();
-            let dst_base = concat_scratch.ptr();
-            for t in 0..seq_len {
-                let src_offset = t * row_bytes;
-                let dst_offset = (t * n_k * d + ki * d) * size_of::<f32>();
-                unsafe {
-                    gpu.copy_d2d(
-                        GpuPtr(src_base.add(src_offset) as *mut c_void),
-                        GpuPtr(dst_base.add(dst_offset) as *mut c_void),
-                        row_bytes,
-                    )
-                    .expect("ConvNgram::forward_gpu: concat D2D failed");
-                }
-            }
+        // One kernel launch replaces 3*seq_len tiny D2D copies.
+        assert_eq!(n_k, 3, "interleave_concat3 requires exactly 3 conv kernels");
+        unsafe {
+            gpu.interleave_concat3_f32(
+                GpuPtr(conv_scratches[0].ptr() as *mut c_void),
+                GpuPtr(conv_scratches[1].ptr() as *mut c_void),
+                GpuPtr(conv_scratches[2].ptr() as *mut c_void),
+                GpuPtr(concat_scratch.ptr() as *mut c_void),
+                seq_len,
+                d,
+            )
+            .expect("ConvNgram::forward_gpu: interleave concat failed");
         }
 
         // Gate projection: [seq_len, n_k * d] -> [seq_len, d].

@@ -37,11 +37,15 @@
 //! where to zoom in (byte level) and where to zoom out (merge).
 //! F0 establishes the byte baseline with bit-aware embeddings.
 
+pub mod batched;
 pub mod byte_embed;
 pub mod conv_ngram;
 pub mod config;
 pub mod data;
+pub mod garimpo;
+pub mod gemm_plan;
 pub mod model;
+pub mod stress;
 pub mod trainer;
 
 pub use config::BrasaConfig;

@@ -50,6 +50,21 @@ impl BrasaConfig {
         }
     }
 
+    /// A medium config for research on a single GPU (~9.4M params).
+    pub fn medium() -> Self {
+        Self {
+            d_model: 256,
+            n_layers: 8,
+            n_heads: 8,
+            n_kv_heads: 4,
+            d_ff: 1024,
+            max_seq_len: 1024,
+            conv_kernels: vec![3, 5, 7],
+            norm_eps: 1e-6,
+            byte_embed_dim: 64,
+        }
+    }
+
     /// A small config for real experiments on a single GPU.
     pub fn small() -> Self {
         Self {
