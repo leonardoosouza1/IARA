@@ -1168,7 +1168,7 @@ impl BrasaModel {
             }
         }
         // The batch is answered and scored: the hippocampus may write from it now.
-        self.memorise(io, training, ctl, tp(&s.loss_rows), gpu);
+        self.memorise(io, training, ctl, side, tp(&s.loss_rows), gpu);
         // The batch is scored: its bytes may enter the counts now.
         if let (true, Some(mem)) = (training, &self.memory) {
             if !mem.frozen { mem.add_counts(io, ctl, gpu); }

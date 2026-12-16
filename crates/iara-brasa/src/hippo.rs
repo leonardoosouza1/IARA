@@ -14,7 +14,8 @@
 //!   measurement: bytes already seen help later windows), which starts empty and
 //!   leaves the memory empty.
 //!
-//! Every other reader, the trainer's validation included, leaves it as it is.
+//! Training windows that share a passage with the held-out texts ([`HeldOut`]) are
+//! never written by the first two. Every other reader, the trainer's validation included, leaves it as it is.
 //! Stress CHOOSES what is written and never scales anything; a passage already
 //! held takes no new place, its count goes up (habituation).
 
@@ -244,12 +245,13 @@ impl BrasaModel {
     }
 
     /// Write from the batch that was just answered and scored.
-    pub(crate) fn memorise(&self, io: &BatchInput, training: bool, ctl: GpuPtr, loss_rows: GpuPtr, gpu: &mut GpuContext) {
+    pub(crate) fn memorise(&self, io: &BatchInput, training: bool, ctl: GpuPtr, side: GpuPtr, loss_rows: GpuPtr, gpu: &mut GpuContext) {
         let Some(h) = self.hippo().filter(|h| (training || h.writing) && !h.hold_lookup) else { return };
         let (b, t, m) = (io.batch, io.seq_len, level_rows(io.seq_len, 1));
         let nb = b * m;
-        let mut x = Args::new().ptr(io.input.0).ptr(ctl.0).ptr(tp(&h.end).0).ptr(tp(&h.found).0).ptr(h.vals.0).ptr(h.count.0)
-            .ptr(loss_rows.0).ptr(tp(&h.surprise).0).ptr(tp(&h.flag).0).ptr(tp(&h.hash).0).dim(b).dim(t).dim(m).dim(io.stride);
+        let rec = self.side_len(t);
+        let mut x = Args::new().ptr(io.input.0).ptr(ctl.0).ptr(side.0).ptr(tp(&h.end).0).ptr(tp(&h.found).0).ptr(h.vals.0).ptr(h.count.0)
+            .ptr(loss_rows.0).ptr(tp(&h.surprise).0).ptr(tp(&h.flag).0).ptr(tp(&h.hash).0).dim(b).dim(t).dim(m).dim(io.stride).dim(rec);
         launch("hp_judge", nb.div_ceil(BLOCK), BLOCK, &mut x, gpu);
         let mut x = Args::new().ptr(tp(&h.surprise).0).ptr(tp(&h.flag).0).ptr(tp(&h.hash).0).ptr(tp(&h.state).0).ptr(tp(&h.list).0)
             .dim(nb).i32((h.mode == Hippo::Random) as i32).i32(h.quota).dim(h.entries).f32(h.stress);

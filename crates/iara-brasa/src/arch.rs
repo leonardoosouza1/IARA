@@ -118,6 +118,8 @@ pub struct Arch {
     sets: Vec<SideSet>,
     host: Vec<u16>,
     finder: Option<Finder>,
+    /// Text of which the hippocampus may hold nothing.
+    pub held_out: Option<std::sync::Arc<crate::hippo::HeldOut>>,
 }
 
 impl Drop for Arch {
@@ -186,7 +188,7 @@ impl Arch {
             channels: s,
             record: zeros(1), copy_part: zeros(1),
             liquid_bufs: Vec::new(), d_out: zeros(1), d_zga: zeros(1), d_in: zeros(1), d_bias: zeros(1),
-            train: GpuPtr::null(), train_cap: 0, sets: Vec::new(), host: Vec::new(), finder: None,
+            train: GpuPtr::null(), train_cap: 0, sets: Vec::new(), host: Vec::new(), finder: None, held_out: None,
         })
     }
 
@@ -310,6 +312,7 @@ impl BrasaModel {
         if a.host.len() < batch * len { a.host.resize(batch * len, 0); }
         let table = a.surprise.clone();
         let f = a.finder.get_or_insert_with(|| Finder::with_table(max, table));
+        f.held_out = a.held_out.clone();
         side::fill(&a.cfg, bytes, stride, batch, seq_len, f, &mut a.host);
         let need = batch * len * 2;
         let k = a.sets.iter().position(|s| s.bytes == dev.0 as usize).unwrap_or_else(|| {

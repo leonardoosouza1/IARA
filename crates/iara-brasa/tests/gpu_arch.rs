@@ -120,7 +120,9 @@ fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
 /// Tables of `b` windows as the trainer prepares them.
 fn records(m: &BrasaModel, bytes: &[u8], b: usize, t: usize) -> Vec<u16> {
     let mut out = vec![0u16; b * m.side_len(t)];
-    fill(&m.config.arch, bytes, t + 1, b, t, &mut Finder::with_table(t, m.arch.as_ref().and_then(|a| a.surprise.clone())), &mut out);
+    let mut f = Finder::with_table(t, m.arch.as_ref().and_then(|a| a.surprise.clone()));
+    f.held_out = m.arch.as_ref().and_then(|a| a.held_out.clone());
+    fill(&m.config.arch, bytes, t + 1, b, t, &mut f, &mut out);
     out
 }
 
@@ -460,6 +462,17 @@ fn hippocampus_controls() {
     let known = HeldOut::new(&[&train_text[10..90]]);
     let (w, skipped) = m.fill_memory(&train_text, &known, b, None, &mut gpu).unwrap();
     assert!(skipped >= 1 && w.len() == 3, "{skipped} skipped, {} batches", w.len());
+    // The same holds for the writes of a training step: window 1 is barred, the others are not.
+    let mut a = hippo_model(hippo(ArchConfig::default()), Precision::F32, &mut gpu);
+    train(&mut a, one, dev, b, t, &mut gpu);
+    let all = counters(&mut a, &mut gpu).blocks;
+    let mut z = hippo_model(hippo(ArchConfig::default()), Precision::F32, &mut gpu);
+    // The last 64 bytes of the window, its final target included.
+    z.arch.as_mut().unwrap().held_out = Some(std::sync::Arc::new(HeldOut::new(&[&one[2 * (t + 1) - 64..2 * (t + 1)]])));
+    train(&mut z, one, dev, b, t, &mut gpu);
+    let rec = records(&z, one, b, t);
+    let mine = rec[z.side_len(t) + t..][..t / 4].iter().filter(|e| **e != u16::MAX && **e as usize + 16 <= t).count();
+    assert_eq!(counters(&mut z, &mut gpu).blocks + mine, all, "the barred window was written");
     // Writing from the text being read helps later windows only, and leaves nothing.
     m.hippo_mut().unwrap().shuffled = false;
     let twice = [&held[..2 * (t + 1)], &held[..2 * (t + 1)]].concat();

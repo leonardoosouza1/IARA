@@ -376,17 +376,18 @@ void hp_grad_sum(const float* __restrict__ part, float* __restrict__ out, int nb
 // ============================================================================
 
 // ---- Per block: surprise[i] = mean loss of the HP_V bytes after it; flag[i]: 0 = the
-// window ends before them, 1 = new, 2 = a found entry holds the same passage (its count
+// window ends before them or may not be remembered (last value of its record), 1 = new, 2 = a found entry holds the same passage (its count
 // goes up); hash[i] of the 8 bytes before and after the cut. ----
-HP_KERNEL void hp_judge(const unsigned char* __restrict__ inp, const int* __restrict__ ctl, const int* __restrict__ end,
-                        const int2* __restrict__ found, const unsigned char* __restrict__ vals, unsigned int* __restrict__ count,
+HP_KERNEL void hp_judge(const unsigned char* __restrict__ inp, const int* __restrict__ ctl, const unsigned short* __restrict__ side,
+                        const int* __restrict__ end, const int2* __restrict__ found, const unsigned char* __restrict__ vals, unsigned int* __restrict__ count,
                         const float* __restrict__ loss_rows, float* __restrict__ surprise, int* __restrict__ flag,
-                        unsigned int* __restrict__ hash, int B, int T, int M, int stride) {
+                        unsigned int* __restrict__ hash, int B, int T, int M, int stride, int rec) {
     const unsigned char* xb = inp + (ctl ? (size_t)ctl[4] * stride : 0);
+    const HpRows rows(side, ctl, B, M, rec, 0, 0);
     GS_LOOP(i, B * M) {
         const int e = end[i], b = i / M;
         flag[i] = 0; surprise[i] = 0.f; hash[i] = 0;
-        if (e < 0 || e + HP_V > T) continue;
+        if (e < 0 || e + HP_V > T || rows.side[(size_t)b * rec + rec - 1]) continue;
         const unsigned char* after = xb + (size_t)b * stride + e + 1;
         float s = 0.f;
         for (int q = 0; q < HP_V; q++) s += loss_rows[(size_t)b * T + e + q];

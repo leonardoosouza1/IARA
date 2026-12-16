@@ -43,6 +43,8 @@ fn main() {
             println!("{name:<9} {:<24} {:.5} bits per byte | {:.1} s", file(p), bits(&l), t.elapsed().as_secs_f64());
         }
     };
+    // Also for a model that was trained with random writes.
+    m.hippo_mut().unwrap().set_mode(Hippo::Stress);
     show(&mut m, "empty", &mut gpu);
     let t = Instant::now();
     let (writes, skipped) = m.fill_memory(&text, &keep_out, batch, None, &mut gpu).expect("fill");

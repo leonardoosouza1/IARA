@@ -5,17 +5,20 @@
 //! the tables carry nothing about the future. One window is one record of `u16`:
 //!
 //! ```text
-//! [copy candidates 4*T] [closed0 T] [end0 T/4] [closed1 T/4] [end1 T/32]
+//! [copy candidates 4*T] [closed0 T] [end0 T/4] [closed1 T/4] [end1 T/32] [barred 1]
 //! ```
 //!
 //! - candidate: `byte | length << 8`, longest match first, 0 = none;
 //! - `closedL[r]`: number of level `L+1` blocks closed at or before row `r`;
-//! - `endL[m]`: row that closes block `m`, `NO_BLOCK` if it never closes.
+//! - `endL[m]`: row that closes block `m`, `NO_BLOCK` if it never closes;
+//! - barred (hippocampus only): 1 = the window shares a passage with held-out text,
+//!   nothing of it may enter the memory. It never reaches the output of the window.
 
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::config::{ArchConfig, Copier, Hippo};
 pub use crate::config::Cut;
+use crate::hippo::HeldOut;
 use crate::surprise::SurpriseTable;
 
 /// `end` entry of a block that the window does not contain.
@@ -49,12 +52,15 @@ pub struct Layout {
     pub copy: bool,
     /// Levels above the bytes (the hippocampus needs the first one).
     pub coarse: usize,
+    /// The mark of windows that may not be remembered is present.
+    pub mark: bool,
 }
 
 impl Layout {
     /// Layout that `arch` needs for windows of `t` bytes.
     pub fn new(arch: &ArchConfig, t: usize) -> Self {
-        Self { t, copy: arch.copier != Copier::Off, coarse: arch.coarse.max((arch.hippo != Hippo::Off) as usize) }
+        let mark = arch.hippo != Hippo::Off;
+        Self { t, copy: arch.copier != Copier::Off, coarse: arch.coarse.max(mark as usize), mark }
     }
     fn blocks_at(&self) -> usize {
         if self.copy { CANDIDATES * self.t } else { 0 }
@@ -66,7 +72,7 @@ impl Layout {
         (o, o + level_rows(self.t, l))
     }
     /// `u16` values per window.
-    pub fn len(&self) -> usize { self.level(self.coarse).0 }
+    pub fn len(&self) -> usize { self.level(self.coarse).0 + self.mark as usize }
     /// Whether no table is needed.
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
@@ -152,14 +158,16 @@ fn blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>, lay: &Layout, rec: 
 }
 
 /// Reusable tables of the match finder.
-pub struct Finder { head: Vec<u16>, prev: Vec<u16>, table: Option<Arc<SurpriseTable>> }
+pub struct Finder { head: Vec<u16>, prev: Vec<u16>, table: Option<Arc<SurpriseTable>>, 
+    /// Text of which windows may hold no passage, to be remembered.
+    pub held_out: Option<Arc<HeldOut>> }
 
 impl Finder {
     const BITS: u32 = 12;
     /// For windows of up to `t` bytes.
     pub fn new(t: usize) -> Self {
         assert!(t < u16::MAX as usize, "windows of {t} bytes need wider tables");
-        Self { head: vec![0; 1 << Self::BITS], prev: vec![0; t], table: None }
+        Self { head: vec![0; 1 << Self::BITS], prev: vec![0; t], table: None, held_out: None }
     }
 
     /// Same, with the table of the adaptive and random boundaries.
@@ -219,6 +227,10 @@ pub fn fill(arch: &ArchConfig, bytes: &[u8], stride: usize, b: usize, t: usize, 
         let x = &bytes[k * stride..k * stride + t];
         if lay.copy { finder.candidates(x, arch.copier == Copier::Shuffled, &mut rec[..CANDIDATES * t]); }
         if lay.coarse > 0 { blocks(x, arch.cut, finder.table.as_deref(), &lay, rec); }
+        if lay.mark {
+            let window = &bytes[k * stride..(k * stride + t + 1).min(bytes.len())];
+            rec[lay.len() - 1] = finder.held_out.as_ref().is_some_and(|h| h.shares(window)) as u16;
+        }
     }
 }
 
@@ -235,6 +247,7 @@ struct Progress { next: u64, released: u64, quit: bool, failed: bool }
 struct Shared {
     arch: ArchConfig,
     table: Option<Arc<SurpriseTable>>,
+    held_out: Option<Arc<HeldOut>>,
     corpus: Corpus,
     t: usize,
     batch: usize,
@@ -258,10 +271,10 @@ impl Prefetcher {
     ///
     /// `corpus` must stay alive and unchanged until the returned value is dropped.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn new(arch: ArchConfig, table: Option<Arc<SurpriseTable>>, corpus: &[u8], t: usize, batch: usize, batches: usize, (first, last): (u64, u64), ahead: usize, threads: usize) -> Self {
+    pub unsafe fn new(arch: ArchConfig, table: Option<Arc<SurpriseTable>>, held_out: Option<Arc<HeldOut>>, corpus: &[u8], t: usize, batch: usize, batches: usize, (first, last): (u64, u64), ahead: usize, threads: usize) -> Self {
         let len = Layout::new(&arch, t).len();
         let shared = Arc::new(Shared {
-            arch, table, corpus: Corpus(corpus.as_ptr(), corpus.len()), t, batch, batches: batches as u64,
+            arch, table, held_out, corpus: Corpus(corpus.as_ptr(), corpus.len()), t, batch, batches: batches as u64,
             samples: corpus.len() / (t + 1), last,
             progress: Mutex::new(Progress { next: first, released: first, quit: false, failed: false }),
             wake: Condvar::new(),
@@ -280,6 +293,7 @@ impl Prefetcher {
 
     fn work(s: &Shared) {
         let mut finder = Finder::with_table(s.t, s.table.clone());
+        finder.held_out = s.held_out.clone();
         // SAFETY: see `new`.
         let corpus = unsafe { std::slice::from_raw_parts(s.corpus.0, s.corpus.1) };
         loop {
@@ -436,7 +450,7 @@ mod tests {
         let a = all();
         let len = Layout::new(&a, t).len();
         // SAFETY: `corpus` outlives `p`.
-        let p = unsafe { Prefetcher::new(a, None, &corpus, t, 8, 5, (3, 15), 4, 3) };
+        let p = unsafe { Prefetcher::new(a, None, None, &corpus, t, 8, 5, (3, 15), 4, 3) };
         for step in 3..15u64 {
             let first = (step % 5) as usize * 8;
             let b = 8.min(37 - first);

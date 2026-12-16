@@ -740,6 +740,14 @@ impl BrasaTrainer {
 
     /// Upload the held-out file once and set up stress logging/replay.
     fn prepare_run(&mut self, gpu: &mut GpuContext) -> Result<(), String> {
+        if let Some(a) = self.model.arch.as_mut().filter(|a| a.hippo.is_some()) {
+            let mut texts = Vec::new();
+            for p in [&self.config.val_path, &self.config.val2_path].into_iter().flatten() {
+                texts.push(std::fs::read(p).map_err(|e| format!("cannot read held-out text: {e}"))?);
+            }
+            a.held_out = Some(std::sync::Arc::new(crate::hippo::HeldOut::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>())));
+            println!("  hippocampus: training windows that share {} bytes with the {} held-out texts are never written", crate::hippo::HeldOut::LEN, texts.len());
+        }
         if let Some(path) = &self.config.val_path {
             let data = std::fs::read(path).map_err(|e| format!("cannot read val data: {e}"))?;
             let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val: {e}"))?;
@@ -1197,7 +1205,7 @@ impl BrasaTrainer {
             let threads = cores.saturating_sub(2).clamp(1, SIDE_THREADS);
             println!("  copy and block tables: {threads} threads, {:.2} MB per step", (bsz * self.model.side_len(seq_len) * 2) as f64 / 1e6);
             // SAFETY: `dataset` is declared before and dropped after `side`, and never changes.
-            unsafe { crate::side::Prefetcher::new(self.config.model.arch, self.model.arch.as_ref().and_then(|a| a.surprise.clone()), dataset.as_slice(), seq_len, bsz, batches_per_epoch,
+            unsafe { crate::side::Prefetcher::new(self.config.model.arch, self.model.arch.as_ref().and_then(|a| a.surprise.clone()), self.model.arch.as_ref().and_then(|a| a.held_out.clone()), dataset.as_slice(), seq_len, bsz, batches_per_epoch,
                 (self.global_step, max_steps), 3 * MAX_WINDOW, threads) }
         });
         let mut side_waits = 0u64;
