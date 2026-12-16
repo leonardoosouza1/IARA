@@ -40,7 +40,7 @@ const D: usize = 64;
 const K: usize = 8;
 const PARTS: usize = 8;
 const V: usize = 16;
-const LIST: usize = 2048;
+const LIST: usize = 4096;
 /// Gate weights: w1 [8, 6] | b1 [8] | w2 [8] | b2 | beta | gamma (`HP_PARAMS`).
 pub const GATE: usize = 67;
 /// Floats per row of the record (`HP_REC`), blocks of the partial sums.
@@ -118,6 +118,8 @@ pub struct HippoCounters {
     pub last: usize,
     /// Blocks that could have been written.
     pub blocks: usize,
+    /// Surprising enough, but more than fit in one step (the least surprising ones).
+    pub dropped: usize,
 }
 
 fn launch(name: &'static str, blocks: usize, threads: usize, a: &mut Args, gpu: &mut GpuContext) {
@@ -170,7 +172,7 @@ impl Hippocampus {
     pub fn counters(&self, gpu: &mut GpuContext) -> HippoCounters {
         let mut c = [0i32; COUNTERS];
         unsafe { gpu.copy_d2h_i32(tp(&self.state), &mut c).expect("D2H hippocampus counters"); }
-        HippoCounters { held: c[1] as usize, written: c[2] as usize, known: c[3] as usize, last: c[4] as usize, blocks: c[7] as usize }
+        HippoCounters { held: c[1] as usize, written: c[2] as usize, known: c[3] as usize, last: c[4] as usize, blocks: c[7] as usize, dropped: c[8] as usize }
     }
 
     /// Entry `i` as (bytes that followed, times met); diagnostics.
@@ -268,7 +270,7 @@ impl BrasaModel {
     pub fn hippo_stats(&self, gpu: &mut GpuContext) -> Option<String> {
         let h = self.hippo()?;
         let c = h.counters(gpu);
-        Some(format!("hippocampus: {} of {} entries held | written {} of {} passages | {} met again", c.held, h.entries, c.written, c.blocks, c.known))
+        Some(format!("hippocampus: {} of {} entries held | written {} of {} passages | {} met again | {} did not fit", c.held, h.entries, c.written, c.blocks, c.known, c.dropped))
     }
 
     /// Fill the empty memory from TRAINING text with the current weights, in batches of
@@ -344,24 +346,62 @@ impl HeldOut {
     /// Index `texts`.
     pub fn new(texts: &[&[u8]]) -> Self {
         let mut seen = std::collections::HashSet::new();
-        for t in texts { Self::each(t, |h| { seen.insert(h); false }); }
+        for t in texts { Self::each(t, Self::LEN, |h| { seen.insert(h); false }); }
         Self { seen }
     }
 
     /// Rolling hash of every passage, until `f` returns true.
-    fn each(x: &[u8], mut f: impl FnMut(u64) -> bool) -> bool {
-        let top = (1..Self::LEN).fold(1u64, |p, _| p.wrapping_mul(Self::MUL));
+    fn each(x: &[u8], len: usize, mut f: impl FnMut(u64) -> bool) -> bool {
+        let top = (1..len).fold(1u64, |p, _| p.wrapping_mul(Self::MUL));
         let mut h = 0u64;
         for (i, &b) in x.iter().enumerate() {
-            if i >= Self::LEN { h = h.wrapping_sub((x[i - Self::LEN] as u64 + 1).wrapping_mul(top)); }
+            if i >= len { h = h.wrapping_sub((x[i - len] as u64 + 1).wrapping_mul(top)); }
             h = h.wrapping_mul(Self::MUL).wrapping_add(b as u64 + 1);
-            if i + 1 >= Self::LEN && f(h) { return true; }
+            if i + 1 >= len && f(h) { return true; }
         }
         false
     }
 
     /// Whether `x` contains one of the passages.
-    pub fn shares(&self, x: &[u8]) -> bool { !self.seen.is_empty() && Self::each(x, |h| self.seen.contains(&h)) }
+    pub fn shares(&self, x: &[u8]) -> bool { !self.seen.is_empty() && Self::each(x, Self::LEN, |h| self.seen.contains(&h)) }
+}
+
+/// For every byte of the `held` texts: 1 if it lies inside a passage of `len` bytes that
+/// also occurs in `text`, read in one pass.
+pub fn shared_bytes(held: &[&[u8]], len: usize, mut text: impl std::io::Read) -> std::io::Result<Vec<Vec<u8>>> {
+    // A small table of bits answers almost every lookup; the list confirms.
+    let bit = |h: u64| ((h ^ h >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 36) as usize;
+    let mut bits = vec![0u64; 1 << 22];
+    let mut known = Vec::new();
+    for x in held { HeldOut::each(x, len, |h| { bits[bit(h) / 64] |= 1 << (bit(h) % 64); known.push(h); false }); }
+    known.sort_unstable();
+    known.dedup();
+    let mut met = vec![false; known.len()];
+    // Pieces overlap by len - 1 bytes, so that every passage lies in one of them.
+    let mut piece = Vec::new();
+    loop {
+        let keep = piece.len().min(len - 1);
+        piece.drain(..piece.len() - keep);
+        if std::io::Read::read_to_end(&mut std::io::Read::take(&mut text, 16 << 20), &mut piece)? == 0 { break; }
+        HeldOut::each(&piece, len, |h| {
+            if bits[bit(h) / 64] >> (bit(h) % 64) & 1 == 1 { if let Ok(k) = known.binary_search(&h) { met[k] = true; } }
+            false
+        });
+    }
+    Ok(held.iter().map(|x| {
+        let mut mark = vec![0u8; x.len()];
+        // Last byte of the passage, and the first byte not marked yet.
+        let (mut end, mut open) = (len - 1, 0usize);
+        HeldOut::each(x, len, |h| {
+            if known.binary_search(&h).is_ok_and(|k| met[k]) {
+                mark[(end + 1 - len).max(open)..=end].fill(1);
+                open = end + 1;
+            }
+            end += 1;
+            false
+        });
+        mark
+    }).collect())
 }
 
 #[cfg(test)]
@@ -379,5 +419,20 @@ mod tests {
         x[111] ^= 1;
         assert!(!h.shares(&x));
         assert!(!HeldOut::new(&[]).shares(&held));
+    }
+
+    /// Against a direct search.
+    #[test]
+    fn shared_bytes_match_a_direct_search() {
+        let mut r = SimpleRng::new(3);
+        let mut draw = |n: usize| -> Vec<u8> { (0..n).map(|_| b'a' + (r.next_u64() >> 40) as u8 % 3).collect() };
+        let (mut text, held) = (draw(40_000), draw(3_000));
+        text[9_000..9_040].copy_from_slice(&held[100..140]);
+        text[39_980..].copy_from_slice(&held[2_980..]);
+        for len in [8usize, 9, 12, 32] {
+            let mut want = vec![0u8; held.len()];
+            for i in 0..=held.len() - len { if text.windows(len).any(|w| *w == held[i..i + len]) { want[i..i + len].fill(1); } }
+            assert_eq!(shared_bytes(&[&held, b"zzz"], len, &text[..]).unwrap(), [want, vec![0; 3]], "{len}");
+        }
     }
 }

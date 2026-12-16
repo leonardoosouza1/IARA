@@ -21,7 +21,7 @@
 #define HP_PARTS 8         // the memory is searched in this many parts at once
 #define HP_V 16            // bytes kept per entry
 #define HP_SAME 8          // an entry with the same first bytes is the same passage
-#define HP_LIST 2048       // most entries written per step
+#define HP_LIST 4096       // most entries written per step
 
 // Counters in device memory.
 #define HS_HEAD 0          // next slot
@@ -32,6 +32,7 @@
 #define HS_STEP 5
 #define HS_CENTRED 6       // the centre has been set
 #define HS_BLOCKS 7        // blocks that could have been written
+#define HS_DROPPED 8       // blocks over the surprise limit that did not fit in HP_LIST
 
 struct HpRows {
     const unsigned short* side;
@@ -410,7 +411,7 @@ HP_KERNEL void hp_judge(const unsigned char* __restrict__ inp, const int* __rest
 
 // ---- list[0 .. state[LAST]] = block rows to write. One block of 256 threads ----
 // Stress: new passages whose surprise is more than `z` deviations above the mean of
-// the batch. Random: new passages in a shuffled order, as many as stress picks
+// the batch; when they are more than HP_LIST, the most surprising ones. Random: new passages in a shuffled order, as many as stress picks
 // (quota < 0) or as many as `quota` says. Repeats within the batch are dropped.
 struct HpPick {
     const int* flag; const float* surprise; float limit; int NB; unsigned shift; bool order;
@@ -448,6 +449,13 @@ HP_INLINE int hp_collect(const HpPick& p, const unsigned int* hash, int* list, u
     return all;
 }
 
+// New passages with a surprise above `limit`.
+HP_INLINE float hp_above(const HpPick& p, float limit, float* fs) {
+    float n = 0.f;
+    for (int i = threadIdx.x; i < p.NB; i += 256) n += p.flag[i] == 1 && p.surprise[i] > limit;
+    return block_sum_f32(n, fs);
+}
+
 HP_KERNEL void hp_select(const float* __restrict__ surprise, const int* __restrict__ flag, const unsigned int* __restrict__ hash,
                          int* __restrict__ state, int* __restrict__ list, int NB, int random, int quota, int cap, float z) {
     __shared__ unsigned int hs[HP_LIST];
@@ -463,6 +471,20 @@ HP_KERNEL void hp_select(const float* __restrict__ surprise, const int* __restri
     const int step = state[HS_STEP];
     __syncthreads();
     HpPick p = {flag, surprise, mean + z * sqrtf(n > 0.f ? v / n : 0.f), NB, 0u, false};
+    // More candidates than places: raise the limit until the most surprising ones fit.
+    const float over = hp_above(p, p.limit, fs);
+    float fit = over;
+    if (over > (float)HP_LIST) {
+        float lo = p.limit, hi = lo, top = -INFINITY;
+        for (int i = threadIdx.x; i < NB; i += 256) if (flag[i] == 1) top = fmaxf(top, surprise[i]);
+        hi = block_max_f32(top, fs);
+        for (int k = 0; k < 48; k++) {
+            const float mid = lo + 0.5f * (hi - lo);
+            if (hp_above(p, mid, fs) > (float)HP_LIST) lo = mid; else hi = mid;
+        }
+        p.limit = hi;
+        fit = hp_above(p, hi, fs);
+    }
     int count = 0;
     if (!random || quota < 0) count = hp_collect(p, hash, list, hs, sh);
     if (random) {
@@ -472,7 +494,7 @@ HP_KERNEL void hp_select(const float* __restrict__ surprise, const int* __restri
         count = min(hp_collect(p, hash, list, hs, sh), want);
     }
     count = min(count, cap);
-    if (threadIdx.x == 0) state[HS_LAST] = count;
+    if (threadIdx.x == 0) { state[HS_LAST] = count; state[HS_DROPPED] += (int)(over - fit); }
 }
 
 // ---- Copy the listed blocks to the next slots (the oldest entries make room) ----

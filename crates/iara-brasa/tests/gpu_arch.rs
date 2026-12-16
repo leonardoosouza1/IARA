@@ -392,7 +392,7 @@ fn hippocampus_holds_every_passage_once() {
         }
         train(&mut m, &bytes, dev, b, t, &mut gpu);
         let c = counters(&mut m, &mut gpu);
-        assert_eq!(c, HippoCounters { held: distinct.len(), written: distinct.len(), known: 0, last: distinct.len(), blocks }, "{}", prec.name());
+        assert_eq!(c, HippoCounters { held: distinct.len(), written: distinct.len(), known: 0, last: distinct.len(), blocks, dropped: 0 }, "{}", prec.name());
         let mut met = 0;
         for i in 0..c.held {
             let (v, n) = m.hippo_mut().unwrap().entry(i, &mut gpu);
@@ -557,4 +557,38 @@ fn sentences_do_not_leak_at_their_last_byte() {
     }
     println!("{checked} changes around sentence ends");
     assert!(checked > 60);
+}
+
+/// More surprising passages than one step can write: the most surprising ones are kept,
+/// wherever they stand in the batch, and the others are counted.
+#[test]
+fn hippocampus_keeps_the_most_surprising() {
+    const LIST: usize = 4096;
+    let mut gpu = ctx();
+    let (b, t) = (8usize, 4096usize);
+    // Irregular words without repeats.
+    let mut rng = SimpleRng::new(77);
+    let bytes: Vec<u8> = (0..b * (t + 1)).map(|_| { let v = (rng.next_u64() >> 40) as usize % 34; if v < 26 { b'a' + v as u8 } else { b' ' } }).collect();
+    let dev = gpu.alloc_bytes(bytes.len()).unwrap();
+    let a = ArchConfig { hippo_entries: 1 << 14, ..hippo(ArchConfig::default()) };
+    let mut m = model(&BrasaConfig { max_seq_len: t, ..arch(a, 1) }, &mut gpu);
+    train(&mut m, &bytes, dev, b, t, &mut gpu);
+    let (rows, rec, len) = (m.row_losses(b * t), records(&m, &bytes, b, t), m.side_len(t));
+    let mut all: Vec<(f32, [u8; 16])> = Vec::new();
+    for s in 0..b {
+        for &e in rec[s * len + t..][..t / 4].iter().filter(|e| **e != NO_BLOCK && **e as usize + 16 <= t) {
+            let (e, w) = (e as usize, &bytes[s * (t + 1)..][..t + 1]);
+            all.push((rows[s * t + e..s * t + e + 16].iter().sum::<f32>() / 16.0, w[e + 1..e + 17].try_into().unwrap()));
+        }
+    }
+    all.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let c = counters(&mut m, &mut gpu);
+    println!("{} passages, {c:?}", all.len());
+    assert!(all.len() > LIST + 500 && c.blocks == all.len() && c.held + c.dropped == all.len() && c.held <= LIST && c.held > LIST - 8, "{c:?}");
+    let limit = all[c.held - 1].0 - 1e-5;
+    let surprise: std::collections::HashMap<[u8; 16], f32> = all.iter().map(|x| (x.1, x.0)).collect();
+    for i in 0..c.held {
+        let (v, _) = m.hippo_mut().unwrap().entry(i, &mut gpu);
+        assert!(surprise[&v] >= limit, "entry {i} is less surprising than one that was dropped");
+    }
 }
