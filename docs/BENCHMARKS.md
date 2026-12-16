@@ -88,8 +88,19 @@ follows an address made of the previous words, a relative of hashed n-gram embed
 
 ### Does the gain survive more text?
 
-*Pending.* The gap shrinks during training (about 0.20 at step 1,000, 0.044 at the end), so
-52 MB cannot answer this. Runs on 953 MB are in progress on the MI300X.
+On 52 MB the gap shrinks during training (about 0.20 at step 1,000, 0.044 at the end), so a longer run was needed.
+Same 9.4 M parameters, 953 MB of text, batch 64, learning rate 4.8e-3, one seed, first held-out file:
+
+| Step | Baseline | Liquid layers | Difference |
+|---|---|---|---|
+| 1,000 | 1.948 | 1.888 | -0.060 |
+| 4,000 | 1.742 | 1.688 | -0.054 |
+| 8,000 | 1.622 | 1.587 | -0.035 |
+| 12,000 | 1.546 | 1.516 | -0.030 |
+| 14,524 (end) | 1.532 | **1.501** | **-0.032** |
+
+The gain levels off near 0.03 from step 6,000 on. *Pending:* other learning rates at this batch size, more seeds,
+the second held-out file, and the version with the dictionary.
 
 ### Larger model
 
