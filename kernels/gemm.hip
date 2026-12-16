@@ -90,3 +90,108 @@ extern "C" __global__ void gemv_f32(
         }
     }
 }
+
+// ── GEMV with shared x: all warps in a block share x via LDS ──────────
+// When many warps process the same x, loading x once into LDS saves
+// bandwidth. 256 threads = 8 warps (wave32), each reads one row of W.
+// x is cooperatively loaded into shared memory first.
+// For K <= 4096 (typical), x fits in 16 KB of LDS.
+extern "C" __global__ void gemv_shmem_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ W,
+    const float* __restrict__ bias,
+    float* __restrict__ y,
+    int N, int K)
+{
+    extern __shared__ float xs[];  // [K] in shared memory
+
+    const int warps_per_block = blockDim.x / WAVE;
+    const int warp_id = threadIdx.x / WAVE;
+    const int lane    = threadIdx.x & (WAVE - 1);
+
+    // Cooperatively load x into shared memory.
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        xs[i] = x[i];
+    }
+    __syncthreads();
+
+    for (int row = blockIdx.x * warps_per_block + warp_id;
+         row < N;
+         row += gridDim.x * warps_per_block)
+    {
+        const float* __restrict__ w_row = W + (size_t)row * K;
+        float acc = 0.f;
+
+        int k4 = (K / 4) * 4;
+        for (int k = lane * 4; k < k4; k += WAVE * 4) {
+            float4 xv = load_float4(xs + k);
+            float4 wv = load_float4(w_row + k);
+            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+        for (int k = k4 + lane; k < K; k += WAVE) {
+            acc += xs[k] * w_row[k];
+        }
+
+        acc = wave_sum_f32(acc);
+        if (lane == 0) {
+            y[row] = bias ? acc + bias[row] : acc;
+        }
+    }
+}
+
+// ── Fused multi-output GEMV: n_out separate GEMVs from same input ─────
+// y_i[j] = dot(x, W_i[j,:]) + bias_i[j]  for i in 0..n_out
+// Launches once instead of n_out times. Each warp handles one (output_idx, row).
+// - x: [K] shared input vector
+// - W_ptrs: [n_out] pointers to W_i [N_i, K] row-major (N_i <= max_n)
+// - bias_ptrs: [n_out] pointers to bias_i [N_i] or null
+// - y_ptrs: [n_out] pointers to y_i [N_i]
+// - n_rows: [n_out] actual N for each output
+// - K, n_out: dimensions
+extern "C" __global__ void gemv_multi_f32(
+    const float* __restrict__ x,
+    const float* const* __restrict__ W_ptrs,
+    const float* const* __restrict__ bias_ptrs,
+    float* const* __restrict__ y_ptrs,
+    const int* __restrict__ n_rows,
+    int K, int n_out)
+{
+    const int warps_per_block = blockDim.x / WAVE;
+    const int lane = threadIdx.x & (WAVE - 1);
+
+    // Flatten: total_work = sum of n_rows[i] for all outputs.
+    // Each warp gets one (output_idx, row_in_output) pair.
+    int global_warp = (blockIdx.x * warps_per_block) + (threadIdx.x / WAVE);
+    int total_warps = gridDim.x * warps_per_block;
+
+    // Scan to find which output and row this warp handles.
+    // Simple linear scan — n_out is typically 2-7, so negligible.
+    for (int warp = global_warp; ; warp += total_warps) {
+        int out_idx = 0;
+        int row = warp;
+        while (out_idx < n_out && row >= n_rows[out_idx]) {
+            row -= n_rows[out_idx];
+            out_idx++;
+        }
+        if (out_idx >= n_out) return;
+
+        const float* __restrict__ w_row = W_ptrs[out_idx] + (size_t)row * K;
+        float acc = 0.f;
+
+        int k4 = (K / 4) * 4;
+        for (int k = lane * 4; k < k4; k += WAVE * 4) {
+            float4 xv = load_float4(x + k);
+            float4 wv = load_float4(w_row + k);
+            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+        for (int k = k4 + lane; k < K; k += WAVE) {
+            acc += x[k] * w_row[k];
+        }
+
+        acc = wave_sum_f32(acc);
+        if (lane == 0) {
+            const float* bias = bias_ptrs[out_idx];
+            y_ptrs[out_idx][row] = bias ? acc + bias[row] : acc;
+        }
+    }
+}

@@ -61,3 +61,75 @@ pub fn device_info(id: i32) -> Result<DeviceInfo> {
         free_mem,
     })
 }
+
+/// Threads device `id` can hold resident at once: multiprocessors x threads
+/// per multiprocessor.
+///
+/// The product is used because the factors depend on the architecture: RDNA2
+/// reports work-group processors (a 40-CU RX 6750 XT is 20 x 2048), CDNA
+/// reports compute units.
+pub fn resident_threads(id: i32) -> Result<u64> {
+    let read = |attribute| {
+        let mut v: std::ffi::c_int = 0;
+        unsafe { hip_check(ffi::hipDeviceGetAttribute(&mut v, attribute, id))? };
+        Ok(v.max(0) as u64)
+    };
+    Ok(read(ffi::HIP_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+        * read(ffi::HIP_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)?)
+}
+
+/// How the host waits for the GPU (copies to host, stream/device sync).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitMode {
+    /// Sleep while waiting. Costs about 20 us of extra latency per wait and
+    /// leaves the CPU core free.
+    Blocking,
+    /// Busy-wait: lowest latency, one full core burned for as long as the
+    /// host waits.
+    Spin,
+}
+
+impl WaitMode {
+    /// [`WaitMode::Spin`] when `IARA_WAIT=spin`, otherwise blocking.
+    pub fn from_env() -> Self {
+        match std::env::var("IARA_WAIT").as_deref() {
+            Ok("spin") => WaitMode::Spin,
+            _ => WaitMode::Blocking,
+        }
+    }
+}
+
+/// Set the wait mode of the current device (see [`set_device`]).
+pub fn set_wait_mode(mode: WaitMode) -> Result<()> {
+    let flags = match mode {
+        WaitMode::Blocking => ffi::HIP_DEVICE_SCHEDULE_BLOCKING_SYNC,
+        WaitMode::Spin => ffi::HIP_DEVICE_SCHEDULE_SPIN,
+    };
+    unsafe { hip_check(ffi::hipSetDeviceFlags(flags)) }
+}
+
+/// Let the HIP runtime's helper thread sleep as well. Call at program start,
+/// before any other function of this crate and before starting threads: the
+/// runtime reads the setting once, when it is loaded.
+///
+/// For work that rarely waits for the GPU, such as training. Not for decoding
+/// one token at a time: the extra thread hand-off per wait costs about 2.5 %
+/// there (200 tok/s, RX 6750 XT).
+///
+/// Background: by default completion callbacks run on the ROCr event thread.
+/// In ROCm 7.2.1 that thread hands the kernel driver a stale event age
+/// whenever a signal is reused, so the driver wait returns at once and the
+/// thread burns a core for as long as a callback is pending: part of a step
+/// with individual launches, all the time while recorded steps are replayed.
+/// Without direct dispatch that callback path is not used.
+///
+/// Does nothing when `AMD_DIRECT_DISPATCH` is already set or `IARA_WAIT=spin`.
+pub fn sleep_between_submissions() {
+    if WaitMode::from_env() == WaitMode::Blocking
+        && std::env::var_os("AMD_DIRECT_DISPATCH").is_none()
+    {
+        // SAFETY: the documented contract is a call at program start, before
+        // any other thread could read the environment.
+        unsafe { std::env::set_var("AMD_DIRECT_DISPATCH", "0") };
+    }
+}

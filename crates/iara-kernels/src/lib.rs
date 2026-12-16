@@ -11,6 +11,8 @@
 //! | `activation` | GELU (tanh & erf), SiLU, SwiGLU fwd/bwd |
 //! | `adam`       | AdamW, gradient clipping, anchor pull |
 //! | `attention`  | RoPE, causal softmax, QKV attention fwd/bwd |
+//! | `brasa_batch` | Whole-batch BRASA training step (embedding, norms, loss, stress weights, optimizer) |
+//! | `flash_train` | Causal attention fwd/bwd for training without a T x T matrix |
 //! | `conv1d`     | Causal 1D convolution (BRASA byte n-gram front-end) |
 //! | `elementwise`| fill, copy, add, mul, scale, bf16 cast, RNG |
 //! | `embed`      | Token + positional embedding fwd/bwd |

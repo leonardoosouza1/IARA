@@ -1,6 +1,6 @@
 //! HIP streams, graph capture and graph replay.
 
-use crate::error::{hip_check, Result};
+use crate::error::{hip_check, HipError, Result};
 use crate::ffi;
 use std::ptr;
 
@@ -167,4 +167,104 @@ impl Drop for GraphExec {
 /// `graph` must be a valid graph handle.
 pub unsafe fn graph_destroy(graph: ffi::hipGraph_t) -> Result<()> {
     unsafe { hip_check(ffi::hipGraphDestroy(graph)) }
+}
+
+// ── Recorded step ───────────────────────────────────────────────────────────
+
+/// A sequence of GPU work recorded once and replayed with a single call.
+///
+/// The runtime turns the recorded launches into ready-made dispatch packets;
+/// [`replay`](Self::replay) writes them to the GPU queue in one batch, so the
+/// host cost per step no longer depends on the number of kernels.
+///
+/// # What may be recorded
+///
+/// Everything recorded is frozen: kernel, grid, device pointers and every
+/// argument passed by value. A value that changes from step to step (learning
+/// rate, step counter, batch contents) must live in device memory that the
+/// kernels read; refresh it with a host-to-device copy before each replay.
+///
+/// Host copies, allocation, freeing and synchronisation cannot be recorded:
+/// they fail inside `body`, and [`record`](Self::record) names the first one.
+/// Run the step once normally beforehand so that lazily allocated buffers exist.
+pub struct RecordedStep {
+    exec: GraphExec,
+    kernels: u64,
+}
+
+impl RecordedStep {
+    /// Record the work `body` sends to the default stream.
+    ///
+    /// `body` runs once on the host, but the GPU does NOT execute the work:
+    /// call [`replay`](Self::replay) to run it. hipBLAS calls are recorded
+    /// only if their handle is routed to the stream passed to `body`
+    /// ([`GpuContext::record_step`](crate::dispatch::GpuContext::record_step)
+    /// does that).
+    ///
+    /// # Safety
+    /// Every device pointer used by `body` must stay valid for as long as the
+    /// recorded step is replayed. `body` must issue its GPU work from the
+    /// calling thread. No other thread may synchronise the device or copy to
+    /// or from the host meanwhile: HIP fails those calls during a capture.
+    pub unsafe fn record<R>(
+        body: impl FnOnce(ffi::hipStream_t) -> Result<R>,
+    ) -> Result<(Self, R)> {
+        /// Ends the redirection even when `body` panics.
+        struct Redirect;
+        impl Drop for Redirect {
+            fn drop(&mut self) {
+                ffi::end_recording();
+            }
+        }
+
+        let stream = Stream::new()?;
+        unsafe { begin_capture(stream.as_raw(), ffi::HIP_CAPTURE_MODE_RELAXED)? };
+        let out = {
+            let _redirect = Redirect;
+            ffi::begin_recording(stream.as_raw());
+            body(stream.as_raw())
+        };
+        let graph = unsafe { end_capture(stream.as_raw()) };
+        let (kernels, refused) = ffi::recording_outcome();
+
+        // The graph itself is only needed to build the executable.
+        let exec = match (&out, refused, graph) {
+            (_, Some(what), g) => {
+                if let Ok(g) = g {
+                    let _ = unsafe { graph_destroy(g) };
+                }
+                return Err(HipError::Hip {
+                    code: ffi::HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                    msg: format!("step cannot be recorded: it calls {what}"),
+                });
+            }
+            (Err(_), None, g) => {
+                if let Ok(g) = g {
+                    let _ = unsafe { graph_destroy(g) };
+                }
+                Err(HipError::Hip { code: -1, msg: String::new() })
+            }
+            (Ok(_), None, g) => g.and_then(|g| unsafe {
+                let exec = GraphExec::instantiate(g);
+                let _ = graph_destroy(g);
+                exec
+            }),
+        };
+        let out = out?;
+        Ok((Self { exec: exec?, kernels }, out))
+    }
+
+    /// Run the recorded work on the default stream, after everything issued
+    /// before it. Returns as soon as the packets are queued.
+    ///
+    /// # Safety
+    /// Every device pointer recorded must still be valid.
+    pub unsafe fn replay(&self) -> Result<()> {
+        unsafe { self.exec.launch(ptr::null_mut()) }
+    }
+
+    /// Number of kernels recorded (hipBLAS kernels and copies not included).
+    pub fn kernels(&self) -> u64 {
+        self.kernels
+    }
 }

@@ -87,17 +87,49 @@ __device__ __forceinline__ int lds_swizzle(int row, int col, int stride) {
     return row * stride + (col ^ (row & 7));
 }
 
+// ---- cross-half exchange ----
+// __shfl_* is built on ds_bpermute. CDNA moves data between all 64 lanes; RDNA
+// in wave64 mode only inside each 32-lane half, so the last reduction step
+// (lane ^ 32) would silently read the wrong lane there. RDNA wave64 is not a
+// production target: it exists to check wave64 code on an RDNA card.
+#if WAVE == 64 && !IARA_HAS_MFMA
+#define IARA_SPLIT_WAVE64 1
+#else
+#define IARA_SPLIT_WAVE64 0
+#endif
+
+// Value held by lane (self ^ o).
+__device__ __forceinline__ float wave_xor_f32(float v, int o) {
+#if IARA_SPLIT_WAVE64
+    if (o == 32) {
+        const int b = __float_as_int(v), lane = __lane_id();
+        int r = 0;
+        for (int i = 0; i < 32; i++) {
+            const int lo = __builtin_amdgcn_readlane(b, i);
+            const int hi = __builtin_amdgcn_readlane(b, i + 32);
+            if ((lane & 31) == i) r = lane < 32 ? hi : lo;
+        }
+        return __int_as_float(r);
+    }
+#endif
+    return __shfl_xor(v, o, WAVE);
+}
+
+__device__ __forceinline__ int wave_xor_i32(int v, int o) {
+    return __float_as_int(wave_xor_f32(__int_as_float(v), o));
+}
+
 // ---- wave-level reductions (no shared memory) ----
 
 __device__ __forceinline__ float wave_sum_f32(float v) {
     for (int o = WAVE / 2; o > 0; o >>= 1)
-        v += __shfl_xor(v, o, WAVE);
+        v += wave_xor_f32(v, o);
     return v;
 }
 
 __device__ __forceinline__ float wave_max_f32(float v) {
     for (int o = WAVE / 2; o > 0; o >>= 1)
-        v = fmaxf(v, __shfl_xor(v, o, WAVE));
+        v = fmaxf(v, wave_xor_f32(v, o));
     return v;
 }
 

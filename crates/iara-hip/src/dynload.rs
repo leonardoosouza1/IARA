@@ -73,6 +73,8 @@ pub struct HipRuntime {
     pub(crate) fn_get_device_properties:
         unsafe extern "C" fn(*mut HipDeviceProperties, c_int) -> c_int,
     pub(crate) fn_get_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub(crate) fn_set_device_flags: unsafe extern "C" fn(u32) -> c_int,
+    pub(crate) fn_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
 
     // Memory
     pub(crate) fn_malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
@@ -80,6 +82,8 @@ pub struct HipRuntime {
     pub(crate) fn_host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> c_int,
     pub(crate) fn_host_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub(crate) fn_memset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> c_int,
+    pub(crate) fn_memset_async:
+        unsafe extern "C" fn(*mut c_void, c_int, usize, *mut c_void) -> c_int,
     pub(crate) fn_memcpy:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub(crate) fn_memcpy_async:
@@ -90,6 +94,14 @@ pub struct HipRuntime {
     pub(crate) fn_stream_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub(crate) fn_stream_synchronize: unsafe extern "C" fn(*mut c_void) -> c_int,
 
+    // Events
+    pub(crate) fn_event_create_with_flags: unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int,
+    pub(crate) fn_event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    pub(crate) fn_event_synchronize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub(crate) fn_event_destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub(crate) fn_event_elapsed_time:
+        unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> c_int,
+
     // Modules / kernels
     pub(crate) fn_module_load_data:
         unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
@@ -97,6 +109,7 @@ pub struct HipRuntime {
     pub(crate) fn_module_unload: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub(crate) fn_module_get_function:
         unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
+    pub(crate) fn_kernel_name_ref: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     pub(crate) fn_module_launch_kernel: unsafe extern "C" fn(
         *mut c_void,
         u32,
@@ -151,8 +164,10 @@ impl HipRuntime {
     fn load() -> Result<Self, String> {
         let candidates: &[&str] = &[
             "libamdhip64.so",
+            "libamdhip64.so.7",
             "libamdhip64.so.6",
             "libamdhip64.so.5",
+            "/opt/rocm/lib/libamdhip64.so",
         ];
 
         let mut handle: DlHandle = ptr::null_mut();
@@ -191,16 +206,25 @@ impl HipRuntime {
             fn_mem_get_info: sym!("hipMemGetInfo"),
             fn_get_device_properties: sym!("hipGetDeviceProperties"),
             fn_get_error_string: sym!("hipGetErrorString"),
+            fn_set_device_flags: sym!("hipSetDeviceFlags"),
+            fn_device_get_attribute: sym!("hipDeviceGetAttribute"),
             fn_malloc: sym!("hipMalloc"),
             fn_free: sym!("hipFree"),
             fn_host_malloc: sym!("hipHostMalloc"),
             fn_host_free: sym!("hipHostFree"),
             fn_memset: sym!("hipMemset"),
+            fn_memset_async: sym!("hipMemsetAsync"),
             fn_memcpy: sym!("hipMemcpy"),
             fn_memcpy_async: sym!("hipMemcpyAsync"),
             fn_stream_create: sym!("hipStreamCreate"),
             fn_stream_destroy: sym!("hipStreamDestroy"),
             fn_stream_synchronize: sym!("hipStreamSynchronize"),
+            fn_event_create_with_flags: sym!("hipEventCreateWithFlags"),
+            fn_event_record: sym!("hipEventRecord"),
+            fn_event_synchronize: sym!("hipEventSynchronize"),
+            fn_event_destroy: sym!("hipEventDestroy"),
+            fn_event_elapsed_time: sym!("hipEventElapsedTime"),
+            fn_kernel_name_ref: sym!("hipKernelNameRef"),
             fn_module_load_data: sym!("hipModuleLoadData"),
             fn_module_load: sym!("hipModuleLoad"),
             fn_module_unload: sym!("hipModuleUnload"),
@@ -278,8 +302,10 @@ impl BlasRuntime {
     fn load() -> Result<Self, String> {
         let candidates: &[&str] = &[
             "libhipblas.so",
+            "libhipblas.so.3",
             "libhipblas.so.2",
             "libhipblas.so.1",
+            "/opt/rocm/lib/libhipblas.so",
         ];
 
         let mut handle: DlHandle = ptr::null_mut();
@@ -374,6 +400,7 @@ impl SolverRuntime {
     fn load() -> Result<Self, String> {
         let candidates: &[&str] = &[
             "libhipsolver.so",
+            "libhipsolver.so.1",
             "libhipsolver.so.0",
         ];
 

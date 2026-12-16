@@ -32,7 +32,7 @@ use std::ptr;
 use crate::blas::BlasHandle;
 use crate::error::{HipError, Result};
 use crate::ffi;
-use crate::kernel::{self, Args, Module};
+use crate::kernel::{self, Args, FuncCache, Module};
 
 // ── GpuPtr ────────────────────────────────────────────────────────────────
 
@@ -78,8 +78,8 @@ pub struct GpuContext {
     blas: BlasHandle,
     /// Loaded HIP code-object modules, keyed by name (e.g. "norm", "activation").
     modules: HashMap<String, Module>,
-    /// Cached kernel function handles: `"module::kernel"` -> `hipFunction_t`.
-    func_cache: HashMap<String, ffi::hipFunction_t>,
+    /// Cached kernel function handles, keyed by name-literal address.
+    func_cache: FuncCache,
     /// Wave size of the compiled kernels (32 or 64). Must match the HSACO binaries.
     wave_size: u32,
 }
@@ -112,12 +112,23 @@ impl GpuContext {
         );
 
         crate::device::set_device(device_id)?;
+        crate::device::set_wait_mode(crate::device::WaitMode::from_env())?;
+        kernel::set_grid_device(device_id);
 
         let blas = BlasHandle::new()?;
 
         let mut modules = HashMap::with_capacity(kernel_modules.len());
         for &(name, bytes) in kernel_modules {
-            let module = Module::from_bytes(bytes)?;
+            let module = Module::from_bytes(bytes).map_err(|e| HipError::Hip {
+                code: -1,
+                msg: format!(
+                    "kernel module '{name}' does not load on {}: {e}. The kernels are \
+                     compiled for ONE GPU architecture: rebuild with \
+                     IARA_GPU_ARCH=<arch reported by rocminfo>, and check that \
+                     HSA_OVERRIDE_GFX_VERSION is unset unless the card needs it",
+                    crate::device::device_info(device_id).map_or("this GPU".into(), |d| d.name),
+                ),
+            })?;
             modules.insert(name.to_string(), module);
         }
 
@@ -125,7 +136,7 @@ impl GpuContext {
             device_id,
             blas,
             modules,
-            func_cache: HashMap::new(),
+            func_cache: FuncCache::new(),
             wave_size,
         })
     }
@@ -150,16 +161,47 @@ impl GpuContext {
         crate::device::synchronize()
     }
 
+    /// Record one step: run `body` once without executing its GPU work, and
+    /// return an object that replays all of it with a single call.
+    ///
+    /// Covers kernel launches, hipBLAS calls, device-to-device copies and
+    /// memsets. See [`RecordedStep`](crate::stream::RecordedStep) for what may
+    /// be recorded and how to feed values that change per step.
+    ///
+    /// # Safety
+    /// Same contract as [`RecordedStep::record`](crate::stream::RecordedStep::record).
+    pub unsafe fn record_step<R>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<(crate::stream::RecordedStep, R)> {
+        let out = unsafe {
+            crate::stream::RecordedStep::record(|stream| {
+                self.blas.set_stream(stream)?;
+                let out = body(self);
+                self.blas.set_stream(ptr::null_mut())?;
+                out
+            })
+        };
+        if out.is_err() {
+            // `body` may have left early through the error path.
+            let _ = self.blas.set_stream(ptr::null_mut());
+        }
+        out
+    }
+
     // ── Private helpers ───────────────────────────────────────────────
 
     /// Look up a kernel function from a loaded module, caching the result.
+    ///
+    /// Names are string literals: the cache compares their addresses, so a
+    /// repeated launch neither allocates nor hashes a string.
+    #[inline]
     fn get_func(
         &mut self,
-        module_name: &str,
-        kernel_name: &str,
+        module_name: &'static str,
+        kernel_name: &'static str,
     ) -> Result<ffi::hipFunction_t> {
-        let key = format!("{module_name}::{kernel_name}");
-        if let Some(&f) = self.func_cache.get(&key) {
+        if let Some(f) = self.func_cache.get(module_name, kernel_name) {
             return Ok(f);
         }
         let module =
@@ -168,7 +210,7 @@ impl GpuContext {
                 msg: format!("kernel module '{module_name}' not loaded"),
             })?;
         let f = module.get_function(kernel_name)?;
-        self.func_cache.insert(key, f);
+        self.func_cache.insert(module_name, kernel_name, f);
         Ok(f)
     }
 
@@ -179,8 +221,8 @@ impl GpuContext {
     /// Device pointers in the arguments must be valid.
     unsafe fn launch_kernel(
         &mut self,
-        module_name: &str,
-        kernel_name: &str,
+        module_name: &'static str,
+        kernel_name: &'static str,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         shared_mem: u32,
@@ -192,15 +234,16 @@ impl GpuContext {
 
     /// Launch a 1-D grid-stride kernel over `n` items on the default stream.
     ///
-    /// Uses [`kernel::launch_1d`] which caps the grid at 1280 blocks (40 CUs
-    /// x 32 waves) — the grid-stride loop in the kernel handles the rest.
+    /// Uses [`kernel::launch_1d`] which caps the grid at
+    /// [`kernel::max_grid_blocks`] (derived from the device); the grid-stride loop
+    /// in the kernel handles the rest.
     ///
     /// # Safety
     /// Same requirements as [`launch_kernel`](Self::launch_kernel).
     unsafe fn launch_1d_kernel(
         &mut self,
-        module_name: &str,
-        kernel_name: &str,
+        module_name: &'static str,
+        kernel_name: &'static str,
         n: usize,
         block: u32,
         shared_mem: u32,
@@ -378,7 +421,7 @@ impl GpuContext {
         k: usize,
     ) -> Result<()> {
         let warps_per_block = BLOCK as usize / self.wave_size() as usize;
-        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
         let mut args = Args::new()
             .ptr(x.0 as *const f32)
             .ptr(w.0 as *const f32)
@@ -388,6 +431,74 @@ impl GpuContext {
             .dim(k);
         unsafe {
             self.launch_kernel("gemm", "gemv_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// GEMV with shared memory for x: all warps in a block read x from LDS.
+    /// More bandwidth-efficient than gemv_f32 when N >> warps_per_block.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` input vector.
+    /// - `w`: `[n, k]` weight matrix, row-major.
+    /// - `bias`: `[n]` bias vector, or null pointer to skip.
+    /// - `y`: `[n]` output vector.
+    /// - `k` must be <= 4096 (LDS constraint: 16 KB).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_shmem_f32(
+        &mut self,
+        x: GpuPtr,
+        w: GpuPtr,
+        bias: GpuPtr,
+        y: GpuPtr,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
+        let shared_bytes = k * std::mem::size_of::<f32>();
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w.0 as *const f32)
+            .ptr(bias.0 as *const f32)
+            .ptr_mut(y.0 as *mut f32)
+            .dim(n)
+            .dim(k);
+        unsafe {
+            self.launch_kernel("gemm", "gemv_shmem_f32", (grid_x, 1, 1), (BLOCK, 1, 1), shared_bytes as u32, &mut args)
+        }
+    }
+
+    /// Fused multi-output GEMV: run n_out separate GEMVs from the same input x
+    /// in a single kernel launch.
+    ///
+    /// # Safety
+    /// - `x`: `[k]` shared input vector.
+    /// - `w_ptrs`, `bias_ptrs`, `y_ptrs`: device arrays of `n_out` pointers.
+    /// - `n_rows_dev`: device array of `n_out` ints (output size for each GEMV).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_multi_f32(
+        &mut self,
+        x: GpuPtr,
+        w_ptrs_dev: GpuPtr,
+        bias_ptrs_dev: GpuPtr,
+        y_ptrs_dev: GpuPtr,
+        n_rows_dev: GpuPtr,
+        k: usize,
+        n_out: usize,
+        total_rows: usize,
+    ) -> Result<()> {
+        let warps_per_block = BLOCK as usize / self.wave_size() as usize;
+        let grid_x = ((total_rows + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
+        let mut args = Args::new()
+            .ptr(x.0 as *const f32)
+            .ptr(w_ptrs_dev.0 as *const *const f32)
+            .ptr(bias_ptrs_dev.0 as *const *const f32)
+            .ptr(y_ptrs_dev.0 as *const *mut f32)
+            .ptr(n_rows_dev.0 as *const i32)
+            .dim(k)
+            .dim(n_out);
+        unsafe {
+            self.launch_kernel("gemm", "gemv_multi_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
         }
     }
 
@@ -790,6 +901,35 @@ impl GpuContext {
         }
     }
 
+    /// RoPE backward (in place): inverse rotation of a gradient w.r.t. the
+    /// rotated Q or K (`rope_bwd_f32`). Same layout and caches as [`rope_fwd`](Self::rope_fwd).
+    ///
+    /// # Safety
+    /// `grad`: `[batch * seq_len, n_heads * d_head]`; caches `[>= seq_len, d_head/2]`.
+    pub unsafe fn rope_bwd(
+        &mut self,
+        grad: GpuPtr,
+        cos_cache: GpuPtr,
+        sin_cache: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        n_heads: usize,
+        d_head: usize,
+    ) -> Result<()> {
+        let total = batch * seq_len * n_heads * (d_head / 2);
+        let mut args = Args::new()
+            .ptr_mut(grad.0 as *mut f32)
+            .ptr(cos_cache.0 as *const f32)
+            .ptr(sin_cache.0 as *const f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(n_heads)
+            .dim(d_head);
+        unsafe {
+            self.launch_1d_kernel("rope", "rope_bwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // Kernel dispatch — Loss & softmax
     // ═══════════════════════════════════════════════════════════════════
@@ -1031,6 +1171,37 @@ impl GpuContext {
             .dim(d);
         unsafe {
             self.launch_1d_kernel("embed", "pos_bwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Positional embedding backward, ACCUMULATING into `d_pos`.
+    ///
+    /// `d_pos[t, c] += sum_b dh[b * seq_len + t, c]` for `t < seq_len`; rows
+    /// `t >= seq_len` are left untouched. Dispatches `pos_bwd_acc_f32`.
+    ///
+    /// # Safety
+    /// - `dh`: `[batch * seq_len, d]` upstream gradient (read-only).
+    /// - `d_pos`: at least `[seq_len, d]` gradient buffer (accumulated).
+    pub unsafe fn pos_embed_bwd_acc(
+        &mut self,
+        dh: GpuPtr,
+        d_pos: GpuPtr,
+        batch: usize,
+        seq_len: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = seq_len.checked_mul(d).ok_or_else(|| HipError::Hip {
+            code: -1,
+            msg: "pos_embed_bwd_acc: seq_len * d overflows".into(),
+        })?;
+        let mut args = Args::new()
+            .ptr(dh.0 as *const f32)
+            .ptr_mut(d_pos.0 as *mut f32)
+            .dim(batch)
+            .dim(seq_len)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("embed", "pos_bwd_acc_f32", total, BLOCK, 0, &mut args)
         }
     }
 
@@ -2065,7 +2236,7 @@ impl GpuContext {
         k: usize,
     ) -> Result<()> {
         let warps_per_block = BLOCK as usize / self.wave_size() as usize;
-        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
         let mut args = Args::new()
             .ptr(x.0 as *const f32)
             .ptr(w.0 as *const u16)
@@ -2101,7 +2272,7 @@ impl GpuContext {
         k: usize,
     ) -> Result<()> {
         let warps_per_block = BLOCK as usize / self.wave_size() as usize;
-        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
         let mut args = Args::new()
             .ptr(x.0 as *const f32)
             .ptr(w_q8.0 as *const u8)
@@ -2137,7 +2308,7 @@ impl GpuContext {
         k: usize,
     ) -> Result<()> {
         let warps_per_block = BLOCK as usize / self.wave_size() as usize;
-        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(1280) as u32;
+        let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
         let mut args = Args::new()
             .ptr(x.0 as *const f32)
             .ptr(w_q4.0 as *const u8)
@@ -2146,7 +2317,7 @@ impl GpuContext {
             .dim(n)
             .dim(k);
         unsafe {
-            self.launch_kernel("cast", "gemv_dequant_q4_f32", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+            self.launch_kernel("cast", "gemv_dequant_q4_fast", (grid_x, 1, 1), (BLOCK, 1, 1), 0, &mut args)
         }
     }
 
@@ -2225,6 +2396,36 @@ impl GpuContext {
                 0,
                 &mut args,
             )
+        }
+    }
+
+    /// Interleave-concat 3 source buffers into one destination.
+    ///
+    /// Each src is `[seq_len, d]` floats. Output is `[seq_len, 3*d]` with
+    /// row layout `[src0_row, src1_row, src2_row]`.
+    /// Replaces 3*seq_len tiny D2D copies with one kernel launch.
+    ///
+    /// # Safety
+    /// All pointers must be valid device allocations of the stated sizes.
+    pub unsafe fn interleave_concat3_f32(
+        &mut self,
+        src0: GpuPtr,
+        src1: GpuPtr,
+        src2: GpuPtr,
+        dst: GpuPtr,
+        seq_len: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = seq_len * 3 * d;
+        let mut args = Args::new()
+            .ptr(src0.0 as *const f32)
+            .ptr(src1.0 as *const f32)
+            .ptr(src2.0 as *const f32)
+            .ptr_mut(dst.0 as *mut f32)
+            .dim(seq_len)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("elementwise", "interleave_concat3_f32", total, BLOCK, 0, &mut args)
         }
     }
 
@@ -2417,6 +2618,461 @@ impl GpuContext {
             .dim(n);
         unsafe {
             self.launch_1d_kernel("fused", "fused_swiglu_save_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — BRASA training control (brasa_train.hip)
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// Per-sample stress weight computed on device (single thread).
+    ///
+    /// Writes the weight to `state[2]` and increments `state[1]` when the
+    /// weight is positive. `mode`: 0 = scale, 1 = select, 2 = random (mask).
+    ///
+    /// # Safety
+    /// - `loss_sum`: 1 f32 (sum of per-token loss of the sample).
+    /// - `state`: at least 5 f32.
+    /// - `mask`: at least `sample_idx + 1` f32 when `mode == 2` (may be any valid pointer otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stress_sample_weight(
+        &mut self,
+        loss_sum: GpuPtr,
+        state: GpuPtr,
+        mask: GpuPtr,
+        sample_idx: usize,
+        mode: i32,
+        inv_n: f32,
+        threshold: f32,
+        min_scale: f32,
+        max_scale: f32,
+        ema_alpha: f32,
+        gate_factor: f32,
+        warmup: bool,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(loss_sum.0 as *const f32)
+            .ptr_mut(state.0 as *mut f32)
+            .ptr(mask.0 as *const f32)
+            .dim(sample_idx)
+            .i32(mode)
+            .f32(inv_n)
+            .f32(threshold)
+            .f32(min_scale)
+            .f32(max_scale)
+            .f32(ema_alpha)
+            .f32(gate_factor)
+            .i32(warmup as i32);
+        unsafe {
+            self.launch_kernel("brasa_train", "stress_sample_weight_f32",
+                (1, 1, 1), (32, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Per-sample S2 stress weight computed on device (single thread).
+    ///
+    /// Signal `s = loss_sum[0] * inv_n - ref_nll[sample_idx]`. `mode` 0 = gate
+    /// (`s > ema + (gate_factor - 1) * |ema|` -> `w_hi`, else `w_lo`; weight 1
+    /// during warm-up), 1 = random (`mask[sample_idx] > 0` -> `w_hi`, else `w_lo`).
+    /// Writes the weight to `state[2]`, updates counters `state[1]`, `[9]`,
+    /// `[10]`, signal sum `[6]` and, after the last sample, the EMA `[7]`/`[8]`
+    /// (set to the step mean on the first step and during warm-up).
+    ///
+    /// # Safety
+    /// - `loss_sum`: 1 f32. `state`: at least 11 f32.
+    /// - `ref_nll`: at least `sample_idx + 1` f32.
+    /// - `mask`: at least `sample_idx + 1` f32 when `mode == 1` (any valid pointer otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stress_s2_weight(
+        &mut self,
+        loss_sum: GpuPtr,
+        state: GpuPtr,
+        mask: GpuPtr,
+        ref_nll: GpuPtr,
+        sample_idx: usize,
+        n_samples: usize,
+        mode: i32,
+        inv_n: f32,
+        w_lo: f32,
+        w_hi: f32,
+        ema_alpha: f32,
+        gate_factor: f32,
+        warmup: bool,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(loss_sum.0 as *const f32)
+            .ptr_mut(state.0 as *mut f32)
+            .ptr(mask.0 as *const f32)
+            .ptr(ref_nll.0 as *const f32)
+            .dim(sample_idx)
+            .dim(n_samples)
+            .i32(mode)
+            .f32(inv_n)
+            .f32(w_lo)
+            .f32(w_hi)
+            .f32(ema_alpha)
+            .f32(gate_factor)
+            .i32(warmup as i32);
+        unsafe {
+            self.launch_kernel("brasa_train", "stress_s2_weight_f32",
+                (1, 1, 1), (32, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// In-place scale by a device scalar: `x[i] *= s[0]`.
+    ///
+    /// # Safety
+    /// `x`: `[n]` f32; `s`: 1 f32.
+    pub unsafe fn scale_by_dev_scalar(&mut self, x: GpuPtr, s: GpuPtr, n: usize) -> Result<()> {
+        let mut args = Args::new()
+            .ptr_mut(x.0 as *mut f32)
+            .ptr(s.0 as *const f32)
+            .dim(n);
+        unsafe {
+            self.launch_1d_kernel("brasa_train", "scale_by_dev_scalar_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Garimpo tracking for one `[n_out, fan_in]` weight matrix (one launch).
+    ///
+    /// Updates `ema[j] = alpha*|g_j . w_j| + (1-alpha)*ema[j]` and writes the
+    /// layer gradient L2 norm to `ring[slot]`.
+    ///
+    /// # Safety
+    /// - `w`, `g`: `[n_out * fan_in]` f32.
+    /// - `ema`, `rowsq`: `[n_out]` f32.
+    /// - `ring`: more than `slot` f32. `ticket`: 1 u32 initialised to 0.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn garimpo_track(
+        &mut self,
+        w: GpuPtr,
+        g: GpuPtr,
+        ema: GpuPtr,
+        rowsq: GpuPtr,
+        ring: GpuPtr,
+        ticket: GpuPtr,
+        n_out: usize,
+        fan_in: usize,
+        alpha: f32,
+        slot: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(w.0 as *const f32)
+            .ptr(g.0 as *const f32)
+            .ptr_mut(ema.0 as *mut f32)
+            .ptr_mut(rowsq.0 as *mut f32)
+            .ptr_mut(ring.0 as *mut f32)
+            .ptr_mut(ticket.0 as *mut u32)
+            .dim(n_out)
+            .dim(fan_in)
+            .f32(alpha)
+            .dim(slot);
+        let grid = u32::try_from(n_out).expect("n_out fits in u32");
+        unsafe {
+            self.launch_kernel("brasa_train", "garimpo_track_f32",
+                (grid, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Per-row squared L2 norm of a `[n_out, fan_in]` matrix into `out[n_out]`.
+    ///
+    /// # Safety
+    /// `w`: `[n_out * fan_in]` f32; `out`: `[n_out]` f32.
+    pub unsafe fn garimpo_row_sqnorm(
+        &mut self,
+        w: GpuPtr,
+        out: GpuPtr,
+        n_out: usize,
+        fan_in: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(w.0 as *const f32)
+            .ptr_mut(out.0 as *mut f32)
+            .dim(n_out)
+            .dim(fan_in);
+        let grid = u32::try_from(n_out).expect("n_out fits in u32");
+        unsafe {
+            self.launch_kernel("brasa_train", "garimpo_row_sqnorm_f32",
+                (grid, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Zero Adam `m` and `v` for every row whose `mask[row] == 0`.
+    ///
+    /// # Safety
+    /// `m`, `v`: `[n]` f32; `mask`: `[n / fan_in]` f32.
+    pub unsafe fn garimpo_zero_frozen_moments(
+        &mut self,
+        m: GpuPtr,
+        v: GpuPtr,
+        mask: GpuPtr,
+        n: usize,
+        fan_in: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr_mut(m.0 as *mut f32)
+            .ptr_mut(v.0 as *mut f32)
+            .ptr(mask.0 as *const f32)
+            .dim(n)
+            .dim(fan_in);
+        unsafe {
+            self.launch_1d_kernel("brasa_train", "garimpo_zero_frozen_moments_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// AdamW step (device step counter) that leaves rows with `mask[row] == 0`
+    /// completely untouched (weights, m and v). Same math as [`adam_step`](Self::adam_step).
+    ///
+    /// # Safety
+    /// `w`, `g`, `m`, `v`: `[n]` f32; `step`: 1 f32; `mask`: `[n / fan_in]` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn adam_step_rowmask(
+        &mut self,
+        w: GpuPtr,
+        g: GpuPtr,
+        m: GpuPtr,
+        v: GpuPtr,
+        step: GpuPtr,
+        mask: GpuPtr,
+        n: usize,
+        fan_in: usize,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr_mut(w.0 as *mut f32)
+            .ptr(g.0 as *const f32)
+            .ptr_mut(m.0 as *mut f32)
+            .ptr_mut(v.0 as *mut f32)
+            .ptr(step.0 as *const f32)
+            .ptr(mask.0 as *const f32)
+            .dim(n)
+            .dim(fan_in)
+            .f32(lr)
+            .f32(beta1)
+            .f32(beta2)
+            .f32(eps)
+            .f32(weight_decay);
+        unsafe {
+            self.launch_1d_kernel("brasa_train", "adam_step_rowmask_f32", n, BLOCK, 0, &mut args)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Kernel dispatch — BRASA input-stage backward + multi-tensor clipping
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// BRASA byte embedding backward, part 1 (`byte_embed_bwd_f32`).
+    ///
+    /// Accumulates the projection gradient `d_proj[k, c]` (lookup and bit
+    /// rows) and the positional gradient `d_pos[t, c]` (rows `t < n`), and
+    /// writes `d_raw[t, k] = sum_c g[t, c] * W[k, c]` for the lookup part.
+    ///
+    /// # Safety
+    /// - `bytes`: `[n]` u8. `embed_table`: `[256, embed_dim]`. `proj`: `[raw_dim, d]`.
+    /// - `g`: `[n, d]`. `d_proj`: `[raw_dim, d]` (accumulated).
+    /// - `d_pos`: `[>= n, d]` (accumulated) or null. `d_raw`: `[n, embed_dim]` (overwritten).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn byte_embed_bwd(
+        &mut self,
+        bytes: GpuPtr,
+        embed_table: GpuPtr,
+        proj: GpuPtr,
+        g: GpuPtr,
+        d_proj: GpuPtr,
+        d_pos: GpuPtr,
+        d_raw: GpuPtr,
+        n: usize,
+        embed_dim: usize,
+        raw_dim: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = raw_dim * d + n * d + n * embed_dim;
+        let mut args = Args::new()
+            .ptr(bytes.0 as *const u8)
+            .ptr(embed_table.0 as *const f32)
+            .ptr(proj.0 as *const f32)
+            .ptr(g.0 as *const f32)
+            .ptr_mut(d_proj.0 as *mut f32)
+            .ptr_mut(d_pos.0 as *mut f32)
+            .ptr_mut(d_raw.0 as *mut f32)
+            .dim(n)
+            .dim(embed_dim)
+            .dim(raw_dim)
+            .dim(d);
+        unsafe {
+            self.launch_1d_kernel("embed", "byte_embed_bwd_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// BRASA byte embedding backward, part 2: deterministic scatter-add
+    /// `d_embed[v, k] += sum_{t: bytes[t] == v} d_raw[t, k]` (`byte_embed_scatter_f32`).
+    ///
+    /// # Safety
+    /// - `bytes`: `[n]` u8. `d_raw`: `[n, embed_dim]`. `d_embed`: `[256, embed_dim]` (accumulated).
+    pub unsafe fn byte_embed_scatter(
+        &mut self,
+        bytes: GpuPtr,
+        d_raw: GpuPtr,
+        d_embed: GpuPtr,
+        n: usize,
+        embed_dim: usize,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(bytes.0 as *const u8)
+            .ptr(d_raw.0 as *const f32)
+            .ptr_mut(d_embed.0 as *mut f32)
+            .dim(n)
+            .dim(embed_dim);
+        unsafe {
+            self.launch_1d_kernel("embed", "byte_embed_scatter_f32", 256 * embed_dim, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Backward of the three causal convolutions (weights + biases), reading
+    /// the upstream gradient from the interleaved `[t, 3*c]` concat gradient
+    /// (`conv3_bwd_wb_f32`). Accumulates into `dw[q]` / `db[q]`.
+    ///
+    /// # Safety
+    /// - `d_concat`: `[t, 3*c]`. `x`: `[t, c]` conv input.
+    /// - `dw[q]`: `[c, c, ks[q]]`; `db[q]`: `[c]`.
+    pub unsafe fn conv3_bwd_wb(
+        &mut self,
+        d_concat: GpuPtr,
+        x: GpuPtr,
+        dw: [GpuPtr; 3],
+        db: [GpuPtr; 3],
+        t: usize,
+        c: usize,
+        ks: [usize; 3],
+    ) -> Result<()> {
+        let total = c * c * (ks[0] + ks[1] + ks[2]) + 3 * c;
+        let mut args = Args::new()
+            .ptr(d_concat.0 as *const f32)
+            .ptr(x.0 as *const f32)
+            .ptr_mut(dw[0].0 as *mut f32)
+            .ptr_mut(dw[1].0 as *mut f32)
+            .ptr_mut(dw[2].0 as *mut f32)
+            .ptr_mut(db[0].0 as *mut f32)
+            .ptr_mut(db[1].0 as *mut f32)
+            .ptr_mut(db[2].0 as *mut f32)
+            .dim(t)
+            .dim(c)
+            .dim(ks[0])
+            .dim(ks[1])
+            .dim(ks[2]);
+        unsafe {
+            self.launch_1d_kernel("conv1d", "conv3_bwd_wb_f32", total, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Input gradient of the three causal convolutions, summed over the
+    /// convolutions (`conv3_bwd_dx_f32`). Overwrites `dx`.
+    ///
+    /// # Safety
+    /// - `d_concat`: `[t, 3*c]`. `w[q]`: `[c, c, ks[q]]`. `dx`: `[t, c]`.
+    pub unsafe fn conv3_bwd_dx(
+        &mut self,
+        d_concat: GpuPtr,
+        w: [GpuPtr; 3],
+        dx: GpuPtr,
+        t: usize,
+        c: usize,
+        ks: [usize; 3],
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(d_concat.0 as *const f32)
+            .ptr(w[0].0 as *const f32)
+            .ptr(w[1].0 as *const f32)
+            .ptr(w[2].0 as *const f32)
+            .ptr_mut(dx.0 as *mut f32)
+            .dim(t)
+            .dim(c)
+            .dim(ks[0])
+            .dim(ks[1])
+            .dim(ks[2]);
+        unsafe {
+            self.launch_1d_kernel("conv1d", "conv3_bwd_dx_f32", t * c, BLOCK, 0, &mut args)
+        }
+    }
+
+    /// Multi-tensor sum of squares: one launch over a device table of
+    /// `n_tensors` buffers (`ptrs`: device array of pointers, `lens`: device
+    /// i32 lengths). Writes `n_blocks` partial sums to `partial`; reduce
+    /// them with [`clip_scale`](Self::clip_scale).
+    ///
+    /// # Safety
+    /// `ptrs`/`lens` hold `n_tensors` valid entries; `partial` has `n_blocks` floats.
+    pub unsafe fn multi_sumsq_partial(
+        &mut self,
+        ptrs: GpuPtr,
+        lens: GpuPtr,
+        n_tensors: usize,
+        partial: GpuPtr,
+        n_blocks: u32,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(ptrs.0 as *const u8)
+            .ptr(lens.0 as *const i32)
+            .dim(n_tensors)
+            .ptr_mut(partial.0 as *mut f32);
+        unsafe {
+            self.launch_kernel("adam", "multi_sumsq_partial_f32",
+                (n_blocks, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+
+    /// Multi-tensor in-place scale by the device scalar `scale[1]` (the
+    /// output of [`clip_scale`](Self::clip_scale)). No-op pass when it is 1.
+    ///
+    /// # Safety
+    /// `ptrs`/`lens` hold `n_tensors` valid entries; `scale` has 2 floats.
+    pub unsafe fn multi_scale_dev(
+        &mut self,
+        ptrs: GpuPtr,
+        lens: GpuPtr,
+        n_tensors: usize,
+        scale: GpuPtr,
+        n_blocks: u32,
+    ) -> Result<()> {
+        let mut args = Args::new()
+            .ptr(ptrs.0 as *const u8)
+            .ptr(lens.0 as *const i32)
+            .dim(n_tensors)
+            .ptr(scale.0 as *const f32);
+        unsafe {
+            self.launch_kernel("adam", "multi_scale_dev_f32",
+                (n_blocks, 1, 1), (BLOCK, 1, 1), 0, &mut args)
+        }
+    }
+}
+
+// ── Generic launch entry (batched training kernels) ───────────────────────
+
+impl GpuContext {
+    /// Launch any kernel of a loaded module with an explicit grid.
+    ///
+    /// For callers that own their kernel signatures (the batched BRASA
+    /// training step in `iara-brasa`). `grid_x` is the number of blocks: it
+    /// should come from the problem size, not from the number of compute units.
+    ///
+    /// # Safety
+    /// `args` must match the kernel signature in type and order, and every
+    /// pointer in it must be a valid device pointer of the expected size.
+    pub unsafe fn launch_module_kernel(
+        &mut self,
+        module_name: &'static str,
+        kernel_name: &'static str,
+        grid_x: u32,
+        block_x: u32,
+        shared_bytes: u32,
+        args: &mut Args,
+    ) -> Result<()> {
+        unsafe {
+            self.launch_kernel(module_name, kernel_name, (grid_x.max(1), 1, 1), (block_x, 1, 1), shared_bytes, args)
         }
     }
 }

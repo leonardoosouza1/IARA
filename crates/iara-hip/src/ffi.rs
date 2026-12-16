@@ -7,9 +7,89 @@
 
 #![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code)]
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::dynload;
+use crate::kprof;
+
+// ── Step recording ──────────────────────────────────────────────────────────
+//
+// While a thread records a step (see `stream::RecordedStep`) the work it sends
+// to the default stream is redirected to the capturing stream, and every
+// operation that cannot be part of a replay is refused. Other threads are not
+// affected.
+
+/// Recording state of one thread.
+struct Recording {
+    /// Stream being captured; null when no recording is active.
+    stream: Cell<hipStream_t>,
+    /// First operation refused during the current recording.
+    refused: Cell<Option<&'static str>>,
+    /// Kernels launched into the recording.
+    kernels: Cell<u64>,
+}
+
+thread_local! {
+    static RECORDING: Recording = const {
+        Recording {
+            stream: Cell::new(std::ptr::null_mut()),
+            refused: Cell::new(None),
+            kernels: Cell::new(0),
+        }
+    };
+}
+
+/// Start redirecting this thread's default-stream work to `stream`.
+pub(crate) fn begin_recording(stream: hipStream_t) {
+    RECORDING.with(|r| {
+        r.refused.set(None);
+        r.kernels.set(0);
+        r.stream.set(stream);
+    });
+}
+
+/// End the redirection.
+pub(crate) fn end_recording() {
+    RECORDING.with(|r| r.stream.set(std::ptr::null_mut()));
+}
+
+/// Kernels recorded and first refused operation of the last recording.
+pub(crate) fn recording_outcome() -> (u64, Option<&'static str>) {
+    RECORDING.with(|r| (r.kernels.get(), r.refused.get()))
+}
+
+/// The recording stream of this thread, or null.
+#[inline(always)]
+fn recording() -> hipStream_t {
+    RECORDING.with(|r| r.stream.get())
+}
+
+/// True while this thread records a step.
+pub(crate) fn is_recording() -> bool {
+    !recording().is_null()
+}
+
+/// Refuse `what` because a recording is active.
+#[cold]
+fn refuse(what: &'static str) -> hipError_t {
+    RECORDING.with(|r| {
+        if r.refused.get().is_none() {
+            r.refused.set(Some(what));
+        }
+    });
+    HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED
+}
+
+/// Profiler label of a copy direction.
+fn copy_label(kind: hipMemcpyKind) -> &'static str {
+    match kind {
+        HIP_MEMCPY_H2D => "[copy H2D]",
+        HIP_MEMCPY_D2H => "[copy D2H]",
+        HIP_MEMCPY_D2D => "[copy D2D]",
+        _ => "[copy]",
+    }
+}
 
 // ── Opaque handle types ─────────────────────────────────────────────────────
 
@@ -25,6 +105,8 @@ pub type hipGraph_t = *mut c_void;
 pub type hipGraphExec_t = *mut c_void;
 /// HIP graph node handle.
 pub type hipGraphNode_t = *mut c_void;
+/// HIP event handle.
+pub type hipEvent_t = *mut c_void;
 /// hipBLAS context handle.
 pub type hipblasHandle_t = *mut c_void;
 /// hipSOLVER dense context handle.
@@ -57,6 +139,8 @@ pub type hipsolverStatus_t = c_int;
 
 /// Success.
 pub const HIP_SUCCESS: hipError_t = 0;
+/// Operation not permitted while a stream is being captured.
+pub const HIP_ERROR_STREAM_CAPTURE_UNSUPPORTED: hipError_t = 900;
 /// Host-to-device copy.
 pub const HIP_MEMCPY_H2D: hipMemcpyKind = 1;
 /// Device-to-host copy.
@@ -65,6 +149,21 @@ pub const HIP_MEMCPY_D2H: hipMemcpyKind = 2;
 pub const HIP_MEMCPY_D2D: hipMemcpyKind = 3;
 /// Relaxed stream capture (no cross-stream serialisation).
 pub const HIP_CAPTURE_MODE_RELAXED: hipStreamCaptureMode = 2;
+
+/// Host waits yield the CPU and sleep on an interrupt instead of spinning.
+pub const HIP_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x4;
+/// Host waits spin.
+pub const HIP_DEVICE_SCHEDULE_SPIN: u32 = 0x1;
+/// Event flag: `hipEventSynchronize` sleeps instead of spinning.
+pub const HIP_EVENT_BLOCKING_SYNC: u32 = 0x1;
+/// Event flag: do not record timestamps.
+pub const HIP_EVENT_DISABLE_TIMING: u32 = 0x2;
+/// `hipDeviceGetAttribute`: threads one multiprocessor can hold resident.
+pub const HIP_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: c_int = 57;
+/// `hipDeviceGetAttribute`: multiprocessors (compute units; WGPs on RDNA).
+pub const HIP_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 63;
+/// `hipDeviceGetAttribute`: native wave (warp) size.
+pub const HIP_ATTRIBUTE_WARP_SIZE: c_int = 87;
 
 // ── hipBLAS constants (ROCm 7.x, from hipblas-common.h) ────────────────────
 
@@ -156,6 +255,9 @@ pub unsafe fn hipDeviceSynchronize() -> hipError_t {
         Ok(r) => r,
         Err(_) => return -1,
     };
+    if !recording().is_null() {
+        return refuse("hipDeviceSynchronize");
+    }
     unsafe { (rt.fn_device_synchronize)() }
 }
 
@@ -203,6 +305,9 @@ pub unsafe fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> hipError_t {
         Ok(r) => r,
         Err(_) => return -1,
     };
+    if !recording().is_null() {
+        return refuse("hipMalloc");
+    }
     unsafe { (rt.fn_malloc)(ptr, size) }
 }
 
@@ -214,6 +319,9 @@ pub unsafe fn hipFree(ptr: *mut c_void) -> hipError_t {
         Ok(r) => r,
         Err(_) => return -1,
     };
+    if !recording().is_null() {
+        return refuse("hipFree");
+    }
     unsafe { (rt.fn_free)(ptr) }
 }
 
@@ -247,7 +355,15 @@ pub unsafe fn hipMemset(dst: *mut c_void, value: c_int, size_bytes: usize) -> hi
         Ok(r) => r,
         Err(_) => return -1,
     };
-    unsafe { (rt.fn_memset)(dst, value, size_bytes) }
+    let stream = recording();
+    if !stream.is_null() {
+        return unsafe { (rt.fn_memset_async)(dst, value, size_bytes, stream) };
+    }
+    let op = || unsafe { (rt.fn_memset)(dst, value, size_bytes) };
+    if kprof::enabled() {
+        return kprof::measure(kprof::Key::Label("[memset]"), op);
+    }
+    op()
 }
 
 /// # Safety
@@ -263,7 +379,18 @@ pub unsafe fn hipMemcpy(
         Ok(r) => r,
         Err(_) => return -1,
     };
-    unsafe { (rt.fn_memcpy)(dst, src, size_bytes, kind) }
+    let stream = recording();
+    if !stream.is_null() {
+        if kind != HIP_MEMCPY_D2D {
+            return refuse(copy_label(kind));
+        }
+        return unsafe { (rt.fn_memcpy_async)(dst, src, size_bytes, kind, stream) };
+    }
+    let op = || unsafe { (rt.fn_memcpy)(dst, src, size_bytes, kind) };
+    if kprof::enabled() {
+        return kprof::measure(kprof::Key::Label(copy_label(kind)), op);
+    }
+    op()
 }
 
 /// # Safety
@@ -314,6 +441,101 @@ pub unsafe fn hipStreamSynchronize(stream: hipStream_t) -> hipError_t {
         Err(_) => return -1,
     };
     unsafe { (rt.fn_stream_synchronize)(stream) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API. Must run before the device is first used
+/// by the process to affect every wait.
+#[inline]
+pub unsafe fn hipSetDeviceFlags(flags: u32) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_set_device_flags)(flags) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API.
+#[inline]
+pub unsafe fn hipDeviceGetAttribute(
+    value: *mut c_int,
+    attribute: c_int,
+    device_id: c_int,
+) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_device_get_attribute)(value, attribute, device_id) }
+}
+
+/// Name of a kernel function handle (null when the runtime is unavailable).
+///
+/// # Safety
+/// `f` must be a valid function handle from a loaded module.
+#[inline]
+pub unsafe fn hipKernelNameRef(f: hipFunction_t) -> *const c_char {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return std::ptr::null(),
+    };
+    unsafe { (rt.fn_kernel_name_ref)(f) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API.
+#[inline]
+pub unsafe fn hipEventCreateWithFlags(event: *mut hipEvent_t, flags: u32) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_event_create_with_flags)(event, flags) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API.
+#[inline]
+pub unsafe fn hipEventRecord(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_event_record)(event, stream) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API.
+#[inline]
+pub unsafe fn hipEventSynchronize(event: hipEvent_t) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_event_synchronize)(event) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API.
+#[inline]
+pub unsafe fn hipEventDestroy(event: hipEvent_t) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_event_destroy)(event) }
+}
+
+/// # Safety
+/// Same contract as the HIP C API. Both events must have completed.
+#[inline]
+pub unsafe fn hipEventElapsedTime(ms: *mut f32, start: hipEvent_t, stop: hipEvent_t) -> hipError_t {
+    let rt = match dynload::hip() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    unsafe { (rt.fn_event_elapsed_time)(ms, start, stop) }
 }
 
 /// # Safety
@@ -385,6 +607,13 @@ pub unsafe fn hipModuleLaunchKernel(
         Ok(r) => r,
         Err(_) => return -1,
     };
+    // Default-stream launches join the recording, if one is active.
+    let stream = if stream.is_null() && is_recording() {
+        RECORDING.with(|r| r.kernels.set(r.kernels.get() + 1));
+        recording()
+    } else {
+        stream
+    };
     unsafe {
         (rt.fn_module_launch_kernel)(
             f,
@@ -452,7 +681,11 @@ pub unsafe fn hipGraphLaunch(graph_exec: hipGraphExec_t, stream: hipStream_t) ->
         Ok(r) => r,
         Err(_) => return -1,
     };
-    unsafe { (rt.fn_graph_launch)(graph_exec, stream) }
+    let op = || unsafe { (rt.fn_graph_launch)(graph_exec, stream) };
+    if kprof::enabled() {
+        return kprof::measure(kprof::Key::Label("[recorded step]"), op);
+    }
+    op()
 }
 
 /// # Safety
@@ -562,12 +795,16 @@ pub unsafe fn hipblasGemmEx(
         Ok(r) => r,
         Err(_) => return -1,
     };
-    unsafe {
+    let op = || unsafe {
         (rt.fn_gemm_ex)(
             handle, trans_a, trans_b, m, n, k, alpha, a, a_type, lda, b, b_type, ldb, beta, c,
             c_type, ldc, compute_type, algo,
         )
+    };
+    if kprof::enabled() {
+        return kprof::measure(kprof::Key::Label("[hipblasGemmEx]"), op);
     }
+    op()
 }
 
 /// # Safety
@@ -598,12 +835,16 @@ pub unsafe fn hipblasSgemmStridedBatched(
         Ok(r) => r,
         Err(_) => return -1,
     };
-    unsafe {
+    let op = || unsafe {
         (rt.fn_sgemm_strided_batched)(
             handle, trans_a, trans_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c,
             ldc, stride_c, batch_count,
         )
+    };
+    if kprof::enabled() {
+        return kprof::measure(kprof::Key::Label("[hipblasSgemmStridedBatched]"), op);
     }
+    op()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

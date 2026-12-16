@@ -227,8 +227,8 @@ void argmax_f32(const float* __restrict__ x, int* __restrict__ out, int n) {
 
     // Wave-level reduction.
     for (int o = WAVE / 2; o > 0; o >>= 1) {
-        float other_val = __shfl_xor(best_val, o, WAVE);
-        int   other_idx = __shfl_xor(best_idx, o, WAVE);
+        float other_val = wave_xor_f32(best_val, o);
+        int   other_idx = wave_xor_i32(best_idx, o);
         if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
             best_val = other_val;
             best_idx = other_idx;
@@ -249,8 +249,8 @@ void argmax_f32(const float* __restrict__ x, int* __restrict__ out, int n) {
         best_val = (threadIdx.x < nw) ? sh_val[threadIdx.x] : -INFINITY;
         best_idx = (threadIdx.x < nw) ? sh_idx[threadIdx.x] : 0;
         for (int o = WAVE / 2; o > 0; o >>= 1) {
-            float other_val = __shfl_xor(best_val, o, WAVE);
-            int   other_idx = __shfl_xor(best_idx, o, WAVE);
+            float other_val = wave_xor_f32(best_val, o);
+            int   other_idx = wave_xor_i32(best_idx, o);
             if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
                 best_val = other_val;
                 best_idx = other_idx;
@@ -259,4 +259,28 @@ void argmax_f32(const float* __restrict__ x, int* __restrict__ out, int n) {
     }
 
     if (threadIdx.x == 0) out[0] = best_idx;
+}
+
+// Interleave-concat 3 source buffers into a single destination.
+// src0,src1,src2: each [seq_len, d] floats.
+// dst: output [seq_len, 3*d] floats, row layout [src0_row, src1_row, src2_row].
+// Replaces 3*seq_len tiny D2D copies with one kernel launch.
+extern "C" __global__ __launch_bounds__(256, 4)
+void interleave_concat3_f32(
+    const float* __restrict__ src0,
+    const float* __restrict__ src1,
+    const float* __restrict__ src2,
+    float* __restrict__ dst,
+    int seq_len, int d
+) {
+    int total = seq_len * 3 * d;
+    int stride = 3 * d;
+    GS_LOOP(i, total) {
+        int t  = i / stride;
+        int r  = i % stride;
+        int ki = r / d;
+        int c  = r % d;
+        const float* src = (ki == 0) ? src0 : (ki == 1) ? src1 : src2;
+        dst[i] = src[t * d + c];
+    }
 }

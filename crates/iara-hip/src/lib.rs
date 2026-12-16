@@ -14,6 +14,7 @@ pub mod device;
 pub mod memory;
 pub mod pool;
 pub mod stream;
+pub mod kprof;
 pub mod kernel;
 pub mod blas;
 pub mod dispatch;
@@ -32,7 +33,7 @@ pub use memory::{
 };
 
 // Streams
-pub use stream::{stream_create, stream_destroy, stream_synchronize, GraphExec, Stream};
+pub use stream::{stream_create, stream_destroy, stream_synchronize, GraphExec, RecordedStep, Stream};
 
 // Kernels
 pub use kernel::{launch, launch_1d, launch_count, reset_launch_count, Args, Module};

@@ -9,3 +9,6 @@ build = "build.rs"
 
 [dependencies]
 iara-hip = { path = "../iara-hip" }
+
+[features]
+gpu-tests = []

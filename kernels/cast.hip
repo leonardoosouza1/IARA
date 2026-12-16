@@ -182,3 +182,63 @@ void gemv_dequant_q4_f32(const float* __restrict__ x,       // [K] f32 input
         y[warp] = sum;
     }
 }
+
+// ── Optimized Q4 GEMV: vectorized uint32 loads, grid-stride ───────────
+// Same interface as gemv_dequant_q4_f32 but 4x fewer memory ops:
+// - Loads 4 bytes at once (uint32) → unpacks 8 nibbles per iter
+// - Grid-stride loop over output rows for better occupancy
+extern "C" __global__
+void gemv_dequant_q4_fast(const float* __restrict__ x,
+                           const unsigned char* __restrict__ w,
+                           const float* __restrict__ bias,
+                           float* __restrict__ y,
+                           int N, int K) {
+    const int warps_per_block = blockDim.x / WAVE;
+    const int warp_id = threadIdx.x / WAVE;
+    const int lane    = threadIdx.x & (WAVE - 1);
+
+    int n_blocks = K / Q4_BLOCK;
+
+    for (int row = blockIdx.x * warps_per_block + warp_id;
+         row < N;
+         row += gridDim.x * warps_per_block)
+    {
+        const unsigned char* w_row = w + (long long)row * n_blocks * Q4_BLOCK_BYTES;
+        float sum = 0.0f;
+
+        for (int b = lane; b < n_blocks; b += WAVE) {
+            int boff = b * Q4_BLOCK_BYTES;
+            unsigned short scale_bits = (unsigned short)w_row[boff] |
+                                        ((unsigned short)w_row[boff + 1] << 8);
+            float scale = f16_bits_to_f32(scale_bits);
+
+            float block_dot = 0.0f;
+            int x_base = b * Q4_BLOCK;
+            const unsigned char* data = w_row + boff + 2;
+
+            for (int j = 0; j < 16; j += 4) {
+                unsigned int packed = *(const unsigned int*)(data + j);
+                float d0 = (float)((int)(packed & 0x0F) - 8);
+                float d1 = (float)((int)((packed >> 4) & 0x0F) - 8);
+                float d2 = (float)((int)((packed >> 8) & 0x0F) - 8);
+                float d3 = (float)((int)((packed >> 12) & 0x0F) - 8);
+                float d4 = (float)((int)((packed >> 16) & 0x0F) - 8);
+                float d5 = (float)((int)((packed >> 20) & 0x0F) - 8);
+                float d6 = (float)((int)((packed >> 24) & 0x0F) - 8);
+                float d7 = (float)((int)((packed >> 28) & 0x0F) - 8);
+
+                int xi = x_base + j * 2;
+                block_dot += x[xi]   * d0 + x[xi+1] * d1;
+                block_dot += x[xi+2] * d2 + x[xi+3] * d3;
+                block_dot += x[xi+4] * d4 + x[xi+5] * d5;
+                block_dot += x[xi+6] * d6 + x[xi+7] * d7;
+            }
+            sum += scale * block_dot;
+        }
+
+        sum = wave_sum_f32(sum);
+        if (lane == 0) {
+            y[row] = bias ? sum + bias[row] : sum;
+        }
+    }
+}
