@@ -11,7 +11,7 @@ it was measured by the same team but not yet re-read from the log by a second pe
 | Kind | consumer, RDNA2 (gfx1031) | datacenter, CDNA3 (gfx942) |
 | Compute units | 40 | 304 |
 | Memory | 12 GB | 192 GB |
-| Memory bandwidth | about 0.42 TB/s | about 5.3 TB/s (vendor figure) |
+| Memory bandwidth | about 0.42 TB/s | 5.3 TB/s (vendor); about 4.0 TB/s measured by [others](https://github.com/alpharomercoma/MI300X-vs-H200) |
 | Power limit in these runs | 188 W | 750 W |
 | ROCm | 7.2.1 | 7.2.4 |
 | Matrix format used for training | fp16 (bf16 is emulated) | bf16 (matrix cores) |
@@ -32,7 +32,7 @@ BRASA, a byte-level transformer. Bytes of text per second.
 | RX 6750 XT | split matrix products, fused kernels | 8 | F32 | 113,400 |
 | RX 6750 XT | mixed precision | 8 | fp16 | 163,200 |
 | RX 6750 XT | mixed precision | 32 | fp16 | 176,500 (reported) |
-| MI300X | same code | 8 | bf16 | 189,800 |
+| MI300X | same code | 8 | bf16 | 189,800 (278,600 with hipBLASLt) |
 | MI300X | same code | 64 | bf16 | 1,056,000 |
 | MI300X | same code | 256 | bf16 | 1,176,000 (hipBLASLt) |
 | MI300X | attention on the matrix cores | 64 | bf16 | 2,220,000 (reported, *checks pending*) |
@@ -41,12 +41,12 @@ Why each step helped:
 
 - **Whole batch per kernel (54x).** The first trainer sent one text at a time, and its
   attention gave each GPU thread a long serial loop. The card showed 99 % use and drew 70 W
-  while doing about 2 % of the work it can do (our estimate).
+  while reaching about 1 % of the card's theoretical peak (our estimate).
 - **Mixed precision (1.44x).** Matrix products run in 16 bits; sums, norms, the loss and the
   master weights stay in 32 bits. Held-out loss after 640 steps is unchanged on three seeds
   (largest gap 0.00005 bits per byte).
-- **A bigger card needs a bigger batch.** At batch 8 the MI300X is barely faster than the
-  consumer card; at batch 64 it is about 6 times faster than that card's best.
+- **A bigger card needs a bigger batch.** At batch 8 the MI300X is 1.2 to 1.7 times faster than
+  the consumer card; at batch 64 it is about 6 times faster than that card's best.
 - **Matrix cores.** On the MI300X, attention was 59 % of the time because it did not use them.
 
 ### 118 M parameters
@@ -69,13 +69,15 @@ Held-out loss in bits per byte (bpb), lower is better. `bzip2 -9` reaches 2.40 o
 
 Batch size (8 against 64) and number of steps also differ between the two rows.
 
-### Better architecture, same text (52 MB, three seeds, each arm at its best learning rate)
+### Better architecture, same text (52 MB, three seeds, each arm at the best learning rate tried)
 
 | Model | Parameters | Seed 1 | Seed 2 | Seed 3 | Mean gain |
 |---|---|---|---|---|---|
 | Baseline transformer | 9.4 M | 1.890 | 1.898 | 1.884 | |
 | Same trained size, wider MLP | 12.6 M | 1.881 | 1.891 | 1.883 | 0.006 |
 | Liquid layers + word-address dictionary | 12.6 M | **1.841** | **1.858** | **1.842** | 0.044 |
+
+The wider MLP was best at the highest rate tried (4.8e-3), so its tuning is not closed.
 
 On a second held-out file of 4 MB, scored by an independent reviewer, the mean gain is 0.057 (0.051 against the
 equal-size model), in 16 of 16 pieces for every seed.

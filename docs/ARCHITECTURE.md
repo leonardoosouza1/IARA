@@ -22,7 +22,7 @@ cross-platform JIT kernels, IARA writes HIP kernels tuned per AMD architecture
 
 | Target | Arch | Wave | Matrix Unit | Memory | Use Case |
 |--------|------|------|-------------|--------|----------|
-| RX 6750 XT | gfx1030 (RDNA2) | 32 | — (no WMMA) | 12 GB GDDR6, 384 GB/s | Local dev, small models |
+| RX 6750 XT | gfx1030 (RDNA2) | 32 | — (no WMMA) | 12 GB GDDR6, about 420 GB/s | Local dev, small models |
 | RX 7900 XTX | gfx1100 (RDNA3) | 32 | WMMA (FP16/BF16/INT8) | 24 GB GDDR6X, 960 GB/s | Prosumer training |
 | MI300X | gfx942 (CDNA3) | 64 | MFMA (BF16/FP8/INT8) | 192 GB HBM3, 5.3 TB/s | Datacenter |
 | MI355X | gfx950 (CDNA4) | 64 | MFMA (FP4/FP8/BF16) | 288 GB HBM3e, 8 TB/s | Next-gen datacenter |
@@ -155,7 +155,7 @@ These make IARA faster than generic PyTorch+ROCm for real workloads.
 
 ### Why FP8 for training
 
-- MI300X FP8 MFMA = 1,300 TFLOPS — 2× faster than BF16 (653 TFLOPS)
+- MI300X peak: FP8 2,615 TFLOPS, BF16 1,307 TFLOPS; about 620 TFLOPS is reached in BF16 products in practice
 - Activations in FP8 = half the VRAM of BF16
 - FP8 E4M3 (forward): 4-bit exponent, 3-bit mantissa — good dynamic range
 - FP8 E5M2 (backward): 5-bit exponent, 2-bit mantissa — better for gradients
@@ -288,7 +288,7 @@ Scratch: temporary buffers for reductions, workspace.
 5. **Deterministic reductions.** Block-level shared memory, no atomics.
 6. **One kernel, one memory pass.** Fuse operations that share data.
 7. **Matrix intrinsics via arch.** WMMA for RDNA3+, MFMA for CDNA, scalar fallback for RDNA2.
-8. **BF16 on device, FP32 on host.** Never FP16 for training (exponent too small).
+8. **BF16 on device, FP32 on host.** FP16 matrix inputs with FP32 sums and dynamic loss scaling are used on RDNA2, where BF16 is emulated.
 
 ---
 
