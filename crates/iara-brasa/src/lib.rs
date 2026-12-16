@@ -37,6 +37,7 @@
 //! where to zoom in (byte level) and where to zoom out (merge).
 //! F0 establishes the byte baseline with bit-aware embeddings.
 
+pub mod arch;
 pub mod batched;
 pub mod byte_embed;
 pub mod conv_ngram;
@@ -51,6 +52,7 @@ pub mod precision;
 pub mod model;
 pub mod probe;
 pub mod resume;
+pub mod side;
 pub mod stress;
 pub mod trainer;
 pub mod twins;

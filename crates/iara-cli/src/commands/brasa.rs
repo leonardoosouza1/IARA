@@ -241,7 +241,7 @@ fn resolve_config(args: &BrasaTrainArgs) -> BrasaConfig {
             eprintln!("error: cannot read config '{path}': {e}");
             std::process::exit(1);
         });
-        parse_brasa_json(&text).unwrap_or_else(|e| {
+        BrasaConfig::from_json(&text).unwrap_or_else(|e| {
             eprintln!("error: invalid BRASA config: {e}");
             std::process::exit(1);
         })
@@ -257,48 +257,6 @@ fn resolve_config(args: &BrasaTrainArgs) -> BrasaConfig {
     }
 }
 
-fn parse_brasa_json(json: &str) -> Result<BrasaConfig, String> {
-    fn get_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-        let needle = format!("\"{key}\"");
-        let pos = json.find(&needle)?;
-        let after = &json[pos + needle.len()..];
-        let colon = after.find(':')?;
-        let value = after[colon + 1..].trim_start();
-        let end = value.find(|c: char| c == ',' || c == '}' || c == ']')
-            .unwrap_or(value.len());
-        Some(value[..end].trim().trim_matches('"'))
-    }
-    fn get_usize(json: &str, key: &str) -> Result<Option<usize>, String> {
-        match get_val(json, key) {
-            Some(v) => v.parse().map(Some).map_err(|_| format!("'{key}': expected integer, got '{v}'")),
-            None => Ok(None),
-        }
-    }
-    fn get_f32(json: &str, key: &str) -> Result<Option<f32>, String> {
-        match get_val(json, key) {
-            Some(v) => v.parse().map(Some).map_err(|_| format!("'{key}': expected number, got '{v}'")),
-            None => Ok(None),
-        }
-    }
-
-    let mut c = BrasaConfig::tiny();
-    if let Some(v) = get_usize(json, "d_model")? { c.d_model = v; }
-    if let Some(v) = get_usize(json, "n_layers")? { c.n_layers = v; }
-    if let Some(v) = get_usize(json, "n_heads")? { c.n_heads = v; }
-    if let Some(v) = get_usize(json, "n_kv_heads")? { c.n_kv_heads = v; }
-    if let Some(v) = get_usize(json, "d_ff")? { c.d_ff = v; }
-    if let Some(v) = get_usize(json, "max_seq_len")? { c.max_seq_len = v; }
-    if let Some(v) = get_f32(json, "norm_eps")? { c.norm_eps = v; }
-    if let Some(v) = get_usize(json, "byte_embed_dim")? { c.byte_embed_dim = v; }
-
-    if c.d_model % c.n_heads != 0 {
-        return Err(format!("d_model ({}) not divisible by n_heads ({})", c.d_model, c.n_heads));
-    }
-    if c.n_heads % c.n_kv_heads != 0 {
-        return Err(format!("n_heads ({}) not divisible by n_kv_heads ({})", c.n_heads, c.n_kv_heads));
-    }
-    Ok(c)
-}
 
 // ── Generate ─────────────────────────────────────────────────────────────────
 
@@ -314,7 +272,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
             eprintln!("error: cannot read config '{path}': {e}");
             std::process::exit(1);
         });
-        parse_brasa_json(&text).unwrap_or_else(|e| {
+        BrasaConfig::from_json(&text).unwrap_or_else(|e| {
             eprintln!("error: invalid BRASA config: {e}");
             std::process::exit(1);
         })
@@ -595,20 +553,20 @@ mod tests {
 
     #[test]
     fn json_basic() {
-        let c = parse_brasa_json(r#"{"d_model": 256, "n_layers": 6, "n_heads": 4, "n_kv_heads": 2}"#).unwrap();
+        let c = BrasaConfig::from_json(r#"{"d_model": 256, "n_layers": 6, "n_heads": 4, "n_kv_heads": 2}"#).unwrap();
         assert_eq!(c.d_model, 256);
         assert_eq!(c.n_layers, 6);
     }
 
     #[test]
     fn json_defaults() {
-        let c = parse_brasa_json("{}").unwrap();
+        let c = BrasaConfig::from_json("{}").unwrap();
         assert_eq!(c.d_model, 128);
     }
 
     #[test]
     fn json_bad_divisibility() {
-        assert!(parse_brasa_json(r#"{"d_model": 100, "n_heads": 3}"#).is_err());
+        assert!(BrasaConfig::from_json(r#"{"d_model": 100, "n_heads": 3}"#).is_err());
     }
 }
 

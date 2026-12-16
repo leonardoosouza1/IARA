@@ -1,5 +1,63 @@
 //! BRASA model configuration.
 
+/// Copier: proposes the bytes that followed earlier repeats of the last bytes read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Copier {
+    /// No copier.
+    #[default]
+    Off,
+    /// Candidates from repeats inside the window.
+    On,
+    /// Control: same match lengths, bytes from random earlier positions.
+    Shuffled,
+}
+
+/// Architecture pieces on top of F0. All off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ArchConfig {
+    /// Copy candidates mixed into the output distribution.
+    pub copier: Copier,
+    /// Blocks with a liquid layer NEXT TO the attention (bit `i` = block `i`).
+    pub liquid_parallel: u64,
+    /// Levels above the bytes: 0 = bytes only, 1 = words, 2 = words and phrases.
+    pub coarse: usize,
+    /// Byte blocks before the words.
+    pub in_blocks: usize,
+    /// Byte blocks after the words.
+    pub out_blocks: usize,
+    /// Phrase blocks, in the middle of the word blocks (`coarse = 2`).
+    pub phrase_blocks: usize,
+    /// Positions a byte block attends to (with `coarse > 0`; 0 = all).
+    pub byte_window: usize,
+}
+
+impl ArchConfig {
+    /// Whether any piece is on.
+    pub fn enabled(&self) -> bool { *self != Self::default() }
+
+    /// Level of block `i` of `n` (0 bytes, 1 words, 2 phrases).
+    pub fn level_of(&self, i: usize, n: usize) -> usize {
+        if self.coarse == 0 || i < self.in_blocks || i >= n - self.out_blocks { return 0; }
+        if self.coarse == 1 { return 1; }
+        let words = n - self.in_blocks - self.out_blocks - self.phrase_blocks;
+        let first = self.in_blocks + words / 2;
+        if (first..first + self.phrase_blocks).contains(&i) { 2 } else { 1 }
+    }
+
+    /// Error if the pieces do not fit a model of `n` blocks and windows of `t` bytes.
+    pub fn check(&self, n: usize, t: usize) -> Result<(), String> {
+        if n < 64 && self.liquid_parallel >> n != 0 { return Err(format!("liquid_parallel names a block past {n}")); }
+        if self.coarse == 0 { return Ok(()); }
+        if self.coarse > 2 { return Err("scales must be 1, 2 or 3".into()); }
+        let words = n.saturating_sub(self.in_blocks + self.out_blocks + if self.coarse == 2 { self.phrase_blocks } else { 0 });
+        if self.in_blocks == 0 || self.out_blocks == 0 || words < self.coarse || (self.coarse == 2) != (self.phrase_blocks > 0) {
+            return Err(format!("{n} blocks cannot hold {self:?}"));
+        }
+        if t >= u16::MAX as usize { return Err(format!("windows of {t} bytes are too long for block tables")); }
+        Ok(())
+    }
+}
+
 /// Configuration for a BRASA F0 model.
 ///
 /// All byte-level: vocab is always 256, no tokenizer needed.
@@ -34,6 +92,13 @@ pub struct BrasaConfig {
     /// Start the liquid gates with random input weights (logit standard deviation
     /// about 1) instead of zero: they depend on the input from the first step.
     pub liquid_gate_random: bool,
+    /// Channels of the liquid layers (0 = the parameter count of the attention).
+    pub liquid_channels: usize,
+    /// Shortest and longest time constant of the liquid layers in bytes
+    /// (0 = 1 and `max_seq_len`).
+    pub liquid_tau: (usize, usize),
+    /// Architecture pieces (all off = F0).
+    pub arch: ArchConfig,
 }
 
 impl BrasaConfig {
@@ -57,6 +122,9 @@ impl BrasaConfig {
             liquid_layers: 0,
             liquid_frozen: false,
             liquid_gate_random: false,
+            liquid_channels: 0,
+            liquid_tau: (0, 0),
+            arch: ArchConfig::default(),
         }
     }
 
@@ -75,6 +143,9 @@ impl BrasaConfig {
             liquid_layers: 0,
             liquid_frozen: false,
             liquid_gate_random: false,
+            liquid_channels: 0,
+            liquid_tau: (0, 0),
+            arch: ArchConfig::default(),
         }
     }
 
@@ -93,7 +164,85 @@ impl BrasaConfig {
             liquid_layers: 0,
             liquid_frozen: false,
             liquid_gate_random: false,
+            liquid_channels: 0,
+            liquid_tau: (0, 0),
+            arch: ArchConfig::default(),
         }
+    }
+
+    /// Read a JSON object of the fields above; missing ones keep the values of
+    /// [`tiny`](Self::tiny). Unknown names are errors: a typo must not silently
+    /// turn an arm of an experiment into its control.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        fn get_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+            let needle = format!("\"{key}\"");
+            let pos = json.find(&needle)?;
+            let after = &json[pos + needle.len()..];
+            let colon = after.find(':')?;
+            let value = after[colon + 1..].trim_start();
+            let end = value.find(|c: char| c == ',' || c == '}' || c == ']')
+                .unwrap_or(value.len());
+            Some(value[..end].trim().trim_matches('"'))
+        }
+        fn get_usize(json: &str, key: &str) -> Result<Option<usize>, String> {
+            match get_val(json, key) {
+                Some(v) => v.parse().map(Some).map_err(|_| format!("'{key}': expected integer, got '{v}'")),
+                None => Ok(None),
+            }
+        }
+        fn get_f32(json: &str, key: &str) -> Result<Option<f32>, String> {
+            match get_val(json, key) {
+                Some(v) => v.parse().map(Some).map_err(|_| format!("'{key}': expected number, got '{v}'")),
+                None => Ok(None),
+            }
+        }
+
+        const KNOWN: [&str; 18] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
+            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window"];
+        for (k, part) in json.split('"').enumerate() {
+            let is_key = k % 2 == 1 && json.split('"').nth(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
+            if is_key && !KNOWN.contains(&part) { return Err(format!("unknown field '{part}'")); }
+        }
+        let mut c = BrasaConfig::tiny();
+        if let Some(v) = get_usize(json, "d_model")? { c.d_model = v; }
+        if let Some(v) = get_usize(json, "n_layers")? { c.n_layers = v; }
+        if let Some(v) = get_usize(json, "n_heads")? { c.n_heads = v; }
+        if let Some(v) = get_usize(json, "n_kv_heads")? { c.n_kv_heads = v; }
+        if let Some(v) = get_usize(json, "d_ff")? { c.d_ff = v; }
+        if let Some(v) = get_usize(json, "max_seq_len")? { c.max_seq_len = v; }
+        if let Some(v) = get_f32(json, "norm_eps")? { c.norm_eps = v; }
+        if let Some(v) = get_usize(json, "byte_embed_dim")? { c.byte_embed_dim = v; }
+
+        let a = &mut c.arch;
+        match get_val(json, "copier") {
+            None | Some("off") => {}
+            Some("on") => a.copier = Copier::On,
+            Some("shuffled") => a.copier = Copier::Shuffled,
+            Some(v) => return Err(format!("'copier': expected off, on or shuffled, got '{v}'")),
+        }
+        match get_val(json, "liquid_parallel") {
+            None | Some("none") => {}
+            Some("all") => a.liquid_parallel = (1u64 << c.n_layers) - 1,
+            Some(v) => a.liquid_parallel = v.parse().map_err(|_| format!("'liquid_parallel': expected all, none or a bit mask, got '{v}'"))?,
+        }
+        if let Some(v) = get_usize(json, "liquid_channels")? { c.liquid_channels = v; }
+        if let Some(v) = get_usize(json, "tau_min")? { c.liquid_tau.0 = v; }
+        if let Some(v) = get_usize(json, "tau_max")? { c.liquid_tau.1 = v; }
+        if let Some(v) = get_usize(json, "scales")? { a.coarse = v.checked_sub(1).ok_or("'scales' starts at 1")?; }
+        if a.coarse > 0 { (a.in_blocks, a.out_blocks, a.byte_window) = (2, 2, 256); }
+        if a.coarse > 1 { a.phrase_blocks = 2; }
+        if let Some(v) = get_usize(json, "in_blocks")? { a.in_blocks = v; }
+        if let Some(v) = get_usize(json, "out_blocks")? { a.out_blocks = v; }
+        if let Some(v) = get_usize(json, "phrase_blocks")? { a.phrase_blocks = v; }
+        if let Some(v) = get_usize(json, "byte_window")? { a.byte_window = v; }
+        a.check(c.n_layers, c.max_seq_len)?;
+        if c.d_model % c.n_heads != 0 {
+            return Err(format!("d_model ({}) not divisible by n_heads ({})", c.d_model, c.n_heads));
+        }
+        if c.n_heads % c.n_kv_heads != 0 {
+            return Err(format!("n_heads ({}) not divisible by n_kv_heads ({})", c.n_heads, c.n_kv_heads));
+        }
+        Ok(c)
     }
 
     /// Whether block `i` is a liquid layer.
@@ -111,14 +260,22 @@ impl BrasaConfig {
     /// extra parameter: the three input projections read a constant 1 in place of
     /// input channel 0, so column 0 of `a` is `b`.
     pub fn liquid_dim(&self) -> usize {
+        if self.liquid_channels > 0 { return self.liquid_channels; }
         (self.d_model + self.n_kv_heads * (self.d_model / self.n_heads)) / 2
     }
 
     /// Initial gate logit of liquid channel `s`: time constants from 1 to
     /// `max_seq_len` steps, log-uniform over the channels, `a = 1 - exp(-1 / tau)`.
     pub fn liquid_bias(&self, s: usize) -> f32 {
+        self.liquid_bias_at(s, 1)
+    }
+
+    /// Same where one step covers `bytes` bytes (word and phrase blocks).
+    pub fn liquid_bias_at(&self, s: usize, bytes: usize) -> f32 {
         let last = (self.liquid_dim() - 1).max(1) as f64;
-        let tau = (self.max_seq_len as f64).powf(s as f64 / last);
+        let lo = (self.liquid_tau.0.max(1) as f64 / bytes as f64).max(1.0);
+        let hi = match self.liquid_tau.1 { 0 => self.max_seq_len, h => h } as f64 / bytes as f64;
+        let tau = lo * (hi / lo).max(1.0).powf(s as f64 / last);
         // logit(1 - e^-x) = ln(e^x - 1)
         (1.0 / tau).exp_m1().ln() as f32
     }

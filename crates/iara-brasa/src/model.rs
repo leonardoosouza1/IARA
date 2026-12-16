@@ -453,6 +453,8 @@ pub struct BrasaModel {
     pub head: Linear,
     /// Byte-addressed memories (`None` = plain BRASA).
     pub memory: Option<crate::memory::Memory>,
+    /// Architecture pieces (`None` = plain BRASA).
+    pub arch: Option<crate::arch::Arch>,
     /// Contiguous storage of every parameter (weights, grads, Adam moments).
     pub(crate) arena: crate::batched::ParamArena,
     /// Buffers of the whole-batch step (allocated by `ensure_batch`).
@@ -466,6 +468,8 @@ pub struct BrasaModel {
     pub gemm_plan: crate::gemm_plan::GemmPlan,
     /// Input of the last whole-batch forward (read by its backward).
     pub(crate) last_batch: Option<crate::batched::BatchInput>,
+    /// Whether that forward weighted its samples.
+    pub(crate) last_weighted: bool,
     /// Pre-allocated GPU scratch buffers (lazily initialized).
     scratch: Option<BrasaScratch>,
     /// RoPE cosine cache on GPU: `[max_seq_len, d_head/2]`.
@@ -519,6 +523,7 @@ fn collect_params_mut<'a>(
     final_norm: &'a mut RmsNorm,
     head: &'a mut Linear,
     memory: &'a mut Option<crate::memory::Memory>,
+    arch: &'a mut Option<crate::arch::Arch>,
 ) -> Vec<&'a mut Param> {
     let mut p = Vec::new();
     p.extend(embed.params_mut());
@@ -532,6 +537,7 @@ fn collect_params_mut<'a>(
     p.extend(final_norm.params_mut());
     p.extend(head.params_mut());
     if let Some(m) = memory { p.extend(m.params_mut()); }
+    if let Some(a) = arch { p.extend(a.params_mut()); }
     p
 }
 
@@ -601,18 +607,22 @@ impl BrasaModel {
         );
 
         let mut memory = crate::memory::Memory::new(&config, memory);
+        let mut arch = crate::arch::Arch::new(&config);
+        assert!(memory.is_none() || arch.is_none(), "architecture pieces and byte-addressed memories are separate experiments");
 
         // Contiguous parameter storage, in `params()` order.
         let arena = crate::batched::ParamArena::relocate(collect_params_mut(
-            &mut embed, &mut conv, &mut blocks, &mut final_norm, &mut head, &mut memory,
+            &mut embed, &mut conv, &mut blocks, &mut final_norm, &mut head, &mut memory, &mut arch,
         ));
 
         Self {
             config,
             arena,
             memory,
+            arch,
             batch: None,
             last_batch: None,
+            last_weighted: false,
             precision: Default::default(),
             matrix_cores: std::env::var_os("IARA_NO_MFMA").is_none(),
             gemm_plan: crate::gemm_plan::GemmPlan::built_in(),
@@ -662,6 +672,7 @@ impl BrasaModel {
 
     /// Total number of trainable parameters.
     pub fn n_params(&self) -> usize {
+        if self.arch.is_some() { return self.params().iter().map(|p| p.len()).sum(); }
         self.config.approx_params()
     }
 
@@ -691,6 +702,7 @@ impl BrasaModel {
         p.extend(self.final_norm.params());
         p.extend(self.head.params());
         if let Some(m) = &self.memory { p.extend(m.params()); }
+        if let Some(a) = &self.arch { p.extend(a.params()); }
 
         p
     }
@@ -819,7 +831,7 @@ impl BrasaModel {
 
     /// Collect mutable references to all trainable parameters (for optimizer).
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
-        collect_params_mut(&mut self.embed, &mut self.conv, &mut self.blocks, &mut self.final_norm, &mut self.head, &mut self.memory)
+        collect_params_mut(&mut self.embed, &mut self.conv, &mut self.blocks, &mut self.final_norm, &mut self.head, &mut self.memory, &mut self.arch)
     }
 
     /// Initialize all weights with Kaiming uniform (or ones for norm).
@@ -842,6 +854,11 @@ impl BrasaModel {
             let n: usize = shape.iter().product();
             if let Some(c) = mem_cfg.and_then(|c| crate::memory::Memory::constant_init(&c, &name)) {
                 unsafe { gpu.copy_h2d(&vec![c; n], GpuPtr(p.weight().ptr() as *mut c_void)).expect("init memory parameter"); }
+                continue;
+            }
+
+            if let Some(w) = arch_init.as_ref().and_then(|a| a.init(&name, n, &mut rng)) {
+                unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).expect("init piece"); }
                 continue;
             }
 
@@ -1697,7 +1714,7 @@ impl SimpleRng {
     }
 
     /// Uniform f32 in `[lo, hi)`.
-    fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+    pub(crate) fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
         let u = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
         lo + u * (hi - lo)
     }
