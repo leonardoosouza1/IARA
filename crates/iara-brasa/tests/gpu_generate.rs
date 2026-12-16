@@ -46,3 +46,13 @@ fn logits_match_without_the_batched_forward() {
     let max = cfg.max_seq_len;
     check(cfg, &[max, 1, 29, 100]);
 }
+
+#[test]
+#[should_panic(expected = "logits_row needs F32 buffers")]
+fn sixteen_bit_logits_are_refused() {
+    let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
+    let mut m = BrasaModel::new(BrasaConfig::tiny());
+    m.precision = iara_brasa::precision::Precision::Fp16;
+    m.ensure_batch(1, 32, 1, &mut gpu);
+    m.logits_row(0, &mut [0.0; 256], &mut gpu);
+}

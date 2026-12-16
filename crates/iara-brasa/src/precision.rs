@@ -31,6 +31,14 @@ impl Precision {
         }
     }
 
+    /// Error unless the format is F32: for code that reads F32 buffers.
+    pub fn require_f32(self, what: &str) -> Result<(), String> {
+        match self {
+            Self::F32 => Ok(()),
+            other => Err(format!("{what} needs F32 buffers, the model runs in {}", other.name())),
+        }
+    }
+
     /// Name accepted by [`parse`](Self::parse).
     pub fn name(self) -> &'static str {
         match self {

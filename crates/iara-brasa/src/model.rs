@@ -833,13 +833,19 @@ impl BrasaModel {
 
     /// Load every weight found in a checkpoint. Returns the names of the
     /// tensors that the file does not have.
+    ///
+    /// A file with a tensor this model does not have, or with another type or
+    /// shape, is refused before anything is loaded.
     pub fn load_weights(&mut self, path: &std::path::Path, gpu: &mut GpuContext) -> Result<Vec<String>, String> {
         let ckpt = iara_ckpt::SafetensorsFile::open(path).map_err(|e| format!("cannot open checkpoint: {e}"))?;
-        let mut missing = Vec::new();
-        for p in self.params() {
+        let params = self.params();
+        let model: Vec<(&str, &[usize])> = params.iter().map(|p| (p.name(), p.shape())).collect();
+        let missing = check_checkpoint(&model, &ckpt)?;
+        for p in params {
             let (name, len) = (p.name(), p.len());
-            let Ok(raw) = ckpt.tensor_data(name) else { missing.push(name.to_string()); continue };
+            let Ok(raw) = ckpt.tensor_data(name) else { continue };
             if raw.len() != len * 4 { return Err(format!("{name}: {} bytes in the file, {} expected", raw.len(), len * 4)); }
+            // SAFETY: an F32 tensor of `len` elements, checked above.
             unsafe { gpu.copy_h2d_bytes(raw, GpuPtr(p.weight().ptr() as *mut c_void)).map_err(|e| format!("H2D {name}: {e}"))?; }
         }
         Ok(missing)
@@ -1547,6 +1553,34 @@ impl Drop for BrasaModel {
     }
 }
 
+/// Compare the tensors of a checkpoint with the model's `(name, shape)` list.
+/// Returns the model's tensors that the file lacks; any other difference is an
+/// error.
+fn check_checkpoint(model: &[(&str, &[usize])], ckpt: &iara_ckpt::SafetensorsFile) -> Result<Vec<String>, String> {
+    let mut names = ckpt.tensor_names();
+    names.sort();
+    let unknown: Vec<&String> = names.iter().filter(|n| !model.iter().any(|(m, _)| m == n)).collect();
+    if let Some(first) = unknown.first() {
+        return Err(format!("the checkpoint has {} tensors that this configuration does not have (first: {first})", unknown.len()));
+    }
+    let mut missing = Vec::new();
+    for &(name, shape) in model {
+        let Ok(info) = ckpt.tensor_info(name) else { missing.push(name.to_string()); continue };
+        if info.dtype != iara_ckpt::SfDType::F32 {
+            return Err(format!("{name}: type {} in the checkpoint, F32 expected", info.dtype.as_str()));
+        }
+        // The byte projection is stored as [raw_dim, d_model] (the order its
+        // kernel reads), but most checkpoints label it [d_model, raw_dim], as
+        // the parameter does. Same bytes under both labels: accept both, for
+        // this tensor only.
+        let relabelled = name == "brasa.embed_proj.weight" && info.shape.iter().rev().eq(shape);
+        if info.shape != shape && !relabelled {
+            return Err(format!("{name}: shape {:?} in the checkpoint, {shape:?} expected", info.shape));
+        }
+    }
+    Ok(missing)
+}
+
 // ── Simple RNG (xoshiro256++) ───────────────────────────────────────
 
 /// Minimal xoshiro256++ RNG for weight initialization.
@@ -1602,6 +1636,49 @@ impl SimpleRng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `check_checkpoint` on a file with the given `(name, dtype, shape)` list.
+    fn check(test: &str, tensors: &[(&str, &str, &[usize])]) -> Result<Vec<String>, String> {
+        let mut at = 0;
+        let entries: Vec<String> = tensors.iter().map(|(name, dtype, shape)| {
+            let start = at;
+            at += shape.iter().product::<usize>() * if *dtype == "F32" { 4 } else { 2 };
+            format!("\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":{shape:?},\"data_offsets\":[{start},{at}]}}")
+        }).collect();
+        let header = format!("{{{}}}", entries.join(","));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.resize(file.len() + at, 0);
+        let path = std::env::temp_dir().join(format!("brasa-{test}-{}.safetensors", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let ckpt = iara_ckpt::SafetensorsFile::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        let model: [(&str, &[usize]); 2] = [("brasa.embed_proj.weight", &[16, 12]), ("brasa.layer.0.w", &[4, 6])];
+        check_checkpoint(&model, &ckpt.unwrap())
+    }
+
+    const PROJ: (&str, &str, &[usize]) = ("brasa.embed_proj.weight", "F32", &[16, 12]);
+    const LAYER: (&str, &str, &[usize]) = ("brasa.layer.0.w", "F32", &[4, 6]);
+
+    #[test]
+    fn checkpoint_with_unknown_tensors_is_refused() {
+        assert_eq!(check("same", &[PROJ, LAYER]), Ok(vec![]));
+        assert_eq!(check("missing", &[PROJ]), Ok(vec!["brasa.layer.0.w".to_string()]));
+        let e = check("extra", &[PROJ, LAYER, ("brasa.mem.b", "F32", &[2]), ("brasa.mem.a", "F32", &[2])]).unwrap_err();
+        assert!(e.contains("2 tensors") && e.contains("first: brasa.mem.a"), "{e}");
+    }
+
+    #[test]
+    fn checkpoint_type_and_shape_are_checked() {
+        let e = check("dtype", &[PROJ, ("brasa.layer.0.w", "F16", &[4, 12])]).unwrap_err();
+        assert!(e.contains("brasa.layer.0.w: type F16"), "{e}");
+        // Same byte count, other shape.
+        let e = check("shape", &[PROJ, ("brasa.layer.0.w", "F32", &[6, 4])]).unwrap_err();
+        assert!(e.contains("brasa.layer.0.w: shape [6, 4]"), "{e}");
+        // The byte projection is known under both labels, and no other.
+        assert_eq!(check("label", &[("brasa.embed_proj.weight", "F32", &[12, 16]), LAYER]), Ok(vec![]));
+        assert!(check("proj", &[("brasa.embed_proj.weight", "F32", &[8, 24]), LAYER]).is_err());
+    }
 
     #[test]
     fn tiny_model_creation() {

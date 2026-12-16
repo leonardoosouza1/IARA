@@ -72,24 +72,43 @@ impl Generator {
     }
 }
 
+/// Error unless `temperature` is zero or a positive number.
+pub fn check_temperature(temperature: f64) -> Result<(), String> {
+    if temperature.is_finite() && temperature >= 0.0 {
+        Ok(())
+    } else {
+        Err(format!("temperature must be zero or a positive number, got {temperature}"))
+    }
+}
+
 /// One byte drawn from `softmax(logits / temperature)`; the most likely byte
-/// when `temperature` is not positive.
-pub fn draw(logits: &[f32], temperature: f64, rng: &mut SimpleRng) -> u8 {
+/// when `temperature` is zero.
+///
+/// Logits without a distribution (a NaN, an infinity, all `-inf`) and invalid
+/// temperatures are errors. Single `-inf` logits are bytes of probability zero.
+pub fn draw(logits: &[f32], temperature: f64, rng: &mut SimpleRng) -> Result<u8, String> {
+    check_temperature(temperature)?;
+    if let Some(i) = logits.iter().position(|x| x.is_nan() || *x == f32::INFINITY) {
+        return Err(format!("the model returned {} as the logit of byte {i}", logits[i]));
+    }
     let (top, max) = logits.iter().copied().enumerate()
         .fold((0, f32::NEG_INFINITY), |best, (i, x)| if x > best.1 { (i, x) } else { best });
-    if temperature <= 0.0 {
-        return top as u8;
+    if max == f32::NEG_INFINITY {
+        return Err("the model gave no byte a finite logit".into());
+    }
+    if temperature == 0.0 {
+        return Ok(top as u8);
     }
     let weight = |x: f32| ((x - max) as f64 / temperature).exp();
     let mut u = rng.next_f64() * logits.iter().map(|&x| weight(x)).sum::<f64>();
     for (byte, &x) in logits.iter().enumerate() {
         u -= weight(x);
         if u < 0.0 {
-            return byte as u8;
+            return Ok(byte as u8);
         }
     }
     // Rounding left a sliver of `u`.
-    top as u8
+    Ok(top as u8)
 }
 
 #[cfg(test)]
@@ -127,7 +146,7 @@ mod tests {
             let mut rng = SimpleRng::new(7);
             let mut count = [0usize; 256];
             for _ in 0..n {
-                count[draw(&logits, temperature, &mut rng) as usize] += 1;
+                count[draw(&logits, temperature, &mut rng).unwrap() as usize] += 1;
             }
             for (byte, (&c, q)) in count.iter().zip(&p).enumerate() {
                 let want = q.powf(1.0 / temperature) / z;
@@ -139,11 +158,37 @@ mod tests {
     }
 
     #[test]
+    fn broken_logits_and_temperatures_are_errors() {
+        let mut rng = SimpleRng::new(1);
+        for t in [0.0, 0.8] {
+            assert!(draw(&[f32::NAN; 256], t, &mut rng).unwrap_err().contains("NaN"));
+            assert!(draw(&[f32::NEG_INFINITY; 256], t, &mut rng).is_err());
+            let mut one = [0.0f32; 256];
+            one[65] = f32::NAN;
+            assert!(draw(&one, t, &mut rng).unwrap_err().contains("byte 65"));
+            one[65] = f32::INFINITY;
+            assert!(draw(&one, t, &mut rng).is_err());
+        }
+        for t in [f64::NAN, f64::INFINITY, -0.5] {
+            assert!(draw(&[0.0; 256], t, &mut rng).unwrap_err().contains("temperature"));
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_logits_are_refused() {
+        use crate::precision::Precision;
+        assert!(Precision::F32.require_f32("logits_row").is_ok());
+        for p in [Precision::Fp16, Precision::Bf16] {
+            assert!(p.require_f32("logits_row").unwrap_err().contains(p.name()));
+        }
+    }
+
+    #[test]
     fn zero_temperature_is_greedy_and_seeds_repeat() {
         let mut logits = vec![0.0f32; 256];
         logits[200] = 1.0;
-        assert_eq!(draw(&logits, 0.0, &mut SimpleRng::new(3)), 200);
-        let text = |seed| { let mut r = SimpleRng::new(seed); (0..64).map(|_| draw(&logits, 0.8, &mut r)).collect::<Vec<_>>() };
+        assert_eq!(draw(&logits, 0.0, &mut SimpleRng::new(3)), Ok(200));
+        let text = |seed| { let mut r = SimpleRng::new(seed); (0..64).map(|_| draw(&logits, 0.8, &mut r).unwrap()).collect::<Vec<_>>() };
         assert_eq!(text(5), text(5));
         assert_ne!(text(5), text(6));
     }

@@ -896,7 +896,12 @@ impl BrasaModel {
     }
 
     /// Logits `[256]` of row `n = b * T + t` of the last forward (one D2H).
+    ///
+    /// # Panics
+    ///
+    /// In the 16-bit modes: their logits are not stored in F32.
     pub fn logits_row(&self, n: usize, out: &mut [f32], gpu: &mut GpuContext) {
+        self.bs().prec.require_f32("logits_row").unwrap_or_else(|e| panic!("{e}"));
         let v = BrasaConfig::VOCAB_SIZE;
         unsafe { gpu.copy_d2h(off(tp(&self.bs().logits), n * v), &mut out[..v]).expect("D2H logits row"); }
     }
