@@ -534,7 +534,7 @@ USAGE:
 
 OPTIONS:
     --help              Show this help message
-    --preset <NAME>     Use preset config: tiny (2 M parameters), medium (9.4 M), small (57 M)
+    --preset <NAME>     Use preset config: tiny (1.4 M parameters), medium (9.4 M), small (53 M)
     --config <PATH>     Path to a JSON config file (overrides --preset)
     --data <PATH>       Path to raw byte training data (text file)
     --output <DIR>      Where checkpoints go. Needed, unless --resume names the folder or --no-save is given
@@ -566,7 +566,6 @@ OPTIONS:
                             loss scaling; bf16 is for CDNA3 (slow on RDNA2)
     --no-recorded-step      launch every kernel on every step (default: record the step once,
                             replay it with one call; same results)
-
 
 EXPERIMENTAL, all off by default. Research arms and their controls: they can change or
 go away, and most do not work with --resume. The model shape of --config can also name
@@ -1078,8 +1077,9 @@ fn parse_version(args: &[String]) -> Cli {
     Cli::Version
 }
 
+/// `iara brasa --help` is the help of the group, `iara brasa train --help` that of `train`.
 fn parse_brasa(args: &[String]) -> Cli {
-    if args.is_empty() || has_help(args) {
+    if args.is_empty() || has_help(&args[..1]) {
         if args.is_empty() {
             eprintln!("error: brasa requires a subcommand (train, generate, bench, info, probe, memory-eval)");
             eprintln!();
@@ -1688,4 +1688,21 @@ fn parse_brasa_info(args: &[String]) -> Cli {
     }
 
     Cli::Brasa(BrasaArgs::Info(BrasaInfoArgs { preset, config }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experimental_options_are_labelled_and_off() {
+        let at = |t: &str| BRASA_TRAIN_HELP.find(t).unwrap_or_else(|| panic!("{t} is not in the help"));
+        let from = at("EXPERIMENTAL");
+        for o in ["--stress-mode", "--garimpo ", "--liquid-layers", "--twins", "--memory-keys", "--count-memory", "--fit-mixer"] {
+            assert!(at(o) > from, "{o}");
+        }
+        for o in ["--output", "--resume", "--precision", "--no-save", "--gemm-plan"] { assert!(at(o) < from, "{o}"); }
+        let a = BrasaTrainArgs::default();
+        assert!(a.twins.is_none() && a.memory_keys.is_none() && a.stress_mode.is_none() && a.garimpo.is_none() && a.liquid_layers == 0 && !a.count_memory);
+    }
 }
