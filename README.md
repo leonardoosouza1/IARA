@@ -181,7 +181,7 @@ Other AMD cards have not been tried.
 - [ ] Serve many users at once, and close the gap to llama.cpp and vLLM
 - [ ] BRASA V2
 
-More: [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
+More: [changelog](CHANGELOG.md) · [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
 
 ## License
 
