@@ -16,6 +16,16 @@ Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **`iara serve` listens on this machine only** unless `--host` says otherwise.
 - `iara bench` writes its results to a file only with `--save <DIR>`.
 
+### BRASA starts to answer
+
+A copy of the 177 M V2 was taught with short lessons in Brazilian Portuguese. One run.
+
+- Taught facts asked in new words: 0.1 % to 66.2 %. Questions about a passage: 0 % to 93.3 %.
+- It now ends its answers by itself. Before, it repeated a sentence until it was cut off.
+- Everyday conversation is still poor. With an unrelated passage, an earlier version invented an answer 42 % of the time.
+- New example program `ask` gives a model an exam or a list of questions.
+- Details: [docs/BRASA-LEARNING-TO-ANSWER.md](docs/BRASA-LEARNING-TO-ANSWER.md).
+
 ### BRASA V2, results
 
 9.4 M parameters, 953 MB of Portuguese text. Error in bits per byte on unseen text, lower is better.
@@ -57,9 +67,11 @@ Window of 4,096 + liquid layer, 177 M parameters, on the same text as the first 
 | 1.57 GB | 1.257 | 1.168 |
 | 1.79 GB (first model paused) | 1.242 | |
 | 4.72 GB | | 1.081 |
+| 5.51 GB | | 1.071 |
 
 ## 2026-12-17
 
+- BRASA V2 received its first lessons and exams (see above).
 - Documentation: new README with the models that run, speeds against llama.cpp, vLLM and PyTorch, and current limits.
 - This changelog.
 - A 171 M BRASA V2 (window of 4,096 + liquid layer) started training on the MI300X. The first 171 M model stays paused at 9 % of its planned run.
