@@ -2,78 +2,187 @@
 
 **Independent Acceleration — Rust Architected.**
 
-A native Rust + HIP engine for GPU training and inference. Built from scratch for AMD GPUs. No PyTorch. No CUDA. No wrappers.
+IARA trains and runs language models on AMD GPUs. It is written in Rust with hand-written HIP kernels:
+no PyTorch, no Python, and `libc` as the only external crate. The same source runs on a consumer Radeon and on a datacenter Instinct MI300X.
 
 > 🇧🇷 Named after [Iara](https://en.wikipedia.org/wiki/Iara), the enchanting siren of Brazilian mythology.
 
-## What is IARA?
+**In short** (measured 2026-12-16, conditions below)
 
-IARA is a GPU compute engine written entirely in Rust with hand-written HIP kernels. It targets AMD GPUs natively — from consumer cards (RDNA2+) to datacenter accelerators (MI300X, 192 GB HBM3).
+- **One user on a Radeon RX 6750 XT:** 1.51x the speed of llama.cpp on the same Qwen3-4B file (137.7 against 91.3 tokens/s).
+- **Training on an MI300X:** 12 to 19 % faster than PyTorch on our byte-level model at batch 64 and above; a tie at batch 8.
+- **Many users on an MI300X:** IARA loses clearly to llama.cpp and vLLM. This is the main thing to fix.
 
-There is no Rust-based training engine for AMD GPUs. IARA fills that gap.
+## What runs today
 
-### Goals
+| Model | Run | Train | Status |
+|---|---|---|---|
+| Qwen3-4B, GGUF Q4_K_M | yes | no | checked against llama.cpp and an exact forward pass |
+| Qwen2.5-0.5B and 1.5B, Hugging Face (bf16, q8_0, q4_0) | yes | fine-tuning: LoRA or all weights | checked; gradients compared with an independent 64-bit model |
+| Qwen2.5-7B-Instruct, GGUF Q4_K_M | yes, on the MI300X | LoRA tried on the MI300X, correctness there not checked | speed measured on a work branch; answers not reviewed |
+| Llama 3 / 3.1 8B, GGUF | should load | no | only the file layout is tested; no real file tried |
+| **BRASA** 9.4 M, 118 M, 171 M (our own byte-level model) | yes | **from scratch** | see [below](#brasa-our-own-model) |
 
-- **Train and serve transformer models** on AMD hardware with native performance
-- **bf16 mixed precision** leveraging AMD's matrix cores (1300+ TFLOPS on MI300X)
-- **Clean, modular architecture** — each crate does one thing well
-- **Zero Python dependency** — pure Rust from data loading to gradient update
-- **Portable** — same codebase compiles for RDNA2 (gfx1030) and CDNA3 (gfx942)
+Not supported: Mistral, Gemma, Llama 2, mixture-of-experts, several GPUs.
+Accepted GGUF types: Q4_K, Q6_K, Q4_0, Q8_0, F16, BF16, F32. Details in [docs/INFERENCE.md](docs/INFERENCE.md).
 
-## Architecture
+## How far it has come
 
+| What | First version | Now | Gain | Where |
+|---|---|---|---|---|
+| Training, 9.4 M, RX 6750 XT, batch 8 (bytes/s) | 1,632 | 163,200 | 100x | `main` |
+| Training, 9.4 M, MI300X, batch 64 (bytes/s) | 1,056,000 | 2,490,000 | 2.4x | work branch |
+| BRASA 171 M writing text, RX 6750 XT (bytes/s) | 39 | 385 | 10x | work branch |
+
+*Work branch* means measured, but not merged: a clone of `main` does not have that speed yet.
+
+- **100x in training** came from sending the whole batch to each kernel, fusing kernels and using 16-bit products.
+- **2.4x on the MI300X** came mostly from moving attention to the card's matrix cores.
+- **10x in writing** came from caching: each new byte used to recompute the whole window. The 500-byte text is the same, byte for byte.
+
+## Performance against other engines
+
+### One user, consumer card
+
+Qwen3-4B Q4_K_M, same file, RX 6750 XT, five alternating rounds. llama.cpp build 8746 at the best options we found.
+
+| Tokens/s | IARA | llama.cpp | Ratio |
+|---|---|---|---|
+| Generate 100 tokens | **137.7** | 91.3 | 1.51x |
+| Read 512 tokens | **1,975** | 1,497 | 1.32x |
+| Read 2,048 tokens | **1,613** | 1,455 | 1.11x |
+
+Smaller models on the same card, generating 100 tokens (earlier kernels, no comparison made):
+
+| Tokens/s | bf16 | q8_0 | q4_0 |
+|---|---|---|---|
+| Qwen2.5-0.5B | 292 | 567 | 775 |
+| Qwen2.5-1.5B | 111 | 222 | 356 |
+
+### Many users, MI300X
+
+Output tokens per second for all users together: 512 tokens read and 128 written per user, 4-bit weights.
+
+| Model | Engine | 1 user | 8 | 32 | 128 |
+|---|---|---|---|---|---|
+| Qwen3-4B | IARA (work branch) | 167 | 281 | 457 | 481 |
+| | llama.cpp | **249** | 744 | 1,550 | 1,716 |
+| | vLLM | 158 | **1,115** | **3,189** | **6,100** |
+| Qwen2.5-7B | IARA (work branch) | 163 | 277 | 437 | 440 |
+| | llama.cpp | **226** | **685** | 1,330 | 1,439 |
+| | vLLM | 90 | 662 | **2,067** | **4,424** |
+
+- IARA is behind llama.cpp in every case here, and vLLM is about 10 to 13 times faster at 128 users.
+- IARA and llama.cpp were measured inside the process. vLLM answered over local HTTP and used another 4-bit format (AWQ).
+- All requests started together. Text quality was not compared.
+- The server in `main` answers **one request at a time**. A server for many users is on a work branch.
+
+### Training, MI300X
+
+BRASA with the same weights, data and bf16 format. Million bytes of text per second, higher is better.
+
+| Model | Batch | IARA (work branch) | Best PyTorch | Difference |
+|---|---|---|---|---|
+| 9.4 M | 8 | 1.272 | 1.286 | tie |
+| 9.4 M | 64 | **2.490** | 2.097 | +19 % |
+| 9.4 M | 256 | **2.568** | 2.257 | +14 % |
+| 118 M | 8 | 0.293 | 0.291 | tie |
+| 118 M | 64 | **0.393** | 0.350 | +12 % |
+| 118 M | 128 | **0.404** | 0.347 | +16 % |
+
+- PyTorch is the better of 2.10 and 2.15, with `torch.compile` and the best of about 15 settings.
+- Both engines start from the same loss (5.985 for 9.4 M in bf16) and stay within 0.0013 over 200 steps (checked with an earlier IARA build).
+- IARA was written and tuned for this model; PyTorch is a general framework. Some rows are single runs.
+- IARA used more card memory (10.4 against 8.2 GB for 9.4 M at batch 64) and less CPU (4 % of a core against 199 %).
+
+## BRASA, our own model
+
+BRASA (**B**yte-**R**aw **A**daptive **S**equence **A**rchitecture) reads and writes raw bytes. It has no tokenizer:
+its vocabulary is the 256 byte values. We train it from scratch on Portuguese text.
+
+Error on text it never saw, in bits per byte. Lower is better; `bzip2 -9` gets 2.40.
+
+| Parameters | Text read | Card | Error |
+|---|---|---|---|
+| 9.4 M | 52 MB | RX 6750 XT | 1.890 |
+| 9.4 M | 953 MB | MI300X | 1.532 |
+| 118 M | 953 MB | MI300X | 1.443 |
+| 171 M | 1.8 GB, paused at 9 % of the planned run | MI300X | **1.394** |
+
+These are single runs. Learning rate and batch differ between rows, and 10 % of the 171 M model's text is repeated passages.
+BRASA writes real words and mostly correct grammar,
+but its facts are often wrong and the text loses the thread. It is a research model, not an assistant.
+
+**V2, in progress.** We are testing a longer window, a liquid layer beside the attention, a copier, two reading scales,
+adaptive boundaries and a memory in GPU RAM. Each piece is compared with a tuned baseline. Results come here after three seeds.
+
+## Use it
+
+Needs Linux, an AMD GPU, Rust 1.85+ and ROCm with hipcc and hipBLAS (used here: 7.2.1 and 7.2.4).
+
+```bash
+cargo build --release                          # Radeon (default target: gfx1030)
+IARA_GPU_ARCH=gfx942 cargo build --release     # Instinct MI300X
+
+# RX 6700 / 6750 XT only: these cards run as gfx1030
+export HSA_OVERRIDE_GFX_VERSION=10.3.0
+# MI300X: much faster matrix products
+export ROCBLAS_USE_HIPBLASLT=1
 ```
-iara/
-├── crates/
-│   ├── iara-hip/        # HIP FFI: device management, memory, kernel launch
-│   ├── iara-kernels/    # Hand-written HIP kernels (GEMM, attention, norms, adam)
-│   ├── iara-tensor/     # GPU tensors (bf16/f32), basic operations
-│   ├── iara-nn/         # Layers: Linear, LayerNorm, Attention, MoE, Embedding
-│   ├── iara-optim/      # AdamW, gradient clipping, mixed precision scaler
-│   ├── iara-data/       # Data loading, tokenization, batching to VRAM
-│   ├── iara-ckpt/       # Checkpoint I/O (safetensors compatible)
-│   ├── iara-train/      # Training loop, gradient accumulation, warmup, logging
-│   ├── iara-serve/      # HTTP inference server
-│   └── iara-cli/        # `iara train`, `iara serve`, `iara bench`
-└── kernels/             # HIP kernel source files (.hip)
+
+```bash
+# Serve a model with an OpenAI-style API
+./target/release/iara serve Qwen3-4B-Q4_K_M.gguf --port 8080 --context 4096
+
+# Measure its speed
+./target/release/iara bench Qwen3-4B-Q4_K_M.gguf --seq-len 512 --n-tokens 100
+
+# Train BRASA from scratch on any text file (use --precision bf16 on the MI300X)
+./target/release/iara brasa train --preset medium --data text.txt --val-data heldout.txt \
+  --batch-size 8 --precision fp16 --lr 4.8e-3 --epochs 1 --ckpt-every 1000 --output out
+
+# Write with it (checkpoints are saved every --ckpt-every steps; without it nothing is saved)
+./target/release/iara brasa generate --preset medium --checkpoint out/brasa-step-1000.safetensors \
+  --prompt "A cidade de São Paulo" --max-bytes 300 --temperature 0.7
+
+# Fine-tune Qwen2.5 (all options: iara finetune --help)
+./target/release/iara finetune train --model Qwen2.5-0.5B --data pairs.jsonl --output adapter
 ```
+
+The server has no login and no encryption. Keep its port behind a firewall.
 
 ## Hardware
 
-| Target | GPU | Wave size | Status |
-|--------|-----|-----------|--------|
-| gfx1030 | RX 6750 XT (12 GB GDDR6) | wave32 | Development |
-| gfx942 | MI300X (192 GB HBM3) | wave64 | Primary target |
+| GPU | Target | Memory | Training format | Used for |
+|---|---|---|---|---|
+| Radeon RX 6750 XT | gfx1031, runs as gfx1030 | 12 GB | fp16 | development, one-user inference |
+| Instinct MI300X | gfx942 | 192 GB | bf16 | large training runs, many-user tests |
 
-The build system auto-detects the target via `IARA_GPU_ARCH` and sets wave size, compiler flags, and kernel compilation accordingly.
+Other AMD cards have not been tried.
 
-## Building
+## Code
 
-```bash
-# For local AMD GPU (default: gfx1030)
-cargo build --release
+| Crate | Job |
+|---|---|
+| `iara-hip`, `iara-kernels`, `iara-tensor` | GPU access, HIP kernels, tensors |
+| `iara-nn`, `iara-optim`, `iara-train` | layers, AdamW, training loop |
+| `iara-data`, `iara-ckpt` | text, tokenizer, safetensors files |
+| `iara-serve` | GGUF and Hugging Face inference, HTTP server |
+| `iara-finetune` | LoRA and full fine-tuning of Qwen2.5 |
+| `iara-brasa` | the byte-level model |
+| `iara-cli` | the `iara` command |
 
-# For MI300X
-IARA_GPU_ARCH=gfx942 cargo build --release
-```
+## Next
 
-### Requirements
+- [x] Training from scratch in fp16 and bf16, with checkpoints
+- [x] 4-bit inference ahead of llama.cpp for one user on the RX 6750 XT
+- [x] Fine-tuning of Qwen2.5
+- [ ] Merge the faster MI300X training and the cached BRASA generation
+- [ ] Serve many users at once, and close the gap to llama.cpp and vLLM
+- [ ] BRASA V2
 
-- Rust 1.85+ (edition 2024)
-- ROCm 6.x+ (hipcc, hipBLAS)
-- AMD GPU with ROCm support
-
-## Roadmap
-
-- [x] Portable build system (gfx1030 ↔ gfx942, wave32 ↔ wave64)
-- [ ] v0.1 — bf16 training loop, hipBLAS GEMM, transformer forward+backward, checkpoint
-- [ ] v0.2 — FlashAttention in HIP, Mixture of Experts (MoE)
-- [ ] v0.3 — Inference server, multi-GPU (RCCL)
-
-## Contributing
-
-Contributions are welcome. Each crate is independent — you can work on `iara-kernels` without touching `iara-nn`.
+More: [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE).
+MIT or [Apache 2.0](LICENSE-APACHE), at your choice.

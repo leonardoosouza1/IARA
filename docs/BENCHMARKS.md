@@ -35,7 +35,7 @@ BRASA, a byte-level transformer. Bytes of text per second.
 | MI300X | same code | 8 | bf16 | 189,800 (278,600 with hipBLASLt) |
 | MI300X | same code | 64 | bf16 | 1,056,000 |
 | MI300X | same code | 256 | bf16 | 1,176,000 (hipBLASLt) |
-| MI300X | attention on the matrix cores | 64 | bf16 | 2,220,000 (reported, *checks pending*) |
+| MI300X | attention on the matrix cores (work branch) | 64 | bf16 | 2,490,000 |
 
 Why each step helped:
 
@@ -54,7 +54,7 @@ Why each step helped:
 | Card | Batch | Format | Bytes/s |
 |---|---|---|---|
 | MI300X | 64 | bf16 | 149,100 |
-| MI300X, attention on the matrix cores | 64 | bf16 | 164,000 (reported, *checks pending*) |
+| MI300X, attention on the matrix cores (work branch) | 64 | bf16 | 393,000 |
 
 ## What the model learns
 
@@ -106,7 +106,12 @@ the second held-out file, and the version with the dictionary.
 
 ### Larger model
 
-*Pending.* A model of about 118 M parameters on roughly 10 GB of text.
+First held-out file, one run each. 10 % of the 171 M model's text is repeated passages.
+
+| Parameters | Text read | Held-out bpb |
+|---|---|---|
+| 118 M | 953 MB | 1.443 |
+| 171 M | 1.8 GB (paused at step 27,250 of 304,493) | 1.394 |
 
 ## Inference
 
@@ -119,8 +124,8 @@ flash attention on. Conditions in [INFERENCE.md](INFERENCE.md).
 | Read 512 tokens | 1,497 | **1,975** | 1.32x |
 | Read 2,048 tokens | 1,455 | **1,613** | 1.11x |
 
-One model and one card. MI300X speeds are *pending*; its output matches the RX 6750 XT on the
-seven reference prompts (reported).
+On the MI300X, IARA is slower than llama.cpp with the same file, and far slower than vLLM with many users. The
+tables for serving and for training against PyTorch are in the [README](../README.md#performance-against-other-engines).
 
 ## Mistakes worth knowing
 
