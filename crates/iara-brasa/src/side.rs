@@ -77,7 +77,7 @@ impl Layout {
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
-fn closes_word(b: u8) -> bool {
+pub(crate) fn closes_word(b: u8) -> bool {
     b.is_ascii_whitespace() || b.is_ascii_punctuation()
 }
 
@@ -110,6 +110,33 @@ pub fn count_blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>) -> usize 
     words
 }
 
+/// Blocks of the bytes read so far; [`blocks`] holds the rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// Words and phrases closed.
+    pub words: usize,
+    pub phrases: usize,
+    /// Bytes of the open word, words of the open phrase.
+    pub open: usize,
+    pub in_phrase: usize,
+    /// The open phrase has met its full stop.
+    stop: bool,
+}
+
+impl Reading {
+    /// Read byte `b` at position `t`; `may_close`: the rule lets a word end here.
+    /// Returns whether a word and whether a phrase closed with it.
+    pub fn read(&mut self, t: usize, b: u8, may_close: bool, cut: Cut, with_phrases: bool) -> (bool, bool) {
+        self.open += 1;
+        self.stop = closes_phrase(b) || self.stop && cut != Cut::Fixed;
+        if !(may_close || self.open >= WORD_MAX) || self.words >= (t + 1) / RATIO[1] { return (false, false); }
+        (self.words, self.open, self.in_phrase) = (self.words + 1, 0, self.in_phrase + 1);
+        let phrase = with_phrases && (self.stop || self.in_phrase >= PHRASE_MAX) && self.phrases < (t + 1) / RATIO[2];
+        if phrase { (self.phrases, self.in_phrase, self.stop) = (self.phrases + 1, 0, false); }
+        (true, phrase)
+    }
+}
+
 /// Word and phrase boundaries of one window.
 ///
 /// A word closes at a space, punctuation or line break, and after
@@ -130,31 +157,21 @@ fn blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>, lay: &Layout, rec: 
         rec[c1..e1].fill(0);
         rec[e1..e1 + level_rows(t_len, 2)].fill(NO_BLOCK);
     }
-    let (mut words, mut open, mut done, mut in_phrase) = (0usize, 0usize, 0usize, 0usize);
+    let mut at = Reading::default();
     let mut closer = closer(cut, table);
-    let mut stop = false;
     for (t, &b) in x.iter().enumerate() {
-        open += 1;
-        stop = closes_phrase(b) || stop && cut != Cut::Fixed;
-        if (closer(x, t) || open >= WORD_MAX) && words < (t + 1) / RATIO[1] {
-            rec[e0 + words] = t as u16;
-            open = 0;
-            in_phrase += 1;
+        let (word, phrase) = at.read(t, b, closer(x, t), cut, phrases.is_some());
+        if word {
+            rec[e0 + at.words - 1] = t as u16;
             if let Some((c1, e1)) = phrases {
-                if (stop || in_phrase >= PHRASE_MAX) && done < (t + 1) / RATIO[2] {
-                    rec[e1 + done] = words as u16;
-                    done += 1;
-                    in_phrase = 0;
-                    stop = false;
-                }
-                rec[c1 + words] = done as u16;
+                if phrase { rec[e1 + at.phrases - 1] = (at.words - 1) as u16; }
+                rec[c1 + at.words - 1] = at.phrases as u16;
             }
-            words += 1;
         }
-        rec[c0 + t] = words as u16;
+        rec[c0 + t] = at.words as u16;
     }
     // Rows past the last word are never read; keep them consistent.
-    if let Some((c1, e1)) = phrases { rec[c1 + words..e1].fill(done as u16); }
+    if let Some((c1, e1)) = phrases { rec[c1 + at.words..e1].fill(at.phrases as u16); }
 }
 
 /// Reusable tables of the match finder.
@@ -179,44 +196,52 @@ impl Finder {
     /// earlier positions drawn at random.
     fn candidates(&mut self, x: &[u8], shuffled: bool, out: &mut [u16]) {
         out.fill(0);
-        self.head.fill(0);
+        self.restart();
+        for e in 1..=x.len() { self.advance(x, e, shuffled, &mut out[(e - 1) * CANDIDATES..e * CANDIDATES]); }
+    }
+
+    /// Forget the window.
+    pub(crate) fn restart(&mut self) { self.head.fill(0); }
+
+    /// Read byte `e - 1` of `x` (`e` = 1, 2, ... after [`restart`](Self::restart)) and
+    /// write the candidates of that position over the zeros in `out`.
+    pub(crate) fn advance(&mut self, x: &[u8], e: usize, shuffled: bool, out: &mut [u16]) {
+        if e < MIN_MATCH { return; }
         let word = |e: usize| u64::from_le_bytes(x[e - 8..e].try_into().unwrap());
         // `e` = number of bytes read; a match ends at `q < e`.
-        for e in MIN_MATCH..=x.len() {
-            let gram = word(e);
-            let h = (gram.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - Self::BITS)) as usize;
-            let mut best = [(0usize, 0usize); CANDIDATES];
-            let mut q = self.head[h] as usize;
-            for _ in 0..MAX_CHAIN {
-                if q == 0 { break; }
-                if word(q) == gram {
-                    let mut len = MIN_MATCH;
-                    while len < MAX_MATCH && q >= len + 8 {
-                        let diff = word(q - len) ^ word(e - len);
-                        len += diff.leading_zeros() as usize / 8;
-                        if diff != 0 { break; }
-                    }
-                    while len < MAX_MATCH && q > len && x[q - len - 1] == x[e - len - 1] { len += 1; }
-                    let mut new = (len.min(MAX_MATCH), q);
-                    for b in &mut best { if new > *b { std::mem::swap(&mut new, b); } }
-                    if best[CANDIDATES - 1].0 == MAX_MATCH { break; }
+        let gram = word(e);
+        let h = (gram.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - Self::BITS)) as usize;
+        let mut best = [(0usize, 0usize); CANDIDATES];
+        let mut q = self.head[h] as usize;
+        for _ in 0..MAX_CHAIN {
+            if q == 0 { break; }
+            if word(q) == gram {
+                let mut len = MIN_MATCH;
+                while len < MAX_MATCH && q >= len + 8 {
+                    let diff = word(q - len) ^ word(e - len);
+                    len += diff.leading_zeros() as usize / 8;
+                    if diff != 0 { break; }
                 }
-                q = self.prev[q - 1] as usize;
+                while len < MAX_MATCH && q > len && x[q - len - 1] == x[e - len - 1] { len += 1; }
+                let mut new = (len.min(MAX_MATCH), q);
+                for b in &mut best { if new > *b { std::mem::swap(&mut new, b); } }
+                if best[CANDIDATES - 1].0 == MAX_MATCH { break; }
             }
-            for (c, (o, (len, q))) in out[(e - 1) * CANDIDATES..].iter_mut().zip(best).enumerate() {
-                if len == 0 { break; }
-                // x[q] follows the match; q < e, so it has been read.
-                let at = if shuffled {
-                    // Drawn from the bytes just read and the position: nothing after `e`.
-                    let mut r = (gram ^ ((e * CANDIDATES + c) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-                    r ^= r >> 32;
-                    (r.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) as usize % e
-                } else { q };
-                *o = x[at] as u16 | (len as u16) << 8;
-            }
-            self.prev[e - 1] = self.head[h];
-            self.head[h] = e as u16;
+            q = self.prev[q - 1] as usize;
         }
+        for (c, (o, (len, q))) in out.iter_mut().zip(best).enumerate() {
+            if len == 0 { break; }
+            // x[q] follows the match; q < e, so it has been read.
+            let at = if shuffled {
+                // Drawn from the bytes just read and the position: nothing after `e`.
+                let mut r = (gram ^ ((e * CANDIDATES + c) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+                r ^= r >> 32;
+                (r.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) as usize % e
+            } else { q };
+            *o = x[at] as u16 | (len as u16) << 8;
+        }
+        self.prev[e - 1] = self.head[h];
+        self.head[h] = e as u16;
     }
 }
 
