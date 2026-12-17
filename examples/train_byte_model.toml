@@ -1,4 +1,4 @@
-# Byte-level language model of 27 M parameters, trained from scratch.
+# Byte-level language model of 25.7 M parameters, trained from scratch.
 #
 # Run:    iara train examples/train_byte_model.toml
 # Resume: iara train --resume runs/byte-model
