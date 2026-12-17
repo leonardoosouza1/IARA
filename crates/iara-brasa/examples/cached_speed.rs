@@ -24,6 +24,7 @@ fn top2(x: &[f32]) -> (usize, f32) {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    assert!(a.len() > 3, "usage: cached_speed CONFIG.json WEIGHTS|- TEXT [OFFSET [steps]]");
     let cfg = BrasaConfig::from_json(&std::fs::read_to_string(&a[1]).expect("config")).expect("config");
     let t = cfg.max_seq_len;
     let mut real = vec![0u8; PROMPT + t * 3 / 2 + 8];

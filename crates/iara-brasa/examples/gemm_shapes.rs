@@ -46,6 +46,7 @@ impl Bench {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    assert!(!args.is_empty(), "usage: gemm_shapes model N D FF [PARTS...] | pad N M K PAD...  (several commands: separate them with a comma of its own)");
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
     let alloc = |b: usize| gpu.alloc_bytes(b).expect("alloc");
     let (x, y, w) = (alloc(4 << 30), alloc(4 << 30), alloc(4 << 30));

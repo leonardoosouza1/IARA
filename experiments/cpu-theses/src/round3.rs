@@ -99,7 +99,7 @@ fn stress_job(c: &t2::Corpus, refm: &t2b::RefModel, exp: &'static str, seed: u64
     use t2b::{Arm, Sig};
     let cfg = scfg(seed, exp == "T3");
     let mut res = Vec::new();
-    let mut go = |arm: Arm, res: &mut Vec<SRes>| -> Vec<u16> {
+    let go = |arm: Arm, res: &mut Vec<SRes>| -> Vec<u16> {
         let o = t2b::run(&cfg, c, refm, &arm);
         logln(log, &format!("{} seed={} arm={} final_bpb={:.5} final_bpb_upper={:.5} passes={}", exp, seed, arm.label(), o.final_bpb, o.final_bpb_shift, o.contrib));
         let cnt = o.counts.clone();

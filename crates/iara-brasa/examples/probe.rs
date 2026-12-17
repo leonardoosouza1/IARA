@@ -27,6 +27,7 @@ fn mean(v: &[f64]) -> f64 { v.iter().sum::<f64>() / v.len() as f64 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    assert!(a.len() > 4, "usage: probe CONFIG.json CHECKPOINT score|ladder|val|repeat|context FILE");
     let c = BrasaConfig::from_json(&std::fs::read_to_string(&a[1]).expect("model shape")).expect("model shape");
     let max = c.max_seq_len;
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("GPU");

@@ -5,6 +5,7 @@ use iara_brasa::surprise::SurpriseTable;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    assert!(a.len() > 2, "usage: surprise_table TRAINING_TEXT OUT [MEGABYTES [WINDOW]]");
     let (mb, t) = (a.get(3).map_or(64, |x| x.parse().expect("megabytes")), a.get(4).map_or(4096, |x| x.parse().expect("window")));
     let mut text = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&a[1]).expect("training text"), mb << 20), &mut text).expect("training text");
