@@ -1,4 +1,7 @@
 //! Autoregressive generation: one byte per forward pass, fixed buffers.
+//!
+//! The reference, and the path of the models that `cache.rs` refuses.
+//! `cache::CachedGenerator` does one row of work per byte instead.
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 

@@ -83,33 +83,57 @@ BD_KERNEL void bd_norm(const int* __restrict__ ctl, int level, const float* __re
 
 // ---- y[b] (add ? += : =) W x[b], W [M, K], K a multiple of 4. One wave per row ----
 // The slots share every read of W. GLU: W = [gate | up], y = silu(gate) * up, M outputs.
+//
+// The loads of BD_AHEAD steps are issued before the first is used: with one load in
+// flight per wave a product reads 130 to 230 GB/s on an RX 6750 XT, with eight 280 to
+// 350 (the card gives 420); four and twelve are slower. x in LDS instead of the
+// cache gains nothing, and neither does fetching both rows of a GLU together.
+#define BD_AHEAD 8
+template <int U, int NB>
+BD_INLINE void bd_row_part(const float* __restrict__ w, const float* __restrict__ x, int K, int& k, float (&p)[NB]) {
+    for (; k + (U - 1) * WAVE * 4 < K; k += U * WAVE * 4) {
+        float4 a[U];
+#pragma unroll
+        for (int j = 0; j < U; j++) a[j] = load_float4(w + k + j * WAVE * 4);
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            float4 v[U];
+#pragma unroll
+            for (int j = 0; j < U; j++) v[j] = load_float4(x + (size_t)b * K + k + j * WAVE * 4);
+#pragma unroll
+            for (int j = 0; j < U; j++) p[b] += bd_dot4(a[j], v[j]);
+        }
+    }
+}
+
+// p[b] = dot(w, x[b]) in every lane.
+template <int NB>
+BD_INLINE void bd_row(const float* __restrict__ w, const float* __restrict__ x, int K, float (&p)[NB]) {
+    int k = (threadIdx.x & (WAVE - 1)) * 4;
+#pragma unroll
+    for (int b = 0; b < NB; b++) p[b] = 0.f;
+    bd_row_part<BD_AHEAD>(w, x, K, k, p);
+    bd_row_part<2>(w, x, K, k, p);
+    bd_row_part<1>(w, x, K, k, p);
+#pragma unroll
+    for (int b = 0; b < NB; b++) p[b] = wave_sum_f32(p[b]);
+}
+
 template <int NB, bool GLU>
 BD_INLINE void bd_gemv(const int* __restrict__ ctl, int level, const float* __restrict__ x, const float* __restrict__ W,
                        float* __restrict__ y, int M, int K, int add) {
-    const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
+    const int wpb = blockDim.x / WAVE;
     for (int m = blockIdx.x * wpb + threadIdx.x / WAVE; m < M; m += gridDim.x * wpb) {
-        const float *w = W + (size_t)m * K, *u = w + (size_t)M * K;
-        float p[NB], q[NB];
-#pragma unroll
-        for (int b = 0; b < NB; b++) p[b] = q[b] = 0.f;
-        for (int k = lane * 4; k < K; k += WAVE * 4) {
-            const float4 w4 = load_float4(w + k);
-            const float4 u4 = GLU ? load_float4(u + k) : w4;
-#pragma unroll
-            for (int b = 0; b < NB; b++) {
-                const float4 v = load_float4(x + (size_t)b * K + k);
-                p[b] += bd_dot4(w4, v);
-                if (GLU) q[b] += bd_dot4(u4, v);
-            }
-        }
+        float r[NB], u[NB];
+        bd_row(W + (size_t)m * K, x, K, r);
+        if (GLU) bd_row(W + (size_t)(m + M) * K, x, K, u);
+        if ((threadIdx.x & (WAVE - 1)) != 0) continue;
 #pragma unroll
         for (int b = 0; b < NB; b++) {
-            float r = wave_sum_f32(p[b]);
-            if (GLU) r = r / (1.f + __expf(-r)) * wave_sum_f32(q[b]);
-            if (lane == 0 && bd_slot(ctl, b)[BD_ON + level]) {
-                float* o = y + (size_t)b * M + m;
-                *o = add ? *o + r : r;
-            }
+            if (!bd_slot(ctl, b)[BD_ON + level]) continue;
+            const float v = GLU ? r[b] / (1.f + __expf(-r[b])) * u[b] : r[b];
+            float* o = y + (size_t)b * M + m;
+            *o = add ? *o + v : v;
         }
     }
 }
@@ -130,18 +154,15 @@ BD_GEMV(8)
 // X [NB, (H + 2 KV) DH] = [q | k | v], not rotated. Kc, Vc [NB, KV, R, DH]: keys
 // (rotated) and values of every row; the new row is added to them here.
 // Launch with R * 4 bytes of dynamic LDS.
-BD_KERNEL void bd_attn(const int* __restrict__ ctl, int level, const float* __restrict__ X, float* __restrict__ Kc,
-                       float* __restrict__ Vc, float* __restrict__ O, const float* __restrict__ cs, const float* __restrict__ sn,
-                       int NB, int H, int KV, int DH, int R, float scale) {
-    extern __shared__ float p[];
-    __shared__ float q[64], k[64], sh[32];
-    __shared__ float4 part[256];
-    const int tid = threadIdx.x, b = blockIdx.x / H, h = blockIdx.x % H;
-    if (b >= NB) return;
-    const int* s = bd_slot(ctl, b);
-    if (!s[BD_ON + level]) return;
+struct BdAttnLds { float q[64], k[64], sh[32]; float4 part[256]; };
+
+template <int DH>
+BD_INLINE void bd_attn_head(const int* __restrict__ s, int level, int b, int h, const float* __restrict__ X, float* __restrict__ Kc,
+                            float* __restrict__ Vc, float* __restrict__ O, const float* __restrict__ cs, const float* __restrict__ sn,
+                            int H, int KV, int R, float scale, float* __restrict__ p, BdAttnLds& m) {
+    const int half = DH / 2, n4 = DH / 4, tid = threadIdx.x;
     const int t = s[BD_ROW + level], first = level == 0 ? s[BD_FIRST] : 0;
-    const int per = H / KV, hk = h / per, half = DH / 2, n4 = DH / 4;
+    const int per = H / KV, hk = h / per;
     const float* row = X + (size_t)b * (H + 2 * KV) * DH;
     const float *xq = row + h * DH, *xk = row + (H + hk) * DH, *xv = row + (H + KV + hk) * DH;
     const size_t head = (size_t)(b * KV + hk) * R * DH;
@@ -149,11 +170,11 @@ BD_KERNEL void bd_attn(const int* __restrict__ ctl, int level, const float* __re
     // The heads that share k and v all rotate k; one of them stores the row.
     if (tid < half) {
         const float co = cs[(size_t)t * half + tid], si = sn[(size_t)t * half + tid];
-        q[tid]        = (xq[tid] * co - xq[tid + half] * si) * scale;
-        q[tid + half] = (xq[tid + half] * co + xq[tid] * si) * scale;
+        m.q[tid]        = (xq[tid] * co - xq[tid + half] * si) * scale;
+        m.q[tid + half] = (xq[tid + half] * co + xq[tid] * si) * scale;
         const float k0 = xk[tid] * co - xk[tid + half] * si, k1 = xk[tid + half] * co + xk[tid] * si;
-        k[tid] = k0;
-        k[tid + half] = k1;
+        m.k[tid] = k0;
+        m.k[tid + half] = k1;
         if (h % per == 0) {
             K[(size_t)t * DH + tid] = k0;
             K[(size_t)t * DH + tid + half] = k1;
@@ -162,35 +183,70 @@ BD_KERNEL void bd_attn(const int* __restrict__ ctl, int level, const float* __re
         }
     }
     __syncthreads();
-    const float4* q4 = (const float4*)q;
-    float m = -INFINITY;
+    float4 q[n4];
+#pragma unroll
+    for (int c = 0; c < n4; c++) q[c] = load_float4(m.q + c * 4);
+    float top = -INFINITY;
     for (int j = first + tid; j <= t; j += blockDim.x) {
-        const float4* r = (const float4*)(K + (size_t)j * DH);
+        float4 r[n4];
         float d = 0.f;
-        if (j == t) { for (int c = 0; c < n4; c++) d += bd_dot4(q4[c], ((const float4*)k)[c]); }
-        else        { for (int c = 0; c < n4; c++) d += bd_dot4(q4[c], r[c]); }
+        if (j == t) {
+#pragma unroll
+            for (int c = 0; c < n4; c++) r[c] = load_float4(m.k + c * 4);
+        } else {
+#pragma unroll
+            for (int c = 0; c < n4; c++) r[c] = load_float4(K + (size_t)j * DH + c * 4);
+        }
+#pragma unroll
+        for (int c = 0; c < n4; c++) d += bd_dot4(q[c], r[c]);
         p[j - first] = d;
-        m = fmaxf(m, d);
+        top = fmaxf(top, d);
     }
-    m = block_max_f32(m, sh);
+    top = block_max_f32(top, m.sh);
     float l = 0.f;
     for (int j = first + tid; j <= t; j += blockDim.x) {
-        const float e = __expf(p[j - first] - m);
+        const float e = __expf(p[j - first] - top);
         p[j - first] = e;
         l += e;
     }
-    l = block_sum_f32(l, sh);
-    // Thread = (four channels, every `lines`-th row).
-    const int c4 = tid % n4, lines = blockDim.x / n4;
+    l = block_sum_f32(l, m.sh);
+    // Thread = (four channels, every `lines`-th row); the new row comes last.
+    const int c4 = tid % n4, lines = 256 / n4;
     float4 o = {0.f, 0.f, 0.f, 0.f};
-    for (int j = first + tid / n4; j <= t; j += lines)
-        o = bd_axpy4(o, p[j - first], load_float4((j == t ? xv : V + (size_t)j * DH) + c4 * 4));
-    part[tid] = o;
+    const float* v = V + c4 * 4;
+    int j = first + tid / n4;
+    for (; j + 3 * lines < t; j += 4 * lines) {
+        float4 r[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) r[i] = load_float4(v + (size_t)(j + i * lines) * DH);
+#pragma unroll
+        for (int i = 0; i < 4; i++) o = bd_axpy4(o, p[j + i * lines - first], r[i]);
+    }
+    for (; j <= t; j += lines) o = bd_axpy4(o, p[j - first], load_float4(j == t ? xv + c4 * 4 : v + (size_t)j * DH));
+    m.part[tid] = o;
     __syncthreads();
     if (tid < n4) {
         float4 r = {0.f, 0.f, 0.f, 0.f};
-        for (int i = 0; i < lines; i++) r = bd_axpy4(r, 1.f / l, part[i * n4 + tid]);
+        for (int i = 0; i < lines; i++) r = bd_axpy4(r, 1.f / l, m.part[i * n4 + tid]);
         store_float4(O + ((size_t)b * H + h) * DH + tid * 4, r);
+    }
+}
+
+BD_KERNEL void bd_attn(const int* __restrict__ ctl, int level, const float* __restrict__ X, float* __restrict__ Kc,
+                       float* __restrict__ Vc, float* __restrict__ O, const float* __restrict__ cs, const float* __restrict__ sn,
+                       int NB, int H, int KV, int DH, int R, float scale) {
+    extern __shared__ float p[];
+    __shared__ BdAttnLds m;
+    const int b = blockIdx.x / H, h = blockIdx.x % H;
+    if (b >= NB) return;
+    const int* s = bd_slot(ctl, b);
+    if (!s[BD_ON + level]) return;
+    // The head widths of flash_train.hip.
+    switch (DH) {
+        case 8:  bd_attn_head<8>(s, level, b, h, X, Kc, Vc, O, cs, sn, H, KV, R, scale, p, m); break;
+        case 16: bd_attn_head<16>(s, level, b, h, X, Kc, Vc, O, cs, sn, H, KV, R, scale, p, m); break;
+        case 32: bd_attn_head<32>(s, level, b, h, X, Kc, Vc, O, cs, sn, H, KV, R, scale, p, m); break;
+        case 64: bd_attn_head<64>(s, level, b, h, X, Kc, Vc, O, cs, sn, H, KV, R, scale, p, m); break;
     }
 }
 
