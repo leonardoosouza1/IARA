@@ -451,22 +451,33 @@ pub struct BrasaModel {
     pub final_norm: RmsNorm,
     /// Output projection: d_model -> 256 (byte logits).
     pub head: Linear,
+    /// Byte-addressed memories (`None` = plain BRASA).
+    pub memory: Option<crate::memory::Memory>,
+    /// Architecture pieces (`None` = plain BRASA).
+    pub arch: Option<crate::arch::Arch>,
     /// Contiguous storage of every parameter (weights, grads, Adam moments).
     pub(crate) arena: crate::batched::ParamArena,
     /// Buffers of the whole-batch step (allocated by `ensure_batch`).
     pub(crate) batch: Option<crate::batched::BatchState>,
     /// Format of the matrix products of the whole-batch step (set before `ensure_batch`).
     pub precision: crate::precision::Precision,
+    /// Run bf16 attention on the matrix cores where the build has them (default:
+    /// yes, unless `IARA_NO_MFMA` is set; same formulas, other rounding).
+    pub matrix_cores: bool,
     /// Parts per matrix product of the whole-batch step (set before `ensure_batch`).
     pub gemm_plan: crate::gemm_plan::GemmPlan,
     /// Input of the last whole-batch forward (read by its backward).
     pub(crate) last_batch: Option<crate::batched::BatchInput>,
+    /// Whether that forward weighted its samples.
+    pub(crate) last_weighted: bool,
     /// Pre-allocated GPU scratch buffers (lazily initialized).
     scratch: Option<BrasaScratch>,
     /// RoPE cosine cache on GPU: `[max_seq_len, d_head/2]`.
     pub(crate) rope_cos_dev: GpuPtr,
     /// RoPE sine cache on GPU: `[max_seq_len, d_head/2]`.
     pub(crate) rope_sin_dev: GpuPtr,
+    /// Frozen liquid gates: constant logits `[S]` (null = trained gates).
+    pub(crate) liquid_const_dev: GpuPtr,
     /// Target token IDs on GPU: `[seq_len]` i32.
     target_ids_dev: GpuPtr,
     /// Size of the allocated target ID buffer.
@@ -511,6 +522,8 @@ fn collect_params_mut<'a>(
     blocks: &'a mut [TransformerBlock],
     final_norm: &'a mut RmsNorm,
     head: &'a mut Linear,
+    memory: &'a mut Option<crate::memory::Memory>,
+    arch: &'a mut Option<crate::arch::Arch>,
 ) -> Vec<&'a mut Param> {
     let mut p = Vec::new();
     p.extend(embed.params_mut());
@@ -523,6 +536,8 @@ fn collect_params_mut<'a>(
     }
     p.extend(final_norm.params_mut());
     p.extend(head.params_mut());
+    if let Some(m) = memory { p.extend(m.params_mut()); }
+    if let Some(a) = arch { p.extend(a.params_mut()); }
     p
 }
 
@@ -536,6 +551,11 @@ impl BrasaModel {
     /// All parameters are zero-initialized. Use `init_weights()` or
     /// load from checkpoint before training.
     pub fn new(config: BrasaConfig) -> Self {
+        Self::with_memory(config, Default::default())
+    }
+
+    /// Same as [`new`](Self::new) with byte-addressed memories (whole-batch step only).
+    pub fn with_memory(config: BrasaConfig, memory: crate::memory::MemoryConfig) -> Self {
         let dtype = DType::F32;
 
         let mut embed = ByteEmbed::new(&config);
@@ -556,6 +576,20 @@ impl BrasaModel {
                 )
             })
             .collect();
+        // Liquid layers take the place (and the exact parameter count) of the
+        // attention: q|k|v hold z|g|a, see `BrasaConfig::liquid_dim`.
+        for (i, block) in blocks.iter_mut().enumerate().filter(|(i, _)| config.is_liquid(*i)) {
+            let (d, s) = (config.d_model, config.liquid_dim());
+            let lin = |n: &str, i_f: usize, o_f: usize| Linear::new(&format!("brasa.layer.{i}.liquid.{n}"), i_f, o_f, false, dtype);
+            let at = &mut block.attention;
+            let before: usize = at.params().iter().map(|p| p.len()).sum();
+            at.q_proj = lin("z_proj", d, s);
+            at.k_proj = lin("g_proj", d, s);
+            at.v_proj = lin("a_proj", d, s);
+            at.out_proj = lin("out_proj", s, d);
+            let after: usize = at.params().iter().map(|p| p.len()).sum();
+            assert_eq!(before, after, "liquid layer {i}: {after} parameters, the attention has {before}");
+        }
 
         let mut final_norm = RmsNorm::new(
             "brasa.final_norm",
@@ -572,17 +606,25 @@ impl BrasaModel {
             dtype,
         );
 
+        let mut memory = crate::memory::Memory::new(&config, memory);
+        let mut arch = crate::arch::Arch::new(&config);
+        assert!(memory.is_none() || arch.is_none(), "architecture pieces and byte-addressed memories are separate experiments");
+
         // Contiguous parameter storage, in `params()` order.
         let arena = crate::batched::ParamArena::relocate(collect_params_mut(
-            &mut embed, &mut conv, &mut blocks, &mut final_norm, &mut head,
+            &mut embed, &mut conv, &mut blocks, &mut final_norm, &mut head, &mut memory, &mut arch,
         ));
 
         Self {
             config,
             arena,
+            memory,
+            arch,
             batch: None,
             last_batch: None,
+            last_weighted: false,
             precision: Default::default(),
+            matrix_cores: std::env::var_os("IARA_NO_MFMA").is_none(),
             gemm_plan: crate::gemm_plan::GemmPlan::built_in(),
             embed,
             conv,
@@ -592,6 +634,7 @@ impl BrasaModel {
             scratch: None,
             rope_cos_dev: GpuPtr::null(),
             rope_sin_dev: GpuPtr::null(),
+            liquid_const_dev: GpuPtr::null(),
             target_ids_dev: GpuPtr::null(),
             target_ids_cap: 0,
             adam_step_dev: GpuPtr::null(),
@@ -629,6 +672,7 @@ impl BrasaModel {
 
     /// Total number of trainable parameters.
     pub fn n_params(&self) -> usize {
+        if self.arch.is_some() { return self.params().iter().map(|p| p.len()).sum(); }
         self.config.approx_params()
     }
 
@@ -657,6 +701,8 @@ impl BrasaModel {
         // Final norm + head
         p.extend(self.final_norm.params());
         p.extend(self.head.params());
+        if let Some(m) = &self.memory { p.extend(m.params()); }
+        if let Some(a) = &self.arch { p.extend(a.params()); }
 
         p
     }
@@ -736,6 +782,7 @@ impl BrasaModel {
         input_bytes: &[u8],
         gpu: &mut GpuContext,
     ) -> Vec<f32> {
+        assert!(self.arch.is_none(), "architecture pieces run on the whole-batch path only");
         let seq_len = input_bytes.len();
         self.reserve_forward(seq_len, gpu);
         unsafe { gpu.copy_h2d_bytes(input_bytes, self.host_input_dev).expect("H2D input"); }
@@ -785,19 +832,37 @@ impl BrasaModel {
 
     /// Collect mutable references to all trainable parameters (for optimizer).
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
-        collect_params_mut(&mut self.embed, &mut self.conv, &mut self.blocks, &mut self.final_norm, &mut self.head)
+        collect_params_mut(&mut self.embed, &mut self.conv, &mut self.blocks, &mut self.final_norm, &mut self.head, &mut self.memory, &mut self.arch)
     }
 
     /// Initialize all weights with Kaiming uniform (or ones for norm).
     ///
     /// Uses a simple xoshiro256++ RNG seeded with `seed`.
     pub fn init_weights(&mut self, seed: u64, gpu: &mut GpuContext) {
+        let mem_cfg = self.memory.as_ref().map(|m| m.cfg);
+        let cfg = self.config.clone();
         let mut rng = SimpleRng::new(seed);
+        let s = self.config.liquid_dim();
+        let gate_random = self.config.liquid_gate_random;
+        let liquid_bias: Vec<f32> = (0..s).map(|c| self.config.liquid_bias(c)).collect();
+        if self.config.liquid_layers != 0 && self.config.liquid_frozen && self.liquid_const_dev.is_null() {
+            self.liquid_const_dev = gpu.alloc_f32(s).expect("alloc liquid constants");
+            unsafe { gpu.copy_h2d(&liquid_bias, self.liquid_const_dev).expect("H2D liquid constants"); }
+        }
 
         for p in self.params_mut() {
             let name = p.name().to_string();
             let shape = p.shape().to_vec();
             let n: usize = shape.iter().product();
+            if let Some(c) = mem_cfg.and_then(|c| crate::memory::Memory::constant_init(&c, &name)) {
+                unsafe { gpu.copy_h2d(&vec![c; n], GpuPtr(p.weight().ptr() as *mut c_void)).expect("init memory parameter"); }
+                continue;
+            }
+
+            if let Some(w) = crate::arch::Arch::init(&cfg, &name, n, &mut rng) {
+                unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).expect("init piece"); }
+                continue;
+            }
 
             if name.contains("norm") || name.ends_with(".scale") {
                 // Norm weights: initialize to 1.0
@@ -820,7 +885,15 @@ impl BrasaModel {
                     n
                 };
                 let bound = (3.0 / fan_in as f64).sqrt() as f32;
-                let data: Vec<f32> = (0..n).map(|_| rng.uniform(-bound, bound)).collect();
+                let mut data: Vec<f32> = (0..n).map(|_| rng.uniform(-bound, bound)).collect();
+                if name.ends_with("liquid.a_proj.weight") {
+                    // The gate starts as a constant per channel: only the bias
+                    // (column 0). The draws above keep every other parameter
+                    // equal to the attention model of the same seed.
+                    let d = shape[1];
+                    if !gate_random { data.fill(0.0); }
+                    for (row, b) in data.chunks_exact_mut(d).zip(&liquid_bias) { row[0] = *b; }
+                }
                 unsafe {
                     gpu.copy_h2d(
                         &data,
@@ -831,22 +904,29 @@ impl BrasaModel {
         }
     }
 
-    /// Load every weight found in a checkpoint. Returns the names of the
-    /// tensors that the file does not have.
+    /// Load every weight found in a checkpoint (parameters and address
+    /// tables). Returns the names of the tensors that the file does not have.
     ///
     /// A file with a tensor this model does not have, or with another type or
     /// shape, is refused before anything is loaded.
     pub fn load_weights(&mut self, path: &std::path::Path, gpu: &mut GpuContext) -> Result<Vec<String>, String> {
         let ckpt = iara_ckpt::SafetensorsFile::open(path).map_err(|e| format!("cannot open checkpoint: {e}"))?;
-        let params = self.params();
-        let model: Vec<(&str, &[usize])> = params.iter().map(|p| (p.name(), p.shape())).collect();
+        let dev = |t: &Tensor| GpuPtr(t.ptr() as *mut c_void);
+        let mut dst: Vec<(&str, &[usize], GpuPtr, usize)> = self.params().into_iter()
+            .map(|p| (p.name(), p.shape(), dev(p.weight()), p.len())).collect();
+        if let Some(m) = &self.memory {
+            if let Some(t) = &m.tables {
+                dst.push((crate::memory::TABLE_NAME, t.table.shape(), dev(&t.table), t.table.len()));
+                if m.cfg.keys_checked { dst.push((crate::memory::OWNER_NAME, t.owner.shape(), dev(&t.owner), t.owner.len())); }
+            }
+        }
+        let model: Vec<(&str, &[usize])> = dst.iter().map(|d| (d.0, d.1)).collect();
         let missing = check_checkpoint(&model, &ckpt)?;
-        for p in params {
-            let (name, len) = (p.name(), p.len());
+        for (name, _, ptr, len) in dst {
             let Ok(raw) = ckpt.tensor_data(name) else { continue };
             if raw.len() != len * 4 { return Err(format!("{name}: {} bytes in the file, {} expected", raw.len(), len * 4)); }
             // SAFETY: an F32 tensor of `len` elements, checked above.
-            unsafe { gpu.copy_h2d_bytes(raw, GpuPtr(p.weight().ptr() as *mut c_void)).map_err(|e| format!("H2D {name}: {e}"))?; }
+            unsafe { gpu.copy_h2d_bytes(raw, ptr).map_err(|e| format!("H2D {name}: {e}"))?; }
         }
         Ok(missing)
     }
@@ -906,6 +986,8 @@ impl BrasaModel {
     /// output in `x`, and writes this block's activations into the buffers
     /// selected by `mode` (see [`BufMode`]).
     fn forward_block(&self, block_idx: usize, seq_len: usize, mode: BufMode, gpu: &mut GpuContext) {
+        assert!(self.arch.is_none(), "architecture pieces run on the whole-batch path only");
+        assert!(!self.config.is_liquid(block_idx), "liquid layers run on the whole-batch path only");
         let d = self.config.d_model;
         let n = seq_len; // batch=1
         let batch = 1usize;
@@ -1502,8 +1584,16 @@ impl BrasaModel {
             format!("{p}")
         };
 
+        let liquid = if self.config.liquid_layers == 0 { String::new() } else {
+            let on: Vec<String> = (0..self.config.n_layers).filter(|&i| self.config.is_liquid(i)).map(|i| i.to_string()).collect();
+            format!("liquid layers {} | S={} | {} weights each | gate {}\n", on.join(","), self.config.liquid_dim(),
+                4 * self.config.liquid_dim() * self.config.d_model, if self.config.liquid_frozen { "frozen" } else if self.config.liquid_gate_random { "trained, random start" } else { "trained" })
+        };
+        let pieces = if self.arch.is_none() { String::new() } else {
+            format!("pieces: {:?} | parallel liquid S={} tau={:?} | {p} parameters\n", self.config.arch, self.config.parallel_dim(), self.config.liquid_tau)
+        };
         format!(
-            "BRASA F0: {} params | {} layers, d_model={}, n_heads={} (kv={}), d_ff={}\n\
+            "{liquid}{pieces}BRASA F0: {} params | {} layers, d_model={}, n_heads={} (kv={}), d_ff={}\n\
              vocab=256 (bytes), max_seq={}, conv_kernels={:?}\n\
              byte_embed_dim={}, raw_embed_dim={}",
             p_str,
@@ -1540,6 +1630,9 @@ impl Drop for BrasaModel {
         }
         if !self.target_ids_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.target_ids_dev.0); }
+        }
+        if !self.liquid_const_dev.is_null() {
+            unsafe { iara_hip::ffi::hipFree(self.liquid_const_dev.0); }
         }
         if !self.adam_step_dev.is_null() {
             unsafe { iara_hip::ffi::hipFree(self.adam_step_dev.0); }
@@ -1627,7 +1720,7 @@ impl SimpleRng {
     }
 
     /// Uniform f32 in `[lo, hi)`.
-    fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+    pub(crate) fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
         let u = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
         lo + u * (hi - lo)
     }

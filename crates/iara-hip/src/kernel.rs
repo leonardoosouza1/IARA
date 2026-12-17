@@ -248,7 +248,7 @@ pub fn set_grid_device(device_id: i32) -> u32 {
 
 /// Most arguments one kernel can take. Loading a module with a kernel that has
 /// more fails, so raising this is the only thing a larger kernel needs.
-pub const MAX_ARGS: usize = 24;
+pub const MAX_ARGS: usize = 32;
 
 /// Kernel argument pack: each value occupies an 8-byte slot. The HIP module
 /// launch API reads through a pointer-to-pointer indirection, so each slot is

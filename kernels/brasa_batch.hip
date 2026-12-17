@@ -115,7 +115,7 @@ void bb_step_prepare(const int* __restrict__ ctl_tab, int* __restrict__ ctl, int
 }
 
 // ---- Embedding + causal unfold ----
-// x[b, t, c] = tab[byte(b, t), c] + P[t, c];  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
+// x[b, t, c] = tab[byte(b, t), c] + P[t, c] (P = NULL: no position table);  U[n, j*D + c] = x[b, t - j, c], 0 for t < j.
 // Four channels per thread. U is [N, L*D].
 template <class S>
 BB_INLINE void bb_embed_unfold(const unsigned char* __restrict__ bytes, const int* __restrict__ ctl,
@@ -134,8 +134,11 @@ BB_INLINE void bb_embed_unfold(const unsigned char* __restrict__ bytes, const in
         float4 o = {0.f, 0.f, 0.f, 0.f};
         if (t >= 0) {
             float4 e = load_float4(tab + (size_t)in[(size_t)b * stride + t] * D + c);
-            float4 p = load_float4(P + (size_t)t * D + c);
-            o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
+            o = e;
+            if (P) {
+                float4 p = load_float4(P + (size_t)t * D + c);
+                o = {e.x + p.x, e.y + p.y, e.z + p.z, e.w + p.w};
+            }
         }
         S::store4(U + i * 4, o);
     }
@@ -181,6 +184,23 @@ BB_INLINE void bb_rope_qk_widen(const typename S::T* __restrict__ A, float* __re
     }
 }
 
+// Neighbouring channels per lane and access in the RMSNorm kernels (D is a multiple
+// of 4). CDNA3 needs wide accesses to use its memory bandwidth; on RDNA2 one channel
+// is as fast. It sets the order of the sums over a row, hence fixed per target.
+#if IARA_HAS_MFMA
+#define BB_NORM_VEC 4
+typedef v4f32 BbVec;
+template <class S> BB_INLINE BbVec bb_load(const typename S::T* p) { float4 v = S::load4(p); return {v.x, v.y, v.z, v.w}; }
+template <class S> BB_INLINE void bb_store(typename S::T* p, BbVec v) { S::store4(p, {v.x, v.y, v.z, v.w}); }
+BB_INLINE float bb_hsum(BbVec v) { return (v.x + v.y) + (v.z + v.w); }
+#else
+#define BB_NORM_VEC 1
+typedef float BbVec;
+template <class S> BB_INLINE BbVec bb_load(const typename S::T* p) { return S::load(p); }
+template <class S> BB_INLINE void bb_store(typename S::T* p, BbVec v) { S::store(p, v); }
+BB_INLINE float bb_hsum(BbVec v) { return v; }
+#endif
+
 // ---- Residual add + RMSNorm, out of place, one wave per row ----
 // s = a + res; sum_out = s (if not NULL); y = s * rs * g, rs = rsqrt(mean(s^2) + eps).
 // a:   NULL = only res (a stored F32 input in a 16-bit run).
@@ -196,19 +216,19 @@ BB_INLINE void bb_add_rmsnorm(const typename S::T* __restrict__ a, const float* 
         const typename S::T* ar = a ? a + (size_t)r * D : nullptr;
         const float* rr = res ? res + (size_t)(res_rows ? r : 0) * D : nullptr;
         float ss = 0.f;
-        for (int d = lane; d < D; d += WAVE) {
-            float v = ar ? S::load(ar + d) : 0.f;
-            if (rr) v += rr[d];
-            ss += v * v;
+        for (int d = lane * BB_NORM_VEC; d < D; d += WAVE * BB_NORM_VEC) {
+            BbVec v = ar ? bb_load<S>(ar + d) : BbVec(0.f);
+            if (rr) v += bb_load<StoreF32>(rr + d);
+            ss += bb_hsum(v * v);
         }
         ss = wave_sum_f32(ss);
         float rs = rsqrtf(ss / (float)D + eps);
         typename S::T* yr = y + (size_t)r * D;
-        for (int d = lane; d < D; d += WAVE) {
-            float v = ar ? S::load(ar + d) : 0.f;
-            if (rr) v += rr[d];
-            if (sum_out) sum_out[(size_t)r * D + d] = v;
-            S::store(yr + d, v * rs * g[d]);
+        for (int d = lane * BB_NORM_VEC; d < D; d += WAVE * BB_NORM_VEC) {
+            BbVec v = ar ? bb_load<S>(ar + d) : BbVec(0.f);
+            if (rr) v += bb_load<StoreF32>(rr + d);
+            if (sum_out) bb_store<StoreF32>(sum_out + (size_t)r * D + d, v);
+            bb_store<S>(yr + d, v * rs * bb_load<StoreF32>(g + d));
         }
         if (lane == 0) rstd[r] = rs;
     }
@@ -269,19 +289,19 @@ BB_INLINE void bb_rmsnorm_bwd(const typename S::T* __restrict__ dy, const float*
         const typename S::T* dyr = dy + (size_t)r * D;
         const float rs = rstd[r];
         float s2 = 0.f;
-        for (int d = lane; d < D; d += WAVE) {
-            float p = S::load(dyr + d) * (xr[d] * rs);
-            sg[d] += p;
-            s2 += p * g[d];
+        for (int d = lane * BB_NORM_VEC; d < D; d += WAVE * BB_NORM_VEC) {
+            const BbVec p = bb_load<S>(dyr + d) * (bb_load<StoreF32>(xr + d) * rs);
+            bb_store<StoreF32>(sg + d, bb_load<StoreF32>(sg + d) + p);
+            s2 += bb_hsum(p * bb_load<StoreF32>(g + d));
         }
         float m2 = wave_sum_f32(s2) / (float)D;
         float* dxr = dx + (size_t)r * D;
-        for (int d = lane; d < D; d += WAVE) {
-            float v = rs * (S::load(dyr + d) * g[d] - (xr[d] * rs) * m2);
-            if (acc) v += dxr[d];
-            dxr[d] = v;
-            if (dxh) S::store(dxh + (size_t)r * D + d, v);
-            if (part_dx) sd[d] += v;
+        for (int d = lane * BB_NORM_VEC; d < D; d += WAVE * BB_NORM_VEC) {
+            BbVec v = rs * (bb_load<S>(dyr + d) * bb_load<StoreF32>(g + d) - (bb_load<StoreF32>(xr + d) * rs) * m2);
+            if (acc) v += bb_load<StoreF32>(dxr + d);
+            bb_store<StoreF32>(dxr + d, v);
+            if (dxh) bb_store<S>(dxh + (size_t)r * D + d, v);
+            if (part_dx) bb_store<StoreF32>(sd + d, bb_load<StoreF32>(sd + d) + v);
         }
     }
     for (int d = lane; d < D; d += WAVE) {
@@ -354,11 +374,20 @@ BB_INLINE void bb_ce(const typename S::T* __restrict__ logits, const unsigned ch
 //   family 1: stress_sample_weight_f32, mode 0 scale / 1 select / 2 random;
 //             p0 = threshold, p1 = min_scale, p2 = max_scale
 //   family 2: stress_s2_weight_f32, mode 0 gate / 1 random; p0 = w_lo, p1 = w_hi
+//   family 3: cohesion loss on pairs. The batch is [R real windows | their R
+//             twins], R = B/2; p0 = lambda, p1 = margin m. With D = NLL summed over
+//             the window (nats), the loss of a pair is
+//               (1/T) * (D_real + lambda * softplus(m - (D_twin - D_real))),
+//             so the weights of the two mean losses are 1 + lambda * g and
+//             -lambda * g, g = sigmoid(m - (D_twin - D_real)). g -> 0 once the twin is
+//             m nats worse: the twin is not pushed up without bound.
 //   norm 0: 1/B, 1: 1/(samples with w > 0), 2: 1/(sum of w)
 //   keep 1: do not reset state[0], state[1] (held-out evaluation over many batches)
 //
 // state: slots of the per-sample kernels, plus
 //   [0]  sum over samples of loss_sum * inv_n     [1] contributing samples
+//   family 3: [0] and [1] count the real windows only, [6] sum of the gaps
+//             D_twin - D_real, [9] sum of g, [10] sum of the twins' mean losses
 //   [11] gradient normalisation factor; 0 = no sample trained, skip the optimizer
 // mask / ref_nll are [window, B] tables read at row ctl[SLOT]; the 16 state
 // floats go to ring[SLOT * 16 ..], which the host reads on logging steps only.
@@ -383,7 +412,25 @@ extern "C" __global__ void bb_loss_stress_f32(
     const int family = code & 15, mode = (code >> 4) & 15, norm = (code >> 8) & 15;
     const int slot = ctl ? ctl[BB_CTL_SLOT] : 0, warmup = ctl ? ctl[BB_CTL_WARMUP] : 0;
     if (!((code >> 12) & 1)) { state[0] = 0.f; state[1] = 0.f; }
-    if (family == 2) { state[6] = 0.f; state[9] = 0.f; state[10] = 0.f; }
+    if (family >= 2) { state[6] = 0.f; state[9] = 0.f; state[10] = 0.f; }
+    if (family == 3) {
+        const int R = B / 2;
+        for (int s = 0; s < R; s++) {
+            const float real = loss_sum[s], twin = loss_sum[R + s];
+            const float gap = twin - real;
+            const float g = 1.f / (1.f + expf(gap - p1));
+            state[0] += inv_n * real;
+            state[6] += gap;
+            state[9] += g;
+            state[10] += inv_n * twin;
+            w_out[s] = 1.f + p0 * g;
+            w_out[R + s] = -(p0 * g);
+        }
+        state[1] = (float)R;
+        state[11] = 1.f / (float)R;
+        for (int k = 0; k < 16; k++) ring[(size_t)slot * 16 + k] = state[k];
+        return;
+    }
     for (int s = 0; s < B; s++) {
         const float ls = loss_sum[s];
         state[0] += inv_n * ls;
@@ -464,7 +511,7 @@ BB_INLINE void bb_scale_by_sample(typename S::T* __restrict__ d, const float* __
 //   dx[n, c] = sum_{j < L, t + j < T} dU[n + j, j*D + c]         (embedding gradient)
 //   dP[t, c] (acc ? += : =) sum_b dx[b*T + t, c]                  (read from dU)
 //   oh[n, v] = (byte(n) == v): turns the byte scatter-add into a GEMM
-// Rows t >= T of dP (T < max_seq) are zeroed when acc == 0.
+// Rows t >= T of dP (T < max_seq) are zeroed when acc == 0. max_seq = 0: no dP.
 template <class S>
 BB_INLINE void bb_fold(const typename S::T* __restrict__ dU, typename S::T* __restrict__ dx, float* __restrict__ dP,
                        typename S::T* __restrict__ oh, const unsigned char* __restrict__ bytes,
@@ -576,7 +623,7 @@ void bb_flat_sumsq(const float* __restrict__ g, const float* __restrict__ state,
 }
 
 // ---- Gradient norm, clip scale, Adam step counter and bias corrections ----
-// opt = [norm, clip scale, factor, step_size, sqrt(bc2), decay, active, 0].
+// opt = [norm, clip scale, factor, step_size, sqrt(bc2), decay, active, loss scale in factor].
 // A step in which no sample trained (factor 0) does not advance Adam.
 //
 // With a loss-scale block, a gradient norm that is not finite means that a
@@ -599,6 +646,7 @@ void bb_opt_prepare(const float* __restrict__ part, const float* __restrict__ st
     const float lr = fctl[BB_CTL_LR], clip = fctl[BB_CTL_CLIP];
     const float factor = ls ? state[11] * ls[BB_LS_INV] : state[11];
     int active = factor != 0.f;
+    opt[7] = ls ? ls[BB_LS_SCALE] : 1.f;
     if (ls) {
         const float used = ls[BB_LS_SCALE];
         float next = used;

@@ -37,7 +37,10 @@ pub struct ByteEmbed {
     /// Projection from raw embedding space to model dimension.
     pub proj: Linear,
     /// Positional embedding: max_seq_len entries of d_model.
+    /// Not a parameter of models without a position table (`use_pos`).
     pub pos_embed: Param,
+    /// Whether `pos_embed` is trained and added.
+    pub use_pos: bool,
     /// Byte embedding dimension (before bit features).
     pub byte_embed_dim: usize,
     /// Model hidden dimension.
@@ -65,9 +68,10 @@ impl ByteEmbed {
             ),
             pos_embed: Param::new(
                 "brasa.pos_embed",
-                &[config.max_seq_len, config.d_model],
+                &[if config.arch.no_positions { 1 } else { config.max_seq_len }, config.d_model],
                 dtype,
             ),
+            use_pos: !config.arch.no_positions,
             byte_embed_dim: config.byte_embed_dim,
             d_model: config.d_model,
         }
@@ -75,14 +79,16 @@ impl ByteEmbed {
 
     /// Collect all trainable parameters.
     pub fn params(&self) -> Vec<&Param> {
-        let mut p = vec![&self.embed_table, &self.pos_embed];
+        let mut p = vec![&self.embed_table];
+        if self.use_pos { p.push(&self.pos_embed); }
         p.extend(self.proj.params());
         p
     }
 
     /// Collect mutable references to all trainable parameters.
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
-        let mut p: Vec<&mut Param> = vec![&mut self.embed_table, &mut self.pos_embed];
+        let mut p: Vec<&mut Param> = vec![&mut self.embed_table];
+        if self.use_pos { p.push(&mut self.pos_embed); }
         p.extend(self.proj.params_mut());
         p
     }
@@ -91,7 +97,7 @@ impl ByteEmbed {
     pub fn n_params(&self) -> usize {
         let embed = BrasaConfig::VOCAB_SIZE * self.byte_embed_dim;
         let proj = self.proj.in_features() * self.proj.out_features();
-        let pos = self.pos_embed.shape().iter().product::<usize>();
+        let pos = if self.use_pos { self.pos_embed.len() } else { 0 };
         embed + proj + pos
     }
 

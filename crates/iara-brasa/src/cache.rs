@@ -1,0 +1,501 @@
+//! Incremental generation: a new byte costs one row of work per block.
+//!
+//! What earlier bytes left behind stays on the device, one slot per sequence:
+//!
+//! - attention: rotated keys and values of every row, per block;
+//! - liquid layers: the state h after the last row, per block;
+//! - scales: the running sum of the rows of the open word and of the open phrase,
+//!   and the projection of the last closed one. A word (phrase) block runs only
+//!   with the byte that closes a word (phrase);
+//! - conv front: a function of the last 7 bytes. The folded front is linear in
+//!   the embedding, so it is read from tables (`byte value x lag`, and one row per
+//!   position for the position table) instead of multiplied.
+//!
+//! The match finder of the copier and the word boundaries advance on the host.
+//!
+//! A text starts with one whole-window pass ([`start`](CachedGenerator::start)),
+//! which fills the slot. **Full window**: the rows of a window do not slide
+//! (absolute positions, word budget and byte windows are all counted from its
+//! first byte), so when byte `max_seq_len + 1` arrives the context becomes the
+//! last `max_seq_len / 2` bytes and one such pass rebuilds the slot. The logits
+//! always equal the full forward over [`context`](CachedGenerator::context);
+//! `generate::Generator` instead slides its window by one byte at a time, so the
+//! two see different contexts from that byte on.
+//!
+//! The weights must not change within a text: call `start` again after a training step.
+//!
+//! Configurations without this path are refused by [`unsupported`] with the reason;
+//! they keep `generate::Generator`.
+
+use std::ffi::c_void;
+
+use iara_hip::dispatch::{GpuContext, GpuPtr};
+use iara_hip::kernel::Args;
+use iara_nn::transformer::{MlpBlock, NormLayer};
+use iara_tensor::Tensor;
+
+use crate::arch::{launch, Enter};
+use crate::batched::{batched_supported, grid, tp, wp, zeros, BatchInput, BLOCK};
+use crate::config::{BrasaConfig, Copier, Cut, Hippo};
+use crate::model::BrasaModel;
+use crate::precision::Precision;
+use crate::side::{closes_word, level_rows, Finder, Reading, CANDIDATES, RATIO};
+
+const DECODE: &str = "brasa_decode";
+/// Sequences per step at most.
+pub const MAX_SLOTS: usize = 8;
+/// Whole-window passes round their length up to this (see `generate.rs`).
+const LENGTH_STEP: usize = 128;
+/// Words of one slot in the step record and their places (`BD_*`).
+const SEQ: usize = 32;
+const ROW: usize = 0;
+const ON: usize = 3;
+const OPEN: usize = 6;
+const FIRST: usize = 8;
+const CAND: usize = 12;
+const BYTES: usize = 16;
+/// Lags of the conv front that fit the record.
+const MAX_LAGS: usize = SEQ - BYTES;
+/// Positions whose scores fit the group memory of a workgroup.
+const MAX_ROWS: usize = 4096;
+const LEVELS: usize = RATIO.len();
+
+/// Why `model` cannot generate from cached state, `None` if it can.
+pub fn unsupported(model: &BrasaModel) -> Option<String> {
+    let c = &model.config;
+    let no = |s: &str| Some(s.to_string());
+    if !batched_supported(c) { return no("no whole-batch forward for this configuration"); }
+    if model.precision != Precision::F32 { return Some(format!("{} products (the cached step is F32)", model.precision.name())); }
+    if model.recompute_blocks { return no("activations are not stored (recompute mode)"); }
+    if model.memory.is_some() { return no("byte-addressed memories"); }
+    if c.arch.hippo != Hippo::Off { return no("hippocampus"); }
+    if c.arch.cut != Cut::Fixed { return no("boundaries that are not fixed"); }
+    if c.max_seq_len > MAX_ROWS || c.max_seq_len < 2 { return Some(format!("windows of {} bytes (2 to {MAX_ROWS})", c.max_seq_len)); }
+    if c.conv_kernels.iter().any(|&k| k > MAX_LAGS) { return Some(format!("convolutions wider than {MAX_LAGS}")); }
+    let odd = |on: bool, s: usize| on && s % 4 != 0;
+    if odd(c.arch.liquid_parallel != 0, c.parallel_dim()) || odd(c.liquid_layers != 0, c.liquid_dim()) {
+        return no("liquid channels that are not a multiple of 4");
+    }
+    None
+}
+
+/// Host side of one sequence.
+struct Sequence {
+    /// The context: what the slot has read since its last whole-window pass began.
+    context: Vec<u8>,
+    blocks: Reading,
+    finder: Option<Finder>,
+    candidates: [u16; CANDIDATES],
+    /// Bytes of the text read so far (the context may be shorter).
+    read: usize,
+}
+
+/// What the last byte of a sequence closed.
+struct Closed { word: bool, phrase: bool, open: [usize; 2] }
+
+impl Sequence {
+    fn push(&mut self, byte: u8, c: &BrasaConfig) -> Closed {
+        self.context.push(byte);
+        let t = self.context.len() - 1;
+        self.candidates = [0; CANDIDATES];
+        if let Some(f) = &mut self.finder { f.advance(&self.context, t + 1, c.arch.copier == Copier::Shuffled, &mut self.candidates); }
+        let open = [self.blocks.open + 1, self.blocks.in_phrase + 1];
+        let (word, phrase) = if c.arch.coarse == 0 { (false, false) } else {
+            self.blocks.read(t, byte, closes_word(byte), Cut::Fixed, c.arch.coarse > 1)
+        };
+        Closed { word, phrase, open }
+    }
+
+    fn restart(&mut self) {
+        self.context.clear();
+        self.blocks = Reading::default();
+        if let Some(f) = &mut self.finder { f.restart(); }
+    }
+}
+
+/// State of one block.
+enum Kept {
+    /// Keys, then values: `[slots, KV, rows, d_head]` each.
+    Attention { keys: GpuPtr, values: GpuPtr, parallel: Option<GpuPtr> },
+    /// State h `[slots, S]`.
+    Liquid(GpuPtr),
+}
+
+/// Next-byte logits for up to [`MAX_SLOTS`] growing texts of any lengths.
+///
+/// All device memory is allocated by [`new`](Self::new). A step allocates
+/// nothing on either side and copies one logits block `[slots, 256]` to the host.
+pub struct CachedGenerator {
+    /// Sequences of the caller and rows of every buffer (1, 4 or 8).
+    used: usize,
+    slots: usize,
+    /// `d_model`.
+    width: usize,
+    /// Owns every device buffer below.
+    memory: Tensor,
+    kept: Vec<Kept>,
+    /// Front tables: byte value at every lag, position row (null without a position table).
+    by_byte: GpuPtr,
+    by_row: GpuPtr,
+    /// Per level: residual stream; running sum of the open block; projection of the last closed one.
+    x: [GpuPtr; LEVELS],
+    sum: [GpuPtr; LEVELS],
+    down: [GpuPtr; LEVELS],
+    /// Transients shared by all blocks.
+    n: GpuPtr,
+    tmp: GpuPtr,
+    joint: GpuPtr,
+    mixed: GpuPtr,
+    hidden: GpuPtr,
+    out: GpuPtr,
+    losses: GpuPtr,
+    ctl: GpuPtr,
+    /// Device copy of the window of a whole-window pass, and its padded host copy.
+    input: GpuPtr,
+    window: Vec<u8>,
+    record: [i32; MAX_SLOTS * SEQ],
+    on: [bool; LEVELS],
+    sequences: Vec<Sequence>,
+    logits: Vec<f32>,
+    /// Batch buffers that the folded matrices belong to.
+    generation: u64,
+    rebuilds: u64,
+}
+
+fn at(p: GpuPtr, floats: usize) -> GpuPtr { GpuPtr((p.0 as usize + floats * 4) as *mut c_void) }
+
+fn rms(n: &NormLayer) -> GpuPtr { wp(&BrasaModel::rms(n).weight) }
+
+impl CachedGenerator {
+    /// Buffers for `used` sequences. Release them with [`free`](Self::free).
+    /// `Err`: this model keeps the whole-window path, and why.
+    pub fn new(model: &mut BrasaModel, used: usize, gpu: &mut GpuContext) -> Result<Self, String> {
+        if let Some(why) = unsupported(model) { return Err(why); }
+        let slots = match used {
+            1 => 1,
+            2..=4 => 4,
+            5..=MAX_SLOTS => MAX_SLOTS,
+            _ => return Err(format!("{used} sequences: expected 1 to {MAX_SLOTS}")),
+        };
+        let c = model.config.clone();
+        let (t, d) = (c.max_seq_len, c.d_model);
+        model.ensure_batch(1, t, 1, gpu);
+        let dh = d / c.n_heads;
+        let lags = *c.conv_kernels.iter().max().expect("conv kernels");
+        let s = if c.liquid_layers != 0 { c.liquid_dim() } else { 0 }.max(if c.arch.liquid_parallel != 0 { c.parallel_dim() } else { 0 });
+
+        // One allocation, cut into pieces of 64 floats.
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut piece = |floats: usize| { sizes.push(floats.next_multiple_of(64)); sizes.len() - 1 };
+        let kv: Vec<_> = (0..c.n_layers).map(|i| if c.is_liquid(i) { (None, Some(piece(slots * s))) } else {
+            (Some(piece(2 * slots * c.n_kv_heads * dh * level_rows(t, model.level(i)))),
+             (c.arch.liquid_parallel >> i & 1 == 1).then(|| piece(slots * s)))
+        }).collect();
+        let by_byte = piece(lags * 256 * d);
+        let by_row = if c.arch.no_positions { None } else { Some(piece(t * d)) };
+        let levels: [[usize; 3]; LEVELS] = std::array::from_fn(|_| std::array::from_fn(|_| piece(slots * d)));
+        let shared = [slots * d, slots * d, slots * ((c.n_heads + 2 * c.n_kv_heads) * dh).max(3 * s), slots * d.max(s),
+            slots * c.d_ff, slots * BrasaConfig::VOCAB_SIZE, slots, slots * SEQ, t.div_ceil(4)].map(&mut piece);
+        let memory = zeros(sizes.iter().sum());
+        let mut used_floats = 0;
+        let place: Vec<GpuPtr> = sizes.iter().map(|&n| { used_floats += n; at(tp(&memory), used_floats - n) }).collect();
+        let kept = kv.iter().enumerate().map(|(i, &(kv, h))| match (kv, h) {
+            (Some(k), h) => Kept::Attention {
+                keys: place[k], values: at(place[k], slots * c.n_kv_heads * dh * level_rows(t, model.level(i))), parallel: h.map(|h| place[h]),
+            },
+            (None, Some(h)) => Kept::Liquid(place[h]),
+            (None, None) => unreachable!("every block keeps something"),
+        }).collect();
+        let [n, tmp, joint, mixed, hidden, out, losses, ctl, input] = shared.map(|k| place[k]);
+        Ok(Self {
+            used, slots, width: d, kept,
+            by_byte: place[by_byte], by_row: by_row.map_or(GpuPtr::null(), |k| place[k]),
+            x: levels.map(|l| place[l[0]]), sum: levels.map(|l| place[l[1]]), down: levels.map(|l| place[l[2]]),
+            n, tmp, joint, mixed, hidden, out, losses, ctl, input, memory,
+            window: vec![b' '; t],
+            record: [0; MAX_SLOTS * SEQ],
+            on: [false; LEVELS],
+            sequences: (0..used).map(|_| Sequence {
+                context: Vec::with_capacity(t), blocks: Reading::default(),
+                finder: (c.arch.copier != Copier::Off).then(|| Finder::new(t)), candidates: [0; CANDIDATES], read: 0,
+            }).collect(),
+            logits: vec![0.0; slots * BrasaConfig::VOCAB_SIZE],
+            generation: 0,
+            rebuilds: 0,
+        })
+    }
+
+    /// Device bytes of the caches.
+    pub fn bytes(&self) -> usize { self.memory.len() * 4 }
+
+    /// Bytes that the logits of `slot` are conditioned on.
+    pub fn context(&self, slot: usize) -> &[u8] { &self.sequences[slot].context }
+
+    /// Windows rebuilt because they were full.
+    pub fn rebuilds(&self) -> u64 { self.rebuilds }
+
+    /// Logits of the byte after the last one that `slot` has read.
+    pub fn logits(&self, slot: usize) -> &[f32] {
+        assert!(slot < self.used, "slot {slot} of {}", self.used);
+        &self.logits[slot * BrasaConfig::VOCAB_SIZE..(slot + 1) * BrasaConfig::VOCAB_SIZE]
+    }
+
+    /// Begin a new text in `slot` (its last `max_seq_len` bytes are the context),
+    /// in one whole-window pass. `text` must not be empty.
+    pub fn start(&mut self, model: &mut BrasaModel, slot: usize, text: &[u8], gpu: &mut GpuContext) -> &[f32] {
+        assert!(slot < self.used, "slot {slot} of {}", self.used);
+        assert!(!text.is_empty(), "generation needs at least one byte of context");
+        let context = &text[text.len().saturating_sub(self.window.len())..];
+        self.window[..context.len()].copy_from_slice(context);
+        self.window_pass(model, slot, context.len(), true, gpu);
+        self.sequences[slot].read = text.len();
+        self.logits(slot)
+    }
+
+    /// Fill `slot` by the forward over the first `len` bytes of `window`. The bytes
+    /// after them are old ones; no row before them sees them.
+    fn window_pass(&mut self, model: &mut BrasaModel, slot: usize, len: usize, tables: bool, gpu: &mut GpuContext) {
+        let t = self.window.len();
+        let seq_len = len.next_multiple_of(LENGTH_STEP).min(t);
+        model.upload_windows(&self.window, self.input, t, 1, seq_len, gpu).expect("generation window");
+        model.forward_eval(&BatchInput { input: self.input, target: self.input, stride: t, batch: 1, seq_len }, gpu);
+        let v = BrasaConfig::VOCAB_SIZE;
+        model.logits_row(len - 1, &mut self.logits[slot * v..(slot + 1) * v], gpu);
+        // A slot that sits out the next steps keeps its logits.
+        unsafe { gpu.copy_d2d(at(model.logits_dev(), (len - 1) * v), at(self.out, slot * v), v * 4).expect("keep logits"); }
+        if tables || self.generation != model.batch_generation() {
+            model.front_tables(self.by_byte, self.by_row, self.input, t, gpu);
+            self.generation = model.batch_generation();
+        }
+
+        let c = &model.config;
+        let seq = &mut self.sequences[slot];
+        seq.restart();
+        for &b in &self.window[..len] { seq.push(b, c); }
+        let at_end = seq.blocks;
+        let rows = [len, at_end.words, at_end.phrases];
+        let (kvh, dh) = (c.n_kv_heads, c.d_model / c.n_heads);
+        for (i, kept) in self.kept.iter().enumerate() {
+            let l = model.level(i);
+            let (joint, states) = model.block_rows(i);
+            // State after the last row of the level; zero before the first one.
+            let state = |from: GpuPtr, to: GpuPtr, s: usize, gpu: &mut GpuContext| unsafe {
+                let to = at(to, slot * s);
+                match rows[l] {
+                    0 => gpu.fill_f32(to, 0.0, s),
+                    n => gpu.copy_d2d(at(from, (n - 1) * s), to, s * 4),
+                }.expect("keep liquid state");
+            };
+            match *kept {
+                Kept::Liquid(h) => state(states, h, c.liquid_dim(), gpu),
+                Kept::Attention { keys, values, parallel } => {
+                    if rows[l] > 0 {
+                        let mut a = Args::new().ptr(joint.0).ptr(keys.0).ptr(values.0).dim(slot).dim(rows[l]).dim(level_rows(t, l))
+                            .dim(c.n_heads).dim(kvh).dim(dh);
+                        run("bd_keep_kv", grid(rows[l] * 2 * kvh * dh, 4), 0, &mut a, gpu);
+                    }
+                    if let Some(h) = parallel { state(model.parallel_states(i), h, c.parallel_dim(), gpu); }
+                }
+            }
+        }
+        let d = c.d_model;
+        for (l, k) in model.arch.iter().flat_map(|a| &a.links).enumerate() {
+            let open = [at_end.open, at_end.in_phrase][l];
+            let mut a = Args::new().ptr(tp(&k.x).0).ptr(tp(&k.rstd_x).0).ptr(wp(&k.up_norm).0).ptr(at(self.sum[l], slot * d).0)
+                .dim(rows[l] - open).dim(rows[l]).dim(d);
+            run("bd_keep_sum", grid(d, 1), 0, &mut a, gpu);
+            let last = at(self.down[l], slot * d);
+            // SAFETY: rows of `d` floats inside the buffers of this model and of `self`.
+            unsafe {
+                match rows[l + 1] {
+                    0 => gpu.fill_f32(last, 0.0, d),
+                    m => gpu.gemm_f32(at(tp(&k.n_y), (m - 1) * d), wp(&k.down), last, 1, d, d, 1.0, 0.0, false, true),
+                }.expect("keep the last block");
+            }
+        }
+    }
+
+    /// Read one byte per sequence (`None`: the slot sits out and keeps its logits).
+    /// Every slot that reads must have been started.
+    pub fn step(&mut self, model: &mut BrasaModel, bytes: &[Option<u8>], gpu: &mut GpuContext) {
+        assert_eq!(bytes.len(), self.used, "one entry per sequence");
+        assert_eq!(self.generation, model.batch_generation(), "the batch buffers were reallocated: start the texts again");
+        let t = self.window.len();
+        self.on = [false; LEVELS];
+        for (b, (byte, seq)) in bytes.iter().zip(&mut self.sequences).enumerate() {
+            let r = &mut self.record[b * SEQ..(b + 1) * SEQ];
+            r.fill(0);
+            let Some(byte) = *byte else { continue };
+            assert!(!seq.context.is_empty(), "slot {b} was not started");
+            if seq.context.len() == t { continue; }
+            let closed = seq.push(byte, &model.config);
+            let n = seq.context.len();
+            r[ROW] = n as i32 - 1;
+            r[ROW + 1] = seq.blocks.words as i32 - 1;
+            r[ROW + 2] = seq.blocks.phrases as i32 - 1;
+            for (l, on) in [true, closed.word, closed.phrase].into_iter().enumerate() {
+                r[ON + l] = on as i32;
+                self.on[l] |= on;
+            }
+            (r[OPEN], r[OPEN + 1]) = (closed.open[0] as i32, closed.open[1] as i32);
+            let a = &model.config.arch;
+            let win = if a.coarse > 0 { a.byte_window } else { 0 };
+            // As `ft_first` of flash_train.hip.
+            r[FIRST] = if win == 0 { 0 } else { (((n - 1) & !63) + 64).saturating_sub(win) as i32 };
+            for (k, p) in seq.candidates.chunks_exact(2).enumerate() { r[CAND + k] = (p[0] as u32 | (p[1] as u32) << 16) as i32; }
+            for j in 0..MAX_LAGS { r[BYTES + j] = if j < n { seq.context[n - 1 - j] as i32 } else { -1 }; }
+        }
+        if self.on[0] {
+            self.row(model, gpu);
+            unsafe { gpu.copy_d2h(self.out, &mut self.logits).expect("D2H logits"); }
+        }
+        for (b, byte) in bytes.iter().enumerate() {
+            let (Some(byte), false) = (*byte, self.record[b * SEQ + ON] != 0) else { continue };
+            // Full window: go on from its last half, the new byte included.
+            let half = t / 2;
+            self.window[..half - 1].copy_from_slice(&self.sequences[b].context[t + 1 - half..]);
+            self.window[half - 1] = byte;
+            self.window_pass(model, b, half, false, gpu);
+            self.rebuilds += 1;
+        }
+        for (seq, _) in self.sequences.iter_mut().zip(bytes).filter(|(_, b)| b.is_some()) { seq.read += 1; }
+    }
+
+    /// One text, in slot 0: logits of the byte that follows `text`. Costs one row if
+    /// `text` is that of the last call plus one byte, else a [`start`](Self::start).
+    pub fn next_logits(&mut self, model: &mut BrasaModel, text: &[u8], gpu: &mut GpuContext) -> &[f32] {
+        assert_eq!(self.used, 1, "several sequences: use start and step");
+        let seq = &self.sequences[0];
+        let grown = seq.read > 0 && text.len() == seq.read + 1 && text[..seq.read].ends_with(&seq.context)
+            && self.generation == model.batch_generation();
+        if !grown { return self.start(model, 0, text, gpu); }
+        self.step(model, &[text.last().copied()], gpu);
+        self.logits(0)
+    }
+
+    /// The new row of every slot through the model: `ctl` to `out`.
+    fn row(&self, model: &BrasaModel, gpu: &mut GpuContext) {
+        // SAFETY: `ctl` holds one record per slot.
+        unsafe { gpu.copy_h2d_i32(&self.record[..self.slots * SEQ], self.ctl).expect("H2D step record"); }
+        let c = &model.config;
+        let (nb, d, dh) = (self.slots, c.d_model, c.d_model / c.n_heads);
+        let (n, tmp) = (self.n, self.tmp);
+        let lags = *c.conv_kernels.iter().max().expect("conv kernels");
+        let mut a = Args::new().ptr(self.ctl.0).ptr(model.front_bias().0).ptr(self.by_byte.0).ptr(self.by_row.0).ptr(self.x[0].0)
+            .dim(nb).dim(d).dim(lags);
+        run("bd_front", grid(nb * d, 4), 0, &mut a, gpu);
+
+        // What the next norm adds to the residual stream.
+        let mut add = GpuPtr::null();
+        let blocks = model.blocks.len();
+        for (i, (blk, kept)) in model.blocks.iter().zip(&self.kept).enumerate() {
+            let link = |l: usize| &model.arch.as_ref().expect("scales").links[l];
+            match c.arch.enter(i, blocks) {
+                Enter::Up(l) if self.on[l] => {
+                    self.norm(l, add, wp(&link(l).up_norm), c.norm_eps, false, true, gpu);
+                    self.gemv(l + 1, n, wp(&link(l).up), tmp, d, d, false, gpu);
+                    add = tmp;
+                }
+                Enter::Down(l) if self.on[l] => {
+                    if self.on[l + 1] {
+                        self.norm(l + 1, add, wp(&link(l).down_norm), c.norm_eps, false, false, gpu);
+                        self.gemv(l + 1, n, wp(&link(l).down), self.down[l], d, d, false, gpu);
+                    }
+                    add = self.down[l];
+                }
+                _ => {}
+            }
+            let l = model.level(i);
+            if !self.on[l] { continue; }
+            let at = &blk.attention;
+            self.norm(l, add, rms(&blk.norm1), c.norm_eps, c.is_liquid(i), false, gpu);
+            match *kept {
+                Kept::Liquid(h) => {
+                    let s = c.liquid_dim();
+                    self.gemv(l, n, wp(&at.q_proj.weight), self.joint, 3 * s, d, false, gpu);
+                    self.liquid(l, model.liquid_const_dev, false, h, s, gpu);
+                    self.gemv(l, self.mixed, wp(&at.out_proj.weight), tmp, d, s, false, gpu);
+                }
+                Kept::Attention { keys, values, parallel } => {
+                    let (h, kv) = (c.n_heads, c.n_kv_heads);
+                    let rows = level_rows(c.max_seq_len, l);
+                    self.gemv(l, n, wp(&at.q_proj.weight), self.joint, (h + 2 * kv) * dh, d, false, gpu);
+                    let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(self.joint.0).ptr(keys.0).ptr(values.0).ptr(self.mixed.0)
+                        .ptr(model.rope_cos_dev.0).ptr(model.rope_sin_dev.0)
+                        .dim(nb).dim(h).dim(kv).dim(dh).dim(rows).f32(1.0 / (dh as f32).sqrt());
+                    run("bd_attn", (nb * h) as u32, rows * 4, &mut a, gpu);
+                    self.gemv(l, self.mixed, model.attention_out(Precision::F32, i), tmp, d, d, false, gpu);
+                    if let Some(state) = parallel {
+                        let q = model.arch.as_ref().and_then(|a| a.liquid[i].as_ref()).expect("parallel liquid");
+                        let s = c.parallel_dim();
+                        self.gemv(l, n, wp(&q.input), self.joint, 3 * s, d, false, gpu);
+                        self.liquid(l, wp(&q.bias), true, state, s, gpu);
+                        self.gemv(l, self.mixed, tp(&q.folded_liquid), tmp, d, s, true, gpu);
+                    }
+                }
+            }
+            self.norm(l, tmp, rms(&blk.norm2), c.norm_eps, false, false, gpu);
+            let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("cached step needs SwiGLU") };
+            self.product(GLU, l, n, wp(&mlp.gate_proj.weight), self.hidden, c.d_ff, d, false, gpu);
+            self.gemv(l, self.hidden, wp(&mlp.down_proj.weight), tmp, d, c.d_ff, false, gpu);
+            add = tmp;
+        }
+        self.norm(0, add, wp(&model.final_norm.weight), model.final_norm.eps, false, false, gpu);
+        self.gemv(0, n, wp(&model.head.weight), self.out, BrasaConfig::VOCAB_SIZE, d, false, gpu);
+        if let Some(gate) = model.arch.as_ref().and_then(|a| a.copy.as_ref()) {
+            // Windows of one row: the record of a slot starts at its candidates. The
+            // target only enters the loss, which nobody reads.
+            let null = std::ptr::null_mut::<c_void>();
+            let mut a = Args::new().ptr(self.out.0).ptr(self.input.0).ptr(null).ptr(at(self.ctl, CAND).0).ptr(wp(gate).0)
+                .ptr(self.losses.0).ptr(null).ptr(null).ptr(null).dim(nb).dim(1).dim(1).dim(2 * SEQ).f32(1.0);
+            launch("cp_mix_f32", nb.div_ceil(BLOCK / gpu.wave_size() as usize) as u32, BLOCK, &mut a, gpu);
+        }
+    }
+
+    /// `x[l] += add`, `n = RMSNorm(x[l])`; with `sum` also the sum of the open block
+    /// and, where it closes, the mean row of level `l + 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn norm(&self, l: usize, add: GpuPtr, gain: GpuPtr, eps: f32, one_first: bool, sum: bool, gpu: &mut GpuContext) {
+        let (sums, above) = if sum { (self.sum[l], self.x[l + 1]) } else { (GpuPtr::null(), GpuPtr::null()) };
+        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(add.0).ptr(self.x[l].0).ptr(self.n.0).ptr(gain.0).i32(one_first as i32)
+            .ptr(sums.0).ptr(above.0).dim(self.slots).dim(self.width).f32(eps);
+        run("bd_norm", self.slots as u32, 0, &mut a, gpu);
+    }
+
+    /// `y = W x` (`add`: `y += W x`) for every slot with a new row on level `l`, `W [m, k]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv(&self, l: usize, x: GpuPtr, w: GpuPtr, y: GpuPtr, m: usize, k: usize, add: bool, gpu: &mut GpuContext) {
+        self.product(GEMV, l, x, w, y, m, k, add, gpu);
+    }
+
+    /// Kernel of `names` for the number of slots.
+    #[allow(clippy::too_many_arguments)]
+    fn product(&self, names: [&'static str; 3], l: usize, x: GpuPtr, w: GpuPtr, y: GpuPtr, m: usize, k: usize, add: bool, gpu: &mut GpuContext) {
+        let name = names[match self.slots { 1 => 0, 4 => 1, _ => 2 }];
+        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(x.0).ptr(w.0).ptr(y.0).dim(m).dim(k).i32(add as i32);
+        run(name, m.div_ceil(BLOCK / gpu.wave_size() as usize) as u32, 0, &mut a, gpu);
+    }
+
+    /// `joint = [z | g | l]` and the state to `mixed`.
+    #[allow(clippy::too_many_arguments)]
+    fn liquid(&self, l: usize, bias: GpuPtr, parallel: bool, h: GpuPtr, s: usize, gpu: &mut GpuContext) {
+        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(self.joint.0).ptr(bias.0).i32(parallel as i32).ptr(h.0).ptr(self.mixed.0)
+            .dim(self.slots).dim(s);
+        run("bd_liquid", grid(self.slots * s, 1), 0, &mut a, gpu);
+    }
+
+    /// Release the window's side tables; the buffers go with `self`.
+    pub fn free(self, model: &mut BrasaModel, gpu: &mut GpuContext) {
+        model.forget_windows(self.input, gpu);
+    }
+}
+
+const GEMV: [&str; 3] = ["bd_gemv_1", "bd_gemv_4", "bd_gemv_8"];
+const GLU: [&str; 3] = ["bd_glu_1", "bd_glu_4", "bd_glu_8"];
+
+/// Launch a kernel of `brasa_decode.hip`: blocks of 256 threads, `lds` bytes of dynamic LDS.
+fn run(name: &'static str, blocks: u32, lds: usize, a: &mut Args, gpu: &mut GpuContext) {
+    // SAFETY: the callers pass the kernel's signature (checked by the loader against
+    // the compiled one) and buffers sized in `CachedGenerator::new`.
+    unsafe { gpu.launch_module_kernel(DECODE, name, blocks, BLOCK as u32, lds as u32, a) }.unwrap_or_else(|e| panic!("{name}: {e}"));
+}

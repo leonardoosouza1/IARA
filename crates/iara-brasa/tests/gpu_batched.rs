@@ -21,6 +21,7 @@ fn tiny_cfg() -> BrasaConfig {
     BrasaConfig {
         d_model: 32, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 64, max_seq_len: 24,
         conv_kernels: vec![3, 5, 7], norm_eps: 1e-6, byte_embed_dim: 8,
+        liquid_layers: 0, liquid_frozen: false, liquid_gate_random: false, ..BrasaConfig::tiny()
     }
 }
 
@@ -123,18 +124,21 @@ fn batched_matches_per_sample_medium() {
 /// Finite differences of the batched forward loss for every parameter group, B = 3.
 #[test]
 fn batched_gradcheck_all_parameter_groups() {
-    let (b, t) = (3, 16);
+    gradcheck(tiny_cfg(), 3, 16, false);
+}
+
+fn gradcheck(cfg: BrasaConfig, b: usize, t: usize, open_gates: bool) {
     let mut gpu = ctx();
     let (bytes, dev) = windows(b, t, &mut gpu);
     for recompute in [false, true] {
-        let mut m = model(tiny_cfg(), &mut gpu);
+        let mut m = model(cfg.clone(), &mut gpu);
+        if open_gates { randomise_gates(&mut m, &mut gpu); }
         m.set_recompute_blocks(recompute);
         let (grads, _) = batched(&mut m, dev, b, t, &mut gpu);
         let ptrs: Vec<(usize, Vec<f32>)> = m.params().iter()
             .map(|p| (p.weight().ptr() as usize, p.weight().to_host_f32().unwrap())).collect();
         let tgt = GpuPtr((dev.0 as usize + 1) as *mut c_void);
         let mut rng = SimpleRng::new(12345);
-        let eps = 5e-2f32;
         let mut bad = Vec::new();
         println!("{:<34} {:>4} {:>11} {:>11} {:>9}", "param", "n", "|analytic|", "|fd|", "relL2");
         for ((name, g), (wptr, w)) in grads.iter().zip(&ptrs) {
@@ -148,6 +152,10 @@ fn batched_gradcheck_all_parameter_groups() {
             }
             coords.sort_unstable();
             coords.dedup();
+            // The f32 loss puts a floor of about 6e-5 under the difference, whatever
+            // the gradient: a group over the limit is measured again with a step 4x
+            // larger (noise / 4). A wrong gradient fails both.
+            for eps in [5e-2f32, 2e-1] {
             let (mut num, mut sf, mut sa) = (0.0f64, 0.0f64, 0.0f64);
             for &i in &coords {
                 let mut at = |gpu: &mut GpuContext, v: f32| {
@@ -164,11 +172,245 @@ fn batched_gradcheck_all_parameter_groups() {
                 sa += (g[i] as f64).powi(2);
             }
             let r = num.sqrt() / sf.max(sa).sqrt().max(1e-12);
-            println!("{name:<34} {:>4} {:>11.4e} {:>11.4e} {r:>9.2e}", coords.len(), sa.sqrt(), sf.sqrt());
-            if sf.sqrt() >= 1e-7 && (sa == 0.0 || r > 3e-2) { bad.push(format!("{name} {r:.2e}")); }
+            println!("{name:<34} {:>4} {:>11.4e} {:>11.4e} {r:>9.2e} eps {eps}", coords.len(), sa.sqrt(), sf.sqrt());
+            if sf.sqrt() < 1e-7 || (sa > 0.0 && r <= 3e-2) { break; }
+            if eps > 0.1 { bad.push(format!("{name} {r:.2e}")); }
+            }
         }
         assert!(bad.is_empty(), "batched gradient check failed: {bad:?}");
     }
+}
+
+// ── Liquid layers ───────────────────────────────────────────────────
+
+fn liquid_cfg(frozen: bool) -> BrasaConfig {
+    BrasaConfig { liquid_layers: 0b10, liquid_frozen: frozen, ..tiny_cfg() }
+}
+
+/// Give the time gates input weights (they start at zero) so that every term
+/// of their backward is exercised away from the initial constants.
+fn randomise_gates(m: &mut BrasaModel, gpu: &mut GpuContext) {
+    let mut rng = SimpleRng::new(99);
+    for p in m.params_mut() {
+        if !p.name().ends_with("liquid.a_proj.weight") { continue; }
+        let w: Vec<f32> = p.weight().to_host_f32().unwrap().iter()
+            .map(|b| b + (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 0.6 - 0.3).collect();
+        unsafe { gpu.copy_h2d(&w, GpuPtr(p.weight().ptr() as *mut c_void)).unwrap(); }
+    }
+}
+
+/// Every parameter group, B = 3, T = 23 (not a power of two, not a multiple of the time chunks).
+#[test]
+fn liquid_gradcheck_all_parameter_groups() {
+    gradcheck(liquid_cfg(false), 3, 23, false);
+    gradcheck(liquid_cfg(false), 3, 23, true);
+    gradcheck(BrasaConfig { liquid_layers: 0b11, ..tiny_cfg() }, 5, 19, true);
+}
+
+/// Frozen gates: no gradient for the gate weights, correct ones for the rest.
+#[test]
+fn liquid_frozen_gradcheck() {
+    gradcheck(liquid_cfg(true), 3, 23, false);
+    let mut gpu = ctx();
+    let (_, dev) = windows(3, 23, &mut gpu);
+    let mut m = model(liquid_cfg(true), &mut gpu);
+    let (g, _) = batched(&mut m, dev, 3, 23, &mut gpu);
+    let gate = g.iter().find(|x| x.0.ends_with("liquid.a_proj.weight")).unwrap();
+    assert!(gate.1.iter().all(|v| *v == 0.0));
+    // At the start the trained-gate model computes the same function.
+    let mut free = model(liquid_cfg(false), &mut gpu);
+    assert_eq!(batched(&mut m, dev, 3, 23, &mut gpu).1, batched(&mut free, dev, 3, 23, &mut gpu).1);
+}
+
+/// Same parameter count as the attention model, same initial values outside
+/// the gates, and bit-identical gradients on a second run.
+#[test]
+fn liquid_count_init_and_determinism() {
+    let mut gpu = ctx();
+    let cfg = BrasaConfig { liquid_layers: 0b1010_1010, ..BrasaConfig::medium() };
+    let mut m = model(cfg, &mut gpu);
+    let base = model(BrasaConfig::medium(), &mut gpu);
+    let count = |m: &BrasaModel| m.params().iter().map(|p| p.len()).sum::<usize>();
+    assert_eq!(count(&m), count(&base));
+    assert_eq!(count(&m), m.n_params());
+    let (mut same, mut liquid) = (0, 0);
+    for (a, b) in m.params().iter().zip(base.params()) {
+        if a.name().contains("liquid") { liquid += a.len(); continue; }
+        assert_eq!(a.name(), b.name());
+        assert!(a.weight().to_host_f32().unwrap() == b.weight().to_host_f32().unwrap(), "{}", a.name());
+        same += a.len();
+    }
+    println!("liquid weights {liquid} (4 x 196608), shared initial weights {same}");
+    assert_eq!(liquid, 4 * 196_608);
+    let (b, t) = (8, 1024);
+    let (_, dev) = windows(b, t, &mut gpu);
+    randomise_gates(&mut m, &mut gpu);
+    let (g0, l0) = batched(&mut m, dev, b, t, &mut gpu);
+    let (g1, l1) = batched(&mut m, dev, b, t, &mut gpu);
+    assert_eq!(l0, l1);
+    let diff: usize = g0.iter().zip(&g1).map(|(x, y)| x.1.iter().zip(&y.1).filter(|(p, q)| p.to_bits() != q.to_bits()).count()).sum();
+    assert_eq!(diff, 0, "{diff} gradient floats differ between identical runs");
+}
+
+/// A batch gives every sample the loss it has alone (no state leaks between samples).
+#[test]
+fn liquid_batch_matches_single_samples() {
+    let mut gpu = ctx();
+    let (b, t) = (3, 23);
+    let (_, dev) = windows(b, t, &mut gpu);
+    let mut m = model(liquid_cfg(false), &mut gpu);
+    randomise_gates(&mut m, &mut gpu);
+    let (_, all) = batched(&mut m, dev, b, t, &mut gpu);
+    for s in 0..b {
+        let at = GpuPtr((dev.0 as usize + s * (t + 1)) as *mut c_void);
+        let (_, one) = batched(&mut m, at, 1, t, &mut gpu);
+        assert!((one[0] - all[s]).abs() / all[s] < 1e-5, "sample {s}: {} vs {}", one[0], all[s]);
+    }
+}
+
+// ── Cohesion loss ───────────────────────────────────────────────────
+
+/// Pairs [2 real | 2 twins], T = 23: device weights equal the formula, and the
+/// gradient of (1/T) * sum(D_real + lambda * softplus(m - (D_twin - D_real)))
+/// matches finite differences for every parameter group.
+#[test]
+fn cohesion_gradcheck() {
+    let (r, t) = (2usize, 23usize);
+    let (lambda, margin) = (0.7f64, 1.5f64);
+    for liquid_layers in [0, 0b10] {
+        let mut gpu = ctx();
+        let (_, dev) = windows(2 * r, t, &mut gpu);
+        let mut m = model(BrasaConfig { liquid_layers, ..tiny_cfg() }, &mut gpu);
+        let stress = StressArgs::cohesion(lambda as f32, margin as f32);
+        m.ensure_batch(2 * r, t, 1, &mut gpu);
+        m.begin_window(&[StepCtl::default()], None, None, &mut gpu);
+        m.forward_batch(&io(dev, 2 * r, t), &stress, &mut gpu);
+        m.backward_batch(false, &mut gpu);
+        let (l, w) = (m.sample_losses(2 * r), m.sample_weights(2 * r));
+        for s in 0..r {
+            let g = 1.0 / (1.0 + ((l[r + s] - l[s]) as f64 - margin).exp());
+            println!("pair {s}: gap {:.4} g {g:.4} weights {:.4} {:.4}", l[r + s] - l[s], w[s], w[r + s]);
+            assert!((w[s] as f64 - 1.0 - lambda * g).abs() < 1e-5 && (w[r + s] as f64 + lambda * g).abs() < 1e-5);
+        }
+        let grads = named_grads(&m);
+        let ptrs: Vec<(usize, Vec<f32>)> = m.params().iter()
+            .map(|p| (p.weight().ptr() as usize, p.weight().to_host_f32().unwrap())).collect();
+        let eps = 5e-2f32;
+        let mut rng = SimpleRng::new(4321);
+        let mut bad = Vec::new();
+        for ((name, g), (wptr, w)) in grads.iter().zip(&ptrs) {
+            let n = w.len();
+            let mut idx: Vec<usize> = (0..n).collect();
+            idx.sort_by(|&x, &y| g[y].abs().partial_cmp(&g[x].abs()).unwrap());
+            let mut coords: Vec<usize> = idx.iter().take(8.min(n)).copied().collect();
+            coords.extend((0..16.min(n)).map(|_| (rng.next_u64() % n as u64) as usize));
+            coords.sort_unstable();
+            coords.dedup();
+            let (mut num, mut sf, mut sa) = (0.0f64, 0.0f64, 0.0f64);
+            for &i in &coords {
+                let mut at = |v: f32| {
+                    unsafe { gpu.copy_h2d(&[v], GpuPtr((wptr + i * 4) as *mut c_void)).unwrap(); }
+                    m.forward_eval(&io(dev, 2 * r, t), &mut gpu);
+                    let l = m.sample_losses(2 * r);
+                    (0..r).map(|s| {
+                        let (real, twin) = (l[s] as f64, l[r + s] as f64);
+                        (real + lambda * (margin - (twin - real)).exp().ln_1p()) / t as f64
+                    }).sum::<f64>()
+                };
+                let fd = (at(w[i] + eps) - at(w[i] - eps)) / (2.0 * eps as f64);
+                at(w[i]);
+                num += (fd - g[i] as f64).powi(2);
+                sf += fd * fd;
+                sa += (g[i] as f64).powi(2);
+            }
+            let rr = num.sqrt() / sf.max(sa).sqrt().max(1e-12);
+            println!("{name:<34} {:>4} {:>11.4e} {:>11.4e} {rr:>9.2e}", coords.len(), sa.sqrt(), sf.sqrt());
+            if sf.sqrt() >= 1e-7 && (sa == 0.0 || rr > 3e-2) { bad.push(format!("{name} {rr:.2e}")); }
+        }
+        assert!(bad.is_empty(), "cohesion gradient check failed: {bad:?}");
+    }
+}
+
+/// The chunked scan kernel against the plain recurrence on the host (f64),
+/// for lengths that do not divide into the time chunks and for long memories.
+#[test]
+fn liquid_scan_matches_plain_recurrence() {
+    let mut gpu = ctx();
+    for (b, t, s, frozen) in [(3usize, 23usize, 24usize, false), (1, 5, 24, false), (2, 1000, 192, false), (2, 1024, 192, true)] {
+        let cfg = BrasaConfig::medium();
+        let mut rng = SimpleRng::new(17);
+        let mut u = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        let bias: Vec<f32> = (0..s).map(|c| cfg.liquid_bias(c * 191 / (s - 1))).collect();
+        let x: Vec<f32> = (0..b * t).flat_map(|_| (0..3 * s).map(|c| u() + if c >= 2 * s { bias[c - 2 * s] } else { 0.0 }).collect::<Vec<_>>()).collect();
+        let n = b * t * s;
+        let dev = |len: usize, gpu: &mut GpuContext| gpu.alloc_f32(len).unwrap();
+        let (xd, hd, yd, cd) = (dev(x.len(), &mut gpu), dev(n, &mut gpu), dev(n, &mut gpu), dev(s, &mut gpu));
+        let (mut h, mut y) = (vec![0.0f32; n], vec![0.0f32; n]);
+        unsafe {
+            gpu.copy_h2d(&x, xd).unwrap();
+            gpu.copy_h2d(&bias, cd).unwrap();
+            let gate = if frozen { cd } else { GpuPtr::null() };
+            let mut a = iara_hip::kernel::Args::new().ptr(xd.0).ptr(gate.0).ptr(hd.0).ptr(yd.0).dim(b).dim(t).dim(s);
+            gpu.launch_module_kernel("liquid", "liquid_fwd_f32", (b * s.div_ceil(iara_kernels::WAVE_SIZE as usize)) as u32, 256, 0, &mut a).unwrap();
+            gpu.copy_d2h(hd, &mut h).unwrap();
+            gpu.copy_d2h(yd, &mut y).unwrap();
+        }
+        let sig = |v: f64| 1.0 / (1.0 + (-v).exp());
+        let (mut eh, mut ey) = (0.0f64, 0.0f64);
+        for k in 0..b {
+            for c in 0..s {
+                let mut state = 0.0f64;
+                for i in 0..t {
+                    let row = &x[(k * t + i) * 3 * s..];
+                    let gate = sig(if frozen { bias[c] } else { row[2 * s + c] } as f64);
+                    state = (1.0 - gate) * state + gate * row[c] as f64;
+                    let g = row[s + c] as f64;
+                    let o = (k * t + i) * s + c;
+                    eh = eh.max((h[o] as f64 - state).abs());
+                    ey = ey.max((y[o] as f64 - state * g * sig(g)).abs());
+                }
+            }
+        }
+        println!("B={b} T={t} S={s} frozen={frozen}: max abs error h {eh:.2e} y {ey:.2e}");
+        assert!(eh < 2e-6 && ey < 2e-6);
+        unsafe { for p in [xd, hd, yd, cd] { gpu.free(p).unwrap(); } }
+    }
+}
+
+/// No future leak: changing every byte after position k leaves the logits up
+/// to k bit-identical, and changes the ones after it.
+#[test]
+fn liquid_is_causal() {
+    let mut gpu = ctx();
+    let (b, t) = (2usize, 200usize);
+    let cfg = BrasaConfig { max_seq_len: t, liquid_layers: 0b11, ..tiny_cfg() };
+    let (bytes, dev) = windows(b, t, &mut gpu);
+    let mut m = model(cfg, &mut gpu);
+    randomise_gates(&mut m, &mut gpu);
+    let mut logits = |bytes: &[u8], m: &mut BrasaModel, gpu: &mut GpuContext| -> Vec<Vec<f32>> {
+        unsafe { gpu.copy_h2d_bytes(bytes, dev).unwrap(); }
+        m.forward_eval(&io(dev, b, t), gpu);
+        (0..b * t).map(|n| { let mut r = vec![0.0; 256]; m.logits_row(n, &mut r, gpu); r }).collect()
+    };
+    let base = logits(&bytes, &mut m, &mut gpu);
+    for k in [0usize, 24, 25, 99, 198] {
+        let mut other = bytes.clone();
+        for s in 0..b { for x in &mut other[s * (t + 1) + k + 1..(s + 1) * (t + 1)] { *x ^= 0x15; } }
+        let got = logits(&other, &mut m, &mut gpu);
+        for s in 0..b {
+            for i in 0..t {
+                let same = got[s * t + i] == base[s * t + i];
+                assert_eq!(same, i <= k, "sample {s}, position {i}, bytes changed after {k}");
+            }
+        }
+    }
+}
+
+/// All blocks liquid, and gates with a random start: every parameter group.
+#[test]
+fn liquid_all_blocks_and_random_gates_gradcheck() {
+    gradcheck(BrasaConfig { liquid_layers: 0b11, ..tiny_cfg() }, 3, 23, false);
+    gradcheck(BrasaConfig { liquid_layers: 0b11, liquid_gate_random: true, ..tiny_cfg() }, 3, 23, false);
 }
 
 /// Odd batch sizes of the real model, with and without a GEMM plan. Such sizes

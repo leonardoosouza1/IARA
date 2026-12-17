@@ -144,6 +144,7 @@ fn tiny_cfg() -> BrasaConfig {
     BrasaConfig {
         d_model: 64, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 128, max_seq_len: 128,
         conv_kernels: vec![3, 5, 7], norm_eps: 1e-6, byte_embed_dim: 16,
+        liquid_layers: 0, liquid_frozen: false, liquid_gate_random: false, ..BrasaConfig::tiny()
     }
 }
 
