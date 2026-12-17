@@ -1,9 +1,9 @@
 //! Checks on a real Qwen2.5 checkpoint: agreement with the inference path,
 //! F16 against F32, gradients, overfitting, saving and merging, determinism.
 //!
-//! Run: `IARA_QWEN_DIR=/media/llm-data/models/qwen2.5-0.5b cargo test -p iara-finetune --features gpu-tests --release --test gpu_qwen -- --nocapture --test-threads=1`
+//! Run: `IARA_QWEN_DIR=<Qwen2.5-0.5B folder> IARA_TEST_TEXT=<text file> cargo test -p iara-finetune --features gpu-tests --release --test gpu_qwen -- --nocapture --test-threads=1`
 //! Skipped when the variable is unset. Writes to `IARA_TEST_OUT`
-//! (default `/media/llm-data/scratch/iara-finetune-test`).
+//! (default: the target folder of cargo).
 #![cfg(feature = "gpu-tests")]
 
 use std::path::PathBuf;
@@ -13,8 +13,6 @@ use iara_finetune::model::{Batch, LoraSpec, Method, Options, Precision, QwenMode
 use iara_finetune::sample::Sampler;
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
-const TEXT: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-val-256k.txt";
-
 fn dir() -> Option<PathBuf> {
     let d = std::env::var_os("IARA_QWEN_DIR").map(PathBuf::from);
     if d.is_none() { println!("IARA_QWEN_DIR unset: skipped"); }
@@ -22,7 +20,7 @@ fn dir() -> Option<PathBuf> {
 }
 
 fn out_dir(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var("IARA_TEST_OUT").unwrap_or("/media/llm-data/scratch/iara-finetune-test".into())).join(name)
+    PathBuf::from(std::env::var("IARA_TEST_OUT").unwrap_or(concat!(env!("CARGO_TARGET_TMPDIR"), "/iara-finetune-test").into())).join(name)
 }
 
 fn gpu() -> GpuContext { GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).unwrap() }
@@ -31,7 +29,7 @@ fn gpu() -> GpuContext { GpuContext::new(0, iara_kernels::MODULES, iara_kernels:
 fn tokens(dir: &std::path::Path, n: usize) -> Vec<(&'static str, Vec<u32>)> {
     let tok = iara_finetune::tokenizer::load(dir).unwrap();
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
-    [("portuguese", TEXT.to_string()), ("english", format!("{root}CLAUDE.md")), ("rust", format!("{root}crates/iara-hip/src/kernel.rs"))].into_iter().map(|(k, f)| {
+    [("portuguese", std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file")), ("english", format!("{root}CLAUDE.md")), ("rust", format!("{root}crates/iara-hip/src/kernel.rs"))].into_iter().map(|(k, f)| {
         let raw = std::fs::read(&f).unwrap();
         let mut ids = tok.encode(&String::from_utf8_lossy(&raw[..raw.len().min(8 * n)]));
         ids.truncate(n);

@@ -1,15 +1,13 @@
 //! Prompt/response examples: template, loss mask, cutting, padding.
-//! Needs a Qwen2.5 model directory; skipped when it is absent.
+//! Needs a Qwen2.5 model folder in `IARA_QWEN_DIR`; skipped without it.
 
 use iara_finetune::data::{ChatTemplate, TokenSet};
 use std::path::Path;
 
-const DIR: &str = "/media/llm-data/models/qwen2.5-0.5b";
-
 #[test]
 fn examples_follow_the_chat_template() {
-    let dir = Path::new(DIR);
-    if !dir.join("tokenizer.json").exists() { println!("{DIR} absent: skipped"); return; }
+    let Some(dir) = std::env::var_os("IARA_QWEN_DIR") else { println!("IARA_QWEN_DIR unset: skipped"); return };
+    let dir = Path::new(&dir);
     let tok = iara_finetune::tokenizer::load(dir).unwrap();
     let chat = ChatTemplate::from_dir(dir, &tok).unwrap();
     let file = std::env::temp_dir().join(format!("iara-finetune-jsonl-{}.jsonl", std::process::id()));

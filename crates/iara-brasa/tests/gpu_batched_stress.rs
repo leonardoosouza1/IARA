@@ -15,7 +15,8 @@ use iara_brasa::{BrasaConfig, BrasaModel};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_hip::kernel::Args;
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 
 fn ctx() -> GpuContext {
     GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu")
@@ -153,7 +154,7 @@ fn tiny_cfg() -> BrasaConfig {
 fn train_steps(b: usize, steps: usize, gpu: &mut GpuContext) -> (Vec<u32>, f64) {
     let cfg = tiny_cfg();
     let t = cfg.max_seq_len;
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let n = steps * b * (t + 1);
     let dev = gpu.alloc_bytes(n).unwrap();
     unsafe { gpu.copy_h2d_bytes(&data[..n], dev).unwrap(); }

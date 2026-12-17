@@ -5,7 +5,7 @@
 //! prompt row), and prints the token ids and text. Compare the printed line
 //! before and after a change to shared code. Skipped when the variable is unset.
 //!
-//! Run: `IARA_QWEN_DIR=/media/llm-data/models/qwen2.5-0.5b cargo test -p iara-train --features gpu-tests --release --test gpu_greedy_dump -- --nocapture`
+//! Run: `IARA_QWEN_DIR=<Qwen2.5-0.5B folder> cargo test -p iara-train --features gpu-tests --release --test gpu_greedy_dump -- --nocapture`
 #![cfg(feature = "gpu-tests")]
 
 use iara_data::tokenizer::BpeTokenizer;

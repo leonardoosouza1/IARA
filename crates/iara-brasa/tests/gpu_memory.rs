@@ -14,7 +14,8 @@ use iara_brasa::model::SimpleRng;
 use iara_brasa::{BrasaConfig, BrasaModel, KeyKind, MemoryConfig};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 
 fn ctx() -> GpuContext {
     GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu")
@@ -65,7 +66,7 @@ fn rows(m: &mut BrasaModel, bytes: &[u8], b: usize, t: usize, gpu: &mut GpuConte
 fn addresses_never_look_ahead() {
     let mut gpu = ctx();
     let (b, t) = (2, 256);
-    let data = std::fs::read(DATA).unwrap()[..b * (t + 1)].to_vec();
+    let data = std::fs::read(corpus_path()).unwrap()[..b * (t + 1)].to_vec();
     for kind in [KeyKind::Pins, KeyKind::Ngram, KeyKind::Words, KeyKind::Board, KeyKind::Mix24, KeyKind::Mix4] {
         let mut m = model(t, mem(kind, false), &mut gpu);
         let base = rows(&mut m, &data, b, t, &mut gpu);
@@ -111,7 +112,7 @@ fn pin_addresses_mean_what_they_say() {
 fn wrong_address_control_is_the_next_window() {
     let mut gpu = ctx();
     let (b, t) = (3, 64);
-    let data = std::fs::read(DATA).unwrap()[..b * (t + 1)].to_vec();
+    let data = std::fs::read(corpus_path()).unwrap()[..b * (t + 1)].to_vec();
     let mut m = model(t, mem(KeyKind::Pins, false), &mut gpu);
     let right = rows(&mut m, &data, b, t, &mut gpu);
     let mut m = model(t, MemoryConfig { keys_wrong: true, ..mem(KeyKind::Pins, false) }, &mut gpu);
@@ -136,7 +137,7 @@ fn gradcheck_memory_with_liquid_blocks() {
     gradcheck_memory(0b11);
     let mut gpu = ctx();
     let (b, t) = (3, 24);
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let dev = upload(&data[..b * (t + 1)], &mut gpu);
     let c = BrasaConfig { liquid_layers: 0b10, ..cfg(t) };
     let mut m = model_on(c, MemoryConfig { keys_seen: true, ..mem(KeyKind::Words, false) }, &mut gpu);
@@ -155,7 +156,7 @@ fn gradcheck_memory_with_liquid_blocks() {
 fn gradcheck_memory(liquid_layers: u64) {
     let (b, t) = (3, 24);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let dev = upload(&data[..b * (t + 1)], &mut gpu);
     let io = io(dev, b, t);
     for (kind, counts, wrong, recompute) in [(KeyKind::Pins, false, false, false), (KeyKind::Pins, true, false, true),
@@ -229,7 +230,7 @@ fn gradcheck_memory(liquid_layers: u64) {
 fn only_touched_rows_move() {
     let (b, t) = (2, 24);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let mut m = model(t, mem(KeyKind::Pins, false), &mut gpu);
     m.ensure_batch(b, t, 1, &mut gpu);
     let n_rows = KEYS << LOG2_ROWS;
@@ -271,7 +272,7 @@ fn counts_match_the_host() {
 fn counts_against_host(met: bool) {
     let (b, t) = (4, 256);
     let mut gpu = ctx();
-    let mut data = std::fs::read(DATA).unwrap()[..12 * b * (t + 1)].to_vec();
+    let mut data = std::fs::read(corpus_path()).unwrap()[..12 * b * (t + 1)].to_vec();
     // Long runs of one byte push a cell over 2^15 and force halvings.
     let runs = vec![b'a'; 60 * b * (t + 1)];
     data.extend_from_slice(&runs);
@@ -345,7 +346,7 @@ fn counts_against_host(met: bool) {
 fn checked_rows_answer_only_to_their_owner() {
     let (b, t) = (8, 512);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let mut m = model(t, MemoryConfig { keys_checked: true, ..mem(KeyKind::Pins, false) }, &mut gpu);
     m.ensure_batch(b, t, 1, &mut gpu);
     let n_rows = KEYS << LOG2_ROWS;
@@ -390,7 +391,7 @@ fn checked_rows_answer_only_to_their_owner() {
 fn unseen_addresses_read_nothing() {
     let (b, t) = (2, 64);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let mut m = model(t, MemoryConfig { keys_seen: true, ..mem(KeyKind::Pins, false) }, &mut gpu);
     let mut plain = model(t, MemoryConfig::default(), &mut gpu);
     m.ensure_batch(b, t, 1, &mut gpu);
@@ -449,7 +450,7 @@ fn garimpo_benefit_and_bar() {
     use iara_brasa::memory::Trust;
     let (b, t) = (3, 64);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let n_rows = KEYS << LOG2_ROWS;
     let mut rng = SimpleRng::new(3);
     let w: Vec<f32> = (0..n_rows * ROW_DIM).map(|_| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect();
@@ -504,7 +505,7 @@ fn evidence_and_branch_dropout() {
     use iara_brasa::memory::Trust;
     let (b, t) = (2, 64);
     let mut gpu = ctx();
-    let data = std::fs::read(DATA).unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let dev = upload(&data[..b * (t + 1)], &mut gpu);
     let one = io(dev, b, t);
     let w = vec![0.3f32; (KEYS << LOG2_ROWS) * ROW_DIM];
@@ -536,12 +537,12 @@ fn evidence_and_branch_dropout() {
 /// How full the evidence slots get: `cargo test ... evidence_slots_in_use -- --ignored --nocapture`.
 /// Prints the share of used slots per table and the distinct addresses it implies.
 #[test]
-#[ignore = "reads 50 MB of the local corpus"]
+#[ignore = "reads the whole test corpus; meant for 50 MB"]
 fn evidence_slots_in_use() {
     use iara_brasa::memory::Trust;
     let mut gpu = ctx();
     let t = 1024;
-    let data = std::fs::read("/media/llm-data/datasets/gigaverbo-v2/brasa-slice-s1.txt").unwrap();
+    let data = std::fs::read(corpus_path()).unwrap();
     let log2 = 25usize;
     let mut m = model(t, MemoryConfig { trust: Trust::Evidence, trust_k: 8.0, slots_log2: Some(log2), ..mem(KeyKind::Words, false) }, &mut gpu);
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("iara_evidence_part.bin");

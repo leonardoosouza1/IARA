@@ -1492,12 +1492,11 @@ mod tests {
 
     #[test]
     fn bpe_qwen_byte_level_decode() {
-        let path = "/media/llm-data/models/qwen2.5-0.5b/tokenizer.json";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("skip: qwen tokenizer not found at {path}");
+        let Some(dir) = std::env::var_os("IARA_QWEN_DIR") else {
+            println!("IARA_QWEN_DIR unset: skipped");
             return;
-        }
-        let tok = BpeTokenizer::from_file(path).unwrap();
+        };
+        let tok = BpeTokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json").to_str().unwrap()).unwrap();
         assert!(tok.byte_level, "Qwen tokenizer must detect as byte_level");
 
         let text = "The capital of France is Paris";

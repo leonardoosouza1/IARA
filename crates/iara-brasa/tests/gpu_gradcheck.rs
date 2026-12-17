@@ -15,7 +15,8 @@ use iara_brasa::{BrasaConfig, BrasaModel, BrasaTrainConfig, BrasaTrainer};
 use iara_brasa::model::SimpleRng;
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 
 fn tiny_cfg() -> BrasaConfig {
     BrasaConfig {
@@ -188,7 +189,7 @@ fn stored_and_recompute_agree() {
 #[test]
 fn input_stage_trains_beyond_weight_decay() {
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
-    let mut cfg = BrasaTrainConfig::tiny_test(DATA);
+    let mut cfg = BrasaTrainConfig::tiny_test(corpus_path());
     cfg.model.max_seq_len = 128;
     cfg.batch_size = 2;
     cfg.max_steps = Some(20);

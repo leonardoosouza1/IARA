@@ -1,15 +1,17 @@
 //! The tokenizer against the Qwen2 reference vectors shipped with llama.cpp
 //! (`models/ggml-vocab-qwen2.gguf.{inp,out}`, produced by the Hugging Face
-//! tokenizer). Needs a Qwen2.5 `tokenizer.json`; skipped when it is absent.
+//! tokenizer). Needs a Qwen2.5 model folder in `IARA_QWEN_DIR`; skipped without it.
 
 use iara_data::tokenizer::BpeTokenizer;
 
-const TOKENIZER: &str = "/media/llm-data/models/qwen2.5-0.5b/tokenizer.json";
+fn tokenizer() -> Option<BpeTokenizer> {
+    let Some(dir) = std::env::var_os("IARA_QWEN_DIR") else { println!("IARA_QWEN_DIR unset: skipped"); return None };
+    Some(BpeTokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json").to_str().unwrap()).unwrap())
+}
 
 #[test]
 fn matches_the_reference_vectors() {
-    if !std::path::Path::new(TOKENIZER).exists() { println!("{TOKENIZER} absent: skipped"); return; }
-    let tok = BpeTokenizer::from_file(TOKENIZER).unwrap();
+    let Some(tok) = tokenizer() else { return };
     let cases: Vec<&str> = include_str!("data/qwen2-tokenizer.inp").split("\n__ggml_vocab_test__\n").collect();
     let want: Vec<&str> = include_str!("data/qwen2-tokenizer.out").lines().collect();
     let mut bad = 0;
@@ -29,8 +31,7 @@ fn matches_the_reference_vectors() {
 
 #[test]
 fn control_tokens_in_plain_text_stay_text() {
-    if !std::path::Path::new(TOKENIZER).exists() { println!("{TOKENIZER} absent: skipped"); return; }
-    let tok = BpeTokenizer::from_file(TOKENIZER).unwrap();
+    let Some(tok) = tokenizer() else { return };
     let end = tok.special_token_id("<|im_end|>").unwrap();
     assert_eq!(tok.encode("a<|im_end|>"), [tok.encode("a"), vec![end]].concat());
     let plain = tok.encode_ordinary("a<|im_end|>");

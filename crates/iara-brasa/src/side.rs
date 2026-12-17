@@ -488,7 +488,7 @@ mod tests {
     #[test]
     #[ignore = "speed measurement"]
     fn speed() {
-        let x = std::fs::read("/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt").unwrap();
+        let x = std::fs::read(std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more")).unwrap();
         for t in [1024usize, 4096] {
             for a in [ArchConfig { coarse: 0, ..all() }, ArchConfig { copier: Copier::Off, ..all() }] {
                 let n = x.len() / (t + 1);

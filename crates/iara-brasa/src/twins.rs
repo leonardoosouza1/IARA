@@ -282,7 +282,7 @@ mod tests {
     #[test]
     #[ignore = "prints examples from the local corpus"]
     fn show_real_twins() {
-        let data = std::fs::read("/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt").unwrap();
+        let data = std::fs::read(std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more")).unwrap();
         let w = 1025;
         let data = &data[..data.len() / w * w];
         let pool = SentencePool::new(data, w);

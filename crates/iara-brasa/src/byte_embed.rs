@@ -237,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn embed_layer_creation() {
         let config = BrasaConfig::tiny();
         let embed = ByteEmbed::new(&config);
@@ -246,6 +247,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn raw_embed_shape() {
         let config = BrasaConfig::tiny();
         let embed = ByteEmbed::new(&config);

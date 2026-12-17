@@ -13,7 +13,8 @@ use iara_brasa::{BrasaConfig, BrasaModel};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_hip::kernel::Args;
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 const T: usize = 1024;
 
 fn ctx() -> GpuContext {
@@ -21,7 +22,7 @@ fn ctx() -> GpuContext {
 }
 
 fn corpus(windows: usize, gpu: &mut GpuContext) -> GpuPtr {
-    let data = std::fs::read(DATA).expect("corpus");
+    let data = std::fs::read(corpus_path()).expect("corpus");
     let dev = gpu.alloc_bytes(windows * (T + 1)).unwrap();
     unsafe { gpu.copy_h2d_bytes(&data[..windows * (T + 1)], dev).unwrap(); }
     dev

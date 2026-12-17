@@ -7,11 +7,12 @@ use iara_brasa::stress::StressMode;
 use iara_brasa::{BrasaTrainConfig, BrasaTrainer};
 use iara_hip::dispatch::GpuContext;
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 const L: usize = 128;
 
 fn batch2() -> (Vec<u8>, Vec<u8>) {
-    let raw = std::fs::read(DATA).expect("dataset file");
+    let raw = std::fs::read(corpus_path()).expect("dataset file");
     let w = L + 1;
     let mut input = Vec::new();
     let mut target = Vec::new();

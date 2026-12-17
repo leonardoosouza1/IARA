@@ -9,7 +9,7 @@
 //!   matches the uninterrupted run step for step.
 //!
 //! Data and checkpoints go under `$IARA_TEST_DIR` (default
-//! `/media/llm-data/scratch/iara-train-tests`).
+//! the target folder of cargo).
 //!
 //! Run: `cargo test -p iara-train --features gpu-tests --release --test gpu_train -- --nocapture --test-threads=1`
 #![cfg(feature = "gpu-tests")]
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use iara_train::{Rng, TrainConfig, Trainer};
 
 fn test_dir(name: &str) -> PathBuf {
-    let base = std::env::var("IARA_TEST_DIR").unwrap_or_else(|_| "/media/llm-data/scratch/iara-train-tests".into());
+    let base = std::env::var("IARA_TEST_DIR").unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").into());
     let d = PathBuf::from(base).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("create test dir");

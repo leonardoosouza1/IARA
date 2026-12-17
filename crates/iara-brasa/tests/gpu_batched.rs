@@ -11,7 +11,8 @@ use iara_brasa::model::SimpleRng;
 use iara_brasa::{BrasaConfig, BrasaModel};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
-const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// The test corpus: any UTF-8 text of 5 MB or more, named by `IARA_TEST_TEXT`.
+fn corpus_path() -> String { std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more") }
 
 fn ctx() -> GpuContext {
     GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu")
@@ -35,7 +36,7 @@ fn model(cfg: BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
 
 /// Windows of `t + 1` bytes of the corpus on the device.
 fn windows(b: usize, t: usize, gpu: &mut GpuContext) -> (Vec<u8>, GpuPtr) {
-    let data = std::fs::read(DATA).expect("corpus");
+    let data = std::fs::read(corpus_path()).expect("corpus");
     let bytes = data[..b * (t + 1)].to_vec();
     let dev = gpu.alloc_bytes(bytes.len()).unwrap();
     unsafe { gpu.copy_h2d_bytes(&bytes, dev).unwrap(); }
@@ -387,7 +388,7 @@ fn liquid_is_causal() {
     let (bytes, dev) = windows(b, t, &mut gpu);
     let mut m = model(cfg, &mut gpu);
     randomise_gates(&mut m, &mut gpu);
-    let mut logits = |bytes: &[u8], m: &mut BrasaModel, gpu: &mut GpuContext| -> Vec<Vec<f32>> {
+    let logits = |bytes: &[u8], m: &mut BrasaModel, gpu: &mut GpuContext| -> Vec<Vec<f32>> {
         unsafe { gpu.copy_h2d_bytes(bytes, dev).unwrap(); }
         m.forward_eval(&io(dev, b, t), gpu);
         (0..b * t).map(|n| { let mut r = vec![0.0; 256]; m.logits_row(n, &mut r, gpu); r }).collect()

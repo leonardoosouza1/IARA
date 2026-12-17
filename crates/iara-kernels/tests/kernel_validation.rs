@@ -2,10 +2,11 @@
 //!
 //! Run with:
 //!   HSA_OVERRIDE_GFX_VERSION=10.3.0 ROCR_VISIBLE_DEVICES=0 \
-//!     cargo test --release -p iara-kernels -- kernel_validation --nocapture
+//!     cargo test --release -p iara-kernels --features gpu-tests -- kernel_validation --nocapture
 //!
 //! Each test allocates known data, runs the HIP kernel, copies back, and
 //! compares to the CPU oracle. Tolerance: 1e-4 for F32 paths, 5% for quantised.
+#![cfg(feature = "gpu-tests")]
 
 use iara_hip::{
     self, launch, launch_1d, Args, DeviceBuffer, Module,

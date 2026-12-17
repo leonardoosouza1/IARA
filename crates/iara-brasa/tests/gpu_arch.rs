@@ -430,7 +430,7 @@ fn hippocampus_controls() {
     let dev = gpu.alloc_bytes(held.len()).unwrap();
     let none = HeldOut::new(&[]);
     let cfg = |mode| ArchConfig { hippo: mode, hippo_stress: 700, ..hippo(ArchConfig::default()) };
-    let mut loss = |m: &mut BrasaModel, gpu: &mut GpuContext| -> f32 {
+    let loss = |m: &mut BrasaModel, gpu: &mut GpuContext| -> f32 {
         m.upload_windows(&held, dev, t + 1, 6, t, gpu).unwrap();
         m.eval_batches(dev, io(dev, 6, t).target, t + 1, t, 6, 6, gpu)
     };
