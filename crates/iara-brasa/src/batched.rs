@@ -469,7 +469,7 @@ pub(crate) struct Dims {
 
 impl BrasaModel {
     /// Level of block `i`.
-    fn level(&self, i: usize) -> usize { self.config.arch.level_of(i, self.blocks.len()) }
+    pub(crate) fn level(&self, i: usize) -> usize { self.config.arch.level_of(i, self.blocks.len()) }
 
     fn dims(&self, batch: usize, seq_len: usize, gpu: &GpuContext) -> Dims { self.dims_at(0, batch, seq_len, gpu) }
 
@@ -913,13 +913,49 @@ impl BrasaModel {
         }
     }
 
+    /// What the last forward left in block `i`, one row per position: the joint
+    /// projection (attention: rotated `[q | k | v]`) and the states of a liquid layer.
+    pub(crate) fn block_rows(&self, i: usize) -> (GpuPtr, GpuPtr) { (tp(&self.lb(i).qkv), tp(&self.lb(i).lse)) }
+
+    /// Conv front of the last forward (F32): bias `[D]`.
+    pub(crate) fn front_bias(&self) -> GpuPtr { tp(&self.bs().beff) }
+
+    /// Logits buffer of the last forward.
+    pub(crate) fn logits_dev(&self) -> GpuPtr { tp(&self.bs().logits) }
+
+    /// The conv front of the last forward as tables (F32): `by_byte [L, 256, D]`,
+    /// the contribution of every byte value at every lag, and `by_row [T, D]`, that
+    /// of the position table at every row (null without one). `input`: any
+    /// `rows` bytes on the device; `rows` at most the capacity of the batch.
+    pub(crate) fn front_tables(&self, by_byte: GpuPtr, by_row: GpuPtr, input: GpuPtr, rows: usize, gpu: &mut GpuContext) {
+        let (s, m) = (self.bs(), self.dims(1, rows, gpu));
+        let (d, ld) = (m.d, m.l * m.d);
+        if !by_row.is_null() {
+            // An embedding of zeros leaves the positions alone. `by_byte` is written below.
+            unsafe { gpu.fill_f32(by_byte, 0.0, 256 * d).expect("zero byte table"); }
+            let mut a = Args::new().ptr(input.0).ptr(std::ptr::null_mut::<c_void>()).ptr(by_byte.0).ptr(wp(&self.embed.pos_embed).0).ptr(tp(&s.unfold).0)
+                .dim(1).dim(rows).dim(rows).dim(d).dim(m.l);
+            unsafe {
+                gpu.launch_module_kernel(BATCH, "bb_embed_unfold_f32", grid(rows * ld / 4, 4), BLOCK as u32, 0, &mut a).expect("bb_embed_unfold_f32");
+                gpu.gemm_f32(tp(&s.unfold), tp(&s.folded), by_row, rows, d, ld, 1.0, 0.0, false, true).expect("position table of the front");
+            }
+        }
+        for j in 0..m.l {
+            unsafe {
+                iara_hip::blas::sgemm_strided(gpu.blas(), false, true, 256, d as i32, d as i32, 1.0, 0.0,
+                    tp(&s.tab).0 as *const f32, d as i32, off(tp(&s.folded), j * d).0 as *const f32, ld as i32,
+                    off(by_byte, j * 256 * d).0 as *mut f32, d as i32).expect("byte table of the front");
+            }
+        }
+    }
+
     /// Buffers of block `i` (shared by every block in recompute mode).
     fn lb(&self, i: usize) -> &LayerBufs {
         let s = self.bs();
         &s.layers[if s.recompute { 0 } else { i }]
     }
 
-    fn rms<'a>(nl: &'a NormLayer) -> &'a iara_nn::norm::RmsNorm {
+    pub(crate) fn rms<'a>(nl: &'a NormLayer) -> &'a iara_nn::norm::RmsNorm {
         match nl {
             NormLayer::RMS(r) => r,
             NormLayer::LN(_) => panic!("batched step needs RMSNorm"),

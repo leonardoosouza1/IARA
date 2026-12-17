@@ -33,7 +33,7 @@ const COPY_PARTS: usize = 1024;
 const COPY_BIAS: f32 = -2.0;
 
 /// Launch a kernel of `brasa_arch.hip`.
-fn launch(name: &'static str, blocks: u32, threads: usize, a: &mut Args, gpu: &mut GpuContext) {
+pub(crate) fn launch(name: &'static str, blocks: u32, threads: usize, a: &mut Args, gpu: &mut GpuContext) {
     // SAFETY: the callers pass the kernel's signature (checked by the loader
     // against the compiled one) and buffers sized by `ensure_batch`.
     unsafe { gpu.launch_module_kernel(ARCH, name, blocks, threads as u32, 0, a) }.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -49,18 +49,18 @@ struct SideSet { bytes: usize, stride: usize, t: usize, windows: usize, dev: Gpu
 /// down: row  += down @ RMSNorm(last block closed at or before the row)
 /// ```
 pub struct ScaleLink {
-    up: Param,
-    up_norm: Param,
-    down: Param,
-    down_norm: Param,
+    pub(crate) up: Param,
+    pub(crate) up_norm: Param,
+    pub(crate) down: Param,
+    pub(crate) down_norm: Param,
     // Forward activations: rows before `up`, gathered rows, blocks before `down`.
-    x: Tensor,
-    rstd_x: Tensor,
+    pub(crate) x: Tensor,
+    pub(crate) rstd_x: Tensor,
     last: Tensor,
     mean: Tensor,
     y: Tensor,
     rstd_y: Tensor,
-    n_y: Tensor,
+    pub(crate) n_y: Tensor,
     /// Gradient of the blocks, and its copy in the format of the products.
     dx: Tensor,
     dx_h: Tensor,
@@ -71,9 +71,9 @@ pub struct ScaleLink {
 /// Liquid layer next to the attention of one block (kernels `liquid_par_*`).
 pub struct ParallelLiquid {
     /// `[z | g | a]` projection, `[3 S, d]`.
-    input: Param,
+    pub(crate) input: Param,
     /// Bias of the time gate `a`: one time constant per channel at the start.
-    bias: Param,
+    pub(crate) bias: Param,
     /// `[d, S]`.
     output: Param,
     /// Gain per output channel of the attention and of the liquid layer.
@@ -81,7 +81,7 @@ pub struct ParallelLiquid {
     gain_liquid: Param,
     /// Both output matrices with their gains folded in (format of the products).
     folded_attn: Tensor,
-    folded_liquid: Tensor,
+    pub(crate) folded_liquid: Tensor,
 }
 
 /// Activations of one parallel liquid layer.
@@ -494,6 +494,9 @@ impl BrasaModel {
         let a = self.arch.as_ref()?;
         Some((a, a.liquid.get(i)?.as_ref()?))
     }
+
+    /// States `[rows, S]` that the last forward left in the parallel liquid layer of block `i`.
+    pub(crate) fn parallel_states(&self, i: usize) -> GpuPtr { tp(&self.liquid_bufs(i).h) }
 
     fn liquid_bufs(&self, i: usize) -> &LiquidBufs {
         let a = self.arch.as_ref().expect("parallel liquid");

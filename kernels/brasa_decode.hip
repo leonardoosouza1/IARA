@@ -1,0 +1,231 @@
+// brasa_decode.hip — One new byte per sequence, from cached state (cache.rs).
+//
+// Every buffer holds one row per sequence (slot) b < NB; what earlier rows left
+// behind lives in the key/value tables, the liquid states and the running sums.
+// The arithmetic is that of the whole-window kernels (brasa_batch.hip,
+// flash_train.hip, liquid.hip, brasa_arch.hip), restricted to the last row, F32.
+//
+// The host describes the step in `ctl`, BD_SEQ ints per slot. A slot whose level
+// is off is left untouched by every kernel of that level: a word block runs only
+// for the slots whose word closed with this byte.
+//
+// Deterministic: fixed order, no atomics; grids depend on the problem size only.
+#include "common.h"
+
+#define BD_INLINE __device__ __forceinline__
+#define BD_KERNEL extern "C" __global__ __launch_bounds__(256, 4)
+
+#define BD_SEQ   32
+#define BD_ROW   0    // [3] row written on level 0, 1, 2
+#define BD_ON    3    // [3] 1 = the level has a new row
+#define BD_OPEN  6    // [2] rows of level 0, 1 in their open block, the new one included
+#define BD_FIRST 8    // first byte row that the new one attends to
+//               12      [2] copy candidates, 4 x u16 (read by cp_mix of brasa_arch.hip)
+#define BD_BYTES 16   // [16] the last bytes, newest first, -1 = before the window
+
+BD_INLINE const int* bd_slot(const int* ctl, int b) { return ctl + b * BD_SEQ; }
+BD_INLINE float bd_sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+BD_INLINE float4 bd_add4(float4 a, float4 b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+BD_INLINE float4 bd_axpy4(float4 a, float f, float4 b) { return {a.x + f * b.x, a.y + f * b.y, a.z + f * b.z, a.w + f * b.w}; }
+BD_INLINE float bd_dot4(float4 a, float4 b) { return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w); }
+
+// ---- Conv front: x[b] = beff + sum_j F[j, byte(t - j)] + G[t] ----
+// F[j, v] = M_j tab[v]: what byte value v contributes at lag j (the folded front
+// is linear in the embedding). G[t] = the same for the position table, or NULL.
+BD_KERNEL void bd_front(const int* __restrict__ ctl, const float* __restrict__ beff, const float* __restrict__ F,
+                        const float* __restrict__ G, float* __restrict__ x, int NB, int D, int L) {
+    GS_LOOP_VEC4(i, NB * D) {
+        const int b = i / D, c = i % D;
+        const int* s = bd_slot(ctl, b);
+        if (!s[BD_ON]) continue;
+        float4 v = load_float4(beff + c);
+        for (int j = 0; j < L; j++) {
+            const int y = s[BD_BYTES + j];
+            if (y >= 0) v = bd_add4(v, load_float4(F + (size_t)(j * 256 + y) * D + c));
+        }
+        if (G) v = bd_add4(v, load_float4(G + (size_t)s[BD_ROW] * D + c));
+        store_float4(x + i, v);
+    }
+}
+
+// ---- Residual add + RMSNorm: x += a (a may be NULL), y = x * rs * g. One block per slot ----
+// one_first: y[0] = 1, the constant input of a liquid layer.
+// sum (may be NULL): running sum of y over the open block of this level; when the
+// block closes, its mean becomes the residual row of the level above.
+BD_KERNEL void bd_norm(const int* __restrict__ ctl, int level, const float* __restrict__ a, float* __restrict__ x,
+                       float* __restrict__ y, const float* __restrict__ g, int one_first,
+                       float* __restrict__ sum, float* __restrict__ above, int NB, int D, float eps) {
+    __shared__ float sh[32];
+    const int b = blockIdx.x;
+    if (b >= NB) return;
+    const int* s = bd_slot(ctl, b);
+    if (!s[BD_ON + level]) return;
+    const size_t o = (size_t)b * D;
+    float ss = 0.f;
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        float v = x[o + c];
+        if (a) { v += a[o + c]; x[o + c] = v; }
+        ss += v * v;
+    }
+    const float rs = rsqrtf(block_sum_f32(ss, sh) / (float)D + eps);
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        float v = x[o + c] * rs * g[c];
+        if (one_first && c == 0) v = 1.f;
+        y[o + c] = v;
+        if (sum) {
+            const int open = s[BD_OPEN + level];
+            if (open > 1) v += sum[o + c];
+            sum[o + c] = v;
+            if (s[BD_ON + level + 1]) above[o + c] = v / (float)open;
+        }
+    }
+}
+
+// ---- y[b] (add ? += : =) W x[b], W [M, K], K a multiple of 4. One wave per row ----
+// The slots share every read of W. GLU: W = [gate | up], y = silu(gate) * up, M outputs.
+template <int NB, bool GLU>
+BD_INLINE void bd_gemv(const int* __restrict__ ctl, int level, const float* __restrict__ x, const float* __restrict__ W,
+                       float* __restrict__ y, int M, int K, int add) {
+    const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
+    for (int m = blockIdx.x * wpb + threadIdx.x / WAVE; m < M; m += gridDim.x * wpb) {
+        const float *w = W + (size_t)m * K, *u = w + (size_t)M * K;
+        float p[NB], q[NB];
+#pragma unroll
+        for (int b = 0; b < NB; b++) p[b] = q[b] = 0.f;
+        for (int k = lane * 4; k < K; k += WAVE * 4) {
+            const float4 w4 = load_float4(w + k);
+            const float4 u4 = GLU ? load_float4(u + k) : w4;
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                const float4 v = load_float4(x + (size_t)b * K + k);
+                p[b] += bd_dot4(w4, v);
+                if (GLU) q[b] += bd_dot4(u4, v);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            float r = wave_sum_f32(p[b]);
+            if (GLU) r = r / (1.f + __expf(-r)) * wave_sum_f32(q[b]);
+            if (lane == 0 && bd_slot(ctl, b)[BD_ON + level]) {
+                float* o = y + (size_t)b * M + m;
+                *o = add ? *o + r : r;
+            }
+        }
+    }
+}
+#define BD_GEMV(NB)                                                                                              \
+BD_KERNEL void bd_gemv_##NB(const int* __restrict__ ctl, int level, const float* __restrict__ x,                 \
+        const float* __restrict__ W, float* __restrict__ y, int M, int K, int add) {                             \
+    bd_gemv<NB, false>(ctl, level, x, W, y, M, K, add);                                                          \
+}                                                                                                                \
+BD_KERNEL void bd_glu_##NB(const int* __restrict__ ctl, int level, const float* __restrict__ x,                  \
+        const float* __restrict__ W, float* __restrict__ y, int M, int K, int add) {                             \
+    bd_gemv<NB, true>(ctl, level, x, W, y, M, K, add);                                                           \
+}
+BD_GEMV(1)
+BD_GEMV(4)
+BD_GEMV(8)
+
+// ---- Attention of the new row over the cached ones. One block per slot and head ----
+// X [NB, (H + 2 KV) DH] = [q | k | v], not rotated. Kc, Vc [NB, KV, R, DH]: keys
+// (rotated) and values of every row; the new row is added to them here.
+// Launch with R * 4 bytes of dynamic LDS.
+BD_KERNEL void bd_attn(const int* __restrict__ ctl, int level, const float* __restrict__ X, float* __restrict__ Kc,
+                       float* __restrict__ Vc, float* __restrict__ O, const float* __restrict__ cs, const float* __restrict__ sn,
+                       int NB, int H, int KV, int DH, int R, float scale) {
+    extern __shared__ float p[];
+    __shared__ float q[64], k[64], sh[32];
+    __shared__ float4 part[256];
+    const int tid = threadIdx.x, b = blockIdx.x / H, h = blockIdx.x % H;
+    if (b >= NB) return;
+    const int* s = bd_slot(ctl, b);
+    if (!s[BD_ON + level]) return;
+    const int t = s[BD_ROW + level], first = level == 0 ? s[BD_FIRST] : 0;
+    const int per = H / KV, hk = h / per, half = DH / 2, n4 = DH / 4;
+    const float* row = X + (size_t)b * (H + 2 * KV) * DH;
+    const float *xq = row + h * DH, *xk = row + (H + hk) * DH, *xv = row + (H + KV + hk) * DH;
+    const size_t head = (size_t)(b * KV + hk) * R * DH;
+    float *K = Kc + head, *V = Vc + head;
+    // The heads that share k and v all rotate k; one of them stores the row.
+    if (tid < half) {
+        const float co = cs[(size_t)t * half + tid], si = sn[(size_t)t * half + tid];
+        q[tid]        = (xq[tid] * co - xq[tid + half] * si) * scale;
+        q[tid + half] = (xq[tid + half] * co + xq[tid] * si) * scale;
+        const float k0 = xk[tid] * co - xk[tid + half] * si, k1 = xk[tid + half] * co + xk[tid] * si;
+        k[tid] = k0;
+        k[tid + half] = k1;
+        if (h % per == 0) {
+            K[(size_t)t * DH + tid] = k0;
+            K[(size_t)t * DH + tid + half] = k1;
+            V[(size_t)t * DH + tid] = xv[tid];
+            V[(size_t)t * DH + tid + half] = xv[tid + half];
+        }
+    }
+    __syncthreads();
+    const float4* q4 = (const float4*)q;
+    float m = -INFINITY;
+    for (int j = first + tid; j <= t; j += blockDim.x) {
+        const float4* r = (const float4*)(K + (size_t)j * DH);
+        float d = 0.f;
+        if (j == t) { for (int c = 0; c < n4; c++) d += bd_dot4(q4[c], ((const float4*)k)[c]); }
+        else        { for (int c = 0; c < n4; c++) d += bd_dot4(q4[c], r[c]); }
+        p[j - first] = d;
+        m = fmaxf(m, d);
+    }
+    m = block_max_f32(m, sh);
+    float l = 0.f;
+    for (int j = first + tid; j <= t; j += blockDim.x) {
+        const float e = __expf(p[j - first] - m);
+        p[j - first] = e;
+        l += e;
+    }
+    l = block_sum_f32(l, sh);
+    // Thread = (four channels, every `lines`-th row).
+    const int c4 = tid % n4, lines = blockDim.x / n4;
+    float4 o = {0.f, 0.f, 0.f, 0.f};
+    for (int j = first + tid / n4; j <= t; j += lines)
+        o = bd_axpy4(o, p[j - first], load_float4((j == t ? xv : V + (size_t)j * DH) + c4 * 4));
+    part[tid] = o;
+    __syncthreads();
+    if (tid < n4) {
+        float4 r = {0.f, 0.f, 0.f, 0.f};
+        for (int i = 0; i < lines; i++) r = bd_axpy4(r, 1.f / l, part[i * n4 + tid]);
+        store_float4(O + ((size_t)b * H + h) * DH + tid * 4, r);
+    }
+}
+
+// ---- Liquid layer: h = (1 - a) h + a z, y = h silu(g), x = [z | g | l] ----
+// par: a = sigmoid(l + bias); otherwise sigmoid(bias) with a bias, sigmoid(l) without.
+BD_KERNEL void bd_liquid(const int* __restrict__ ctl, int level, const float* __restrict__ x, const float* __restrict__ bias,
+                         int par, float* __restrict__ h, float* __restrict__ y, int NB, int S) {
+    GS_LOOP(i, NB * S) {
+        const int b = i / S, s = i % S;
+        if (!bd_slot(ctl, b)[BD_ON + level]) continue;
+        const float* r = x + (size_t)b * 3 * S + s;
+        const float a = bd_sigmoid(par ? r[2 * S] + bias[s] : (bias ? bias[s] : r[2 * S]));
+        const float v = (1.f - a) * h[i] + a * r[0], g = r[S];
+        h[i] = v;
+        y[i] = v * g * bd_sigmoid(g);
+    }
+}
+
+// ---- After a whole-window pass: rows of keys and values of one sequence into slot b ----
+// X [rows, (H + 2 KV) DH] = [q | k | v], k already rotated.
+BD_KERNEL void bd_keep_kv(const float* __restrict__ X, float* __restrict__ Kc, float* __restrict__ Vc,
+                          int b, int rows, int R, int H, int KV, int DH) {
+    GS_LOOP_VEC4(i, rows * 2 * KV * DH) {
+        const int c = i % DH, e = i / DH, hk = e % (2 * KV), r = e / (2 * KV);
+        const float4 v = load_float4(X + ((size_t)r * (H + 2 * KV) + H + hk) * DH + c);
+        store_float4((hk < KV ? Kc : Vc) + ((size_t)(b * KV + hk % KV) * R + r) * DH + c, v);
+    }
+}
+
+// ---- Same for the open block: sum of the normalised rows [r0, r1) ----
+BD_KERNEL void bd_keep_sum(const float* __restrict__ x, const float* __restrict__ rstd, const float* __restrict__ g,
+                           float* __restrict__ sum, int r0, int r1, int D) {
+    GS_LOOP(c, D) {
+        float v = 0.f;
+        for (int r = r0; r < r1; r++) v += x[(size_t)r * D + c] * rstd[r] * g[c];
+        sum[c] = v;
+    }
+}

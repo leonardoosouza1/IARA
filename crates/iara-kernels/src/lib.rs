@@ -12,6 +12,7 @@
 //! | `adam`       | AdamW, gradient clipping, anchor pull |
 //! | `attention`  | RoPE, causal softmax, QKV attention fwd/bwd |
 //! | `brasa_batch` | Whole-batch BRASA training step (embedding, norms, loss, stress weights, optimizer) |
+//! | `brasa_decode` | One new BRASA byte from cached state |
 //! | `flash_train` | Causal attention fwd/bwd for training without a T x T matrix |
 //! | `flash_ft`   | The same for wide heads (d_head 64 and 128), used by fine-tuning |
 //! | `qwen_ft`    | Whole-batch fine-tuning step for Qwen2-style models (F32 and F16 products) |

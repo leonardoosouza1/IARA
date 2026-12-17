@@ -40,6 +40,7 @@
 pub mod arch;
 pub mod batched;
 pub mod byte_embed;
+pub mod cache;
 pub mod conv_ngram;
 pub mod config;
 pub mod data;
