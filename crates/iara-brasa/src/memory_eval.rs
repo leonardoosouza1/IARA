@@ -1,4 +1,4 @@
-//! Evaluation of BRASA checkpoints with byte-addressed let mem = self.memory.as_mut().ok_or("no memory in this model")?;emories.
+//! Evaluation of BRASA checkpoints with byte-addressed memories.
 //!
 //! Counts are not stored in checkpoints: they are a function of the training
 //! file, so they are rebuilt by feeding its batches in the training order.

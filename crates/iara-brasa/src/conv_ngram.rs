@@ -8,7 +8,6 @@
 //! Causal masking ensures that position i only sees bytes 0..=i.
 
 use std::ffi::c_void;
-use std::mem::size_of;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_tensor::{DType, Tensor, TensorView};
@@ -294,6 +293,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn causal_conv_creation() {
         let conv = CausalConv1d::new("test_conv", 64, 3, DType::F32);
         assert_eq!(conv.kernel_size, 3);
@@ -302,6 +302,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn conv_ngram_creation() {
         let config = BrasaConfig::tiny();
         let ngram = ConvNgram::new(&config);
@@ -311,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn conv_ngram_param_count() {
         let config = BrasaConfig::tiny();
         let ngram = ConvNgram::new(&config);

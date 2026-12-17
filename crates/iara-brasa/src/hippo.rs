@@ -142,7 +142,7 @@ impl Hippocampus {
 
     pub(crate) fn ensure(&mut self, b: usize, t: usize, gpu: &mut GpuContext) {
         if self.keys.is_null() {
-            let mut get = |each: usize| gpu.alloc_bytes(self.entries * each).unwrap_or_else(|e| panic!("hippocampus of {} entries: {e}", self.entries));
+            let get = |each: usize| gpu.alloc_bytes(self.entries * each).unwrap_or_else(|e| panic!("hippocampus of {} entries: {e}", self.entries));
             (self.keys, self.vals, self.count) = (get(D), get(V), get(4));
         }
         let nb = b * level_rows(t, 1);

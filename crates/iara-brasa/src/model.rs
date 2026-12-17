@@ -931,7 +931,6 @@ impl BrasaModel {
         Ok(missing)
     }
 
-    /// Initialize the Adam step counter on GPU.
     /// Get (or lazily allocate) the batch loss accumulator on GPU.
     pub fn loss_accum_dev(&mut self, gpu: &mut GpuContext) -> GpuPtr {
         if self.loss_accum_dev.is_null() {
@@ -941,6 +940,7 @@ impl BrasaModel {
         self.loss_accum_dev
     }
 
+    /// Initialize the Adam step counter on GPU.
     pub fn init_adam(&mut self, gpu: &mut GpuContext) {
         self.adam_step_dev = gpu.alloc_f32(1).expect("alloc adam step");
         unsafe {
@@ -1774,6 +1774,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn tiny_model_creation() {
         let config = BrasaConfig::tiny();
         let model = BrasaModel::new(config);
@@ -1782,6 +1783,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn model_params_collected() {
         let config = BrasaConfig::tiny();
         let model = BrasaModel::new(config);
@@ -1792,6 +1794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn model_summary_contains_brasa() {
         let model = BrasaModel::new(BrasaConfig::tiny());
         let s = model.summary();
@@ -1809,6 +1812,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn head_output_is_256() {
         let model = BrasaModel::new(BrasaConfig::tiny());
         assert_eq!(model.head.out_features(), BrasaConfig::VOCAB_SIZE);

@@ -166,23 +166,30 @@ impl CheckpointWriter {
 
     /// Wait for the checkpoint being written, if any, and report it.
     pub fn wait(&mut self) {
-        let Some(h) = self.busy.take() else { return };
-        match h.join() {
-            Ok((s, r)) => {
-                self.idle = Some(s);
-                match r {
-                    Ok(text) => println!("{text}"),
-                    Err(e) => println!("CHECKPOINT FAILED, the run goes on: {e}"),
-                }
-            }
-            Err(_) => println!("CHECKPOINT FAILED, the run goes on: the writer panicked"),
-        }
+        if let Err(e) = self.finish() { println!("{e}; the run goes on"); }
         std::io::stdout().flush().ok();
+    }
+
+    /// Wait for the checkpoint being written, if any: an error if it was not written.
+    pub fn finish(&mut self) -> Result<(), String> {
+        let Some(h) = self.busy.take() else { return Ok(()) };
+        let (s, r) = h.join().map_err(|_| "CHECKPOINT FAILED: the writer panicked".to_string())?;
+        self.idle = Some(s);
+        println!("{}", r.map_err(|e| format!("CHECKPOINT FAILED: {e}"))?);
+        Ok(())
     }
 }
 
 impl Drop for CheckpointWriter {
     fn drop(&mut self) { self.wait(); }
+}
+
+/// Create `dir` if needed and check that files can be written there: better
+/// before the training than at its first checkpoint.
+pub fn check_writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".iara-write-test-{}", std::process::id()));
+    std::fs::create_dir_all(dir).and_then(|()| File::create(&probe)).and_then(|_| std::fs::remove_file(&probe))
+        .map_err(|e| format!("cannot write checkpoints to {}: {e}", dir.display()))
 }
 
 fn file(dir: &Path, step: u64, ext: &str) -> PathBuf { dir.join(format!("brasa-step-{step}.{ext}")) }

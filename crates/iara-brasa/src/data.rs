@@ -101,13 +101,6 @@ impl ByteDataset {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    /// Read one byte at the given index.
-    #[inline]
-    fn byte_at(&self, idx: usize) -> u8 {
-        debug_assert!(idx < self.len);
-        unsafe { *self.ptr.add(idx) }
-    }
-
     /// Total number of non-overlapping samples for the given `seq_len`.
     pub fn num_samples(&self, seq_len: usize) -> usize {
         let window = seq_len + 1;

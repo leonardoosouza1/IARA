@@ -54,6 +54,7 @@ pub fn run(config: BrasaConfig, memory: crate::memory::MemoryConfig, seen_in: Op
     let window = seq_len + 1;
     let n = data.len() / window;
     if n == 0 { return Err(format!("the held-out file is shorter than one window ({window} bytes)")); }
+    if opts.samples > 0 && seq_len < PROMPT { return Err(format!("samples start from {PROMPT} bytes: windows of {seq_len} are too short")); }
     let mut model = BrasaModel::with_memory(config, memory);
     println!("{}", model.summary());
     model.init_weights(1, gpu);
@@ -75,10 +76,9 @@ pub fn run(config: BrasaConfig, memory: crate::memory::MemoryConfig, seen_in: Op
         println!("piece {p} | windows {} | bpb {:.6}", piece.len(), bits(piece.iter().sum::<f64>() / piece.len() as f64));
     }
     mechanism(&mut model, &data[..n * window], dev, seq_len, opts.draws > 0, gpu)?;
-    if opts.draws == 0 { model.forget_windows(dev, gpu); return unsafe { gpu.free(dev).map_err(|e| e.to_string()) }; }
 
-    let pool = SentencePool::new(data, window);
-    for kind in Corruption::PROBED {
+    let pool = if opts.draws > 0 { SentencePool::new(data, window) } else { SentencePool::new(&[], window) };
+    for kind in Corruption::PROBED.into_iter().filter(|_| opts.draws > 0) {
         let mut rng = SimpleRng::new(opts.seed ^ (kind as u64 + 1) << 32);
         let (mut bytes, mut source) = (Vec::new(), Vec::new());
         let mut twin = vec![0u8; window];

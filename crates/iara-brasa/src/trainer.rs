@@ -56,6 +56,8 @@ pub struct BrasaTrainConfig {
     pub ckpt_every: usize,
     /// Checkpoint output directory.
     pub ckpt_dir: PathBuf,
+    /// Save a checkpoint of the last step when the run ends.
+    pub save_final: bool,
     /// Keep this many newest checkpoints plus the first of every clock hour (0 = keep all).
     pub keep_last: usize,
     /// Continue from the newest checkpoint of this directory.
@@ -164,7 +166,8 @@ impl BrasaTrainConfig {
             weight_decay: 0.01,
             log_every: 10,
             ckpt_every: 0,
-            ckpt_dir: PathBuf::from("/media/llm-data/models/brasa-ckpt"),
+            ckpt_dir: std::env::temp_dir().join("iara-brasa-test"),
+            save_final: false,
             keep_last: 0,
             resume: None,
             stop: Default::default(),
@@ -738,11 +741,18 @@ impl BrasaTrainer {
         Ok(())
     }
 
+    /// Error when a held-out text of `len` bytes is too short to be scored.
+    fn one_window(&self, path: &std::path::Path, len: usize) -> Result<(), String> {
+        let window = self.config.model.max_seq_len + 1;
+        if len >= window { return Ok(()); }
+        Err(format!("held-out text {}: {len} bytes, one window takes {window}", path.display()))
+    }
+
     /// Upload the held-out file once and set up stress logging/replay.
     fn prepare_run(&mut self, gpu: &mut GpuContext) -> Result<(), String> {
         if let Some(a) = self.model.arch.as_mut().filter(|a| a.hippo.is_some()) {
             let mut texts = Vec::new();
-            for p in [&self.config.val_path, &self.config.val2_path].into_iter().flatten() {
+            for p in [&self.config.val_path, &self.config.val2_path, &self.config.extra_val].into_iter().flatten() {
                 texts.push(std::fs::read(p).map_err(|e| format!("cannot read held-out text: {e}"))?);
             }
             a.held_out = Some(std::sync::Arc::new(crate::hippo::HeldOut::new(&texts.iter().map(|t| &t[..]).collect::<Vec<_>>())));
@@ -750,6 +760,7 @@ impl BrasaTrainer {
         }
         if let Some(path) = &self.config.val_path {
             let data = std::fs::read(path).map_err(|e| format!("cannot read val data: {e}"))?;
+            self.one_window(path, data.len())?;
             let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val: {e}"))?;
             let t = self.config.model.max_seq_len;
             self.model.upload_windows(&data, ptr, t + 1, data.len() / (t + 1), t, gpu)?;
@@ -761,6 +772,7 @@ impl BrasaTrainer {
         if let Some(path) = &self.config.val2_path {
             let mut data = std::fs::read(path).map_err(|e| format!("cannot read second val data: {e}"))?;
             data.truncate(self.config.val2_bytes.unwrap_or(usize::MAX));
+            self.one_window(path, data.len())?;
             let ptr = gpu.alloc_bytes(data.len()).map_err(|e| format!("alloc val2: {e}"))?;
             let t = self.config.model.max_seq_len;
             self.model.upload_windows(&data, ptr, t + 1, data.len() / (t + 1), t, gpu)?;
@@ -1037,6 +1049,7 @@ impl BrasaTrainer {
         }
         self.model.precision = prec;
         self.ensure_gpu_init(gpu);
+        if self.config.save_final || self.config.ckpt_every > 0 { crate::resume::check_writable(&self.config.ckpt_dir)?; }
         self.prepare_run(gpu)?;
         if prec != Precision::F32 {
             println!("  precision: {} matrix products with F32 sums; everything else F32; initial loss scale {}",
@@ -1086,6 +1099,9 @@ impl BrasaTrainer {
                 return Err(format!("--total-steps {n}: the data gives {} steps in {} epoch(s)", self.total_steps, self.config.epochs));
             }
             self.total_steps = n;
+        }
+        if self.total_steps == 0 {
+            return Err(format!("nothing to train on: {} bytes and {} epoch(s), one window takes {stride} bytes", dataset.len(), self.config.epochs));
         }
         println!("  total_steps={} (cosine decay horizon)", self.total_steps);
 
@@ -1389,10 +1405,11 @@ impl BrasaTrainer {
         if self.config.sample_every > 0 && self.last_sample_step != self.global_step {
             self.write_samples(gpu)?;
         }
-        if self.config.ckpt_every > 0 || stopped.is_some() {
+        if self.config.save_final || self.config.ckpt_every > 0 || stopped.is_some() {
             self.checkpoint(&mut writer, data_len, gpu)?;
         }
-        writer.wait();
+        // The run goes on after a failed write, but must not end as a success without its last checkpoint.
+        writer.finish()?;
 
         // Final metrics.
         if self.accum_count > 0 {
@@ -1660,8 +1677,12 @@ impl BrasaTrainer {
 
     /// Save the current step: the resumable format where it applies.
     fn checkpoint(&mut self, writer: &mut crate::resume::CheckpointWriter, data_len: usize, gpu: &mut GpuContext) -> Result<(), String> {
-        if !self.resumable() { return self.save_checkpoint(); }
         if self.last_ckpt_step == self.global_step { return Ok(()); }
+        if !self.resumable() {
+            self.save_checkpoint()?;
+            self.last_ckpt_step = self.global_step;
+            return Ok(());
+        }
         let t = Instant::now();
         writer.save(self.global_step, self.state_header(data_len), &self.model, gpu)?;
         self.last_ckpt_step = self.global_step;
@@ -1874,6 +1895,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn lr_warmup() {
         let cfg = BrasaTrainConfig::tiny_test("/dev/null");
         let mut trainer = BrasaTrainer::new(cfg);
@@ -1889,6 +1911,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn lr_cosine_decay() {
         let cfg = BrasaTrainConfig::tiny_test("/dev/null");
         let mut trainer = BrasaTrainer::new(cfg);
@@ -1901,6 +1924,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "gpu-tests"), ignore = "allocates on the GPU: needs --features gpu-tests")]
     fn model_summary_prints() {
         let cfg = BrasaTrainConfig::tiny_test("/dev/null");
         let trainer = BrasaTrainer::new(cfg);
@@ -1922,8 +1946,7 @@ mod large_file_tests {
     fn windows_past_4_and_16_gb() {
         let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
         let (b, stride) = (2usize, 1025usize);
-        let text = std::fs::read("/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt")
-            .or_else(|_| std::fs::read("/root/work/data/brasa-e1-5mb.txt")).expect("corpus");
+        let text = std::fs::read(std::env::var("IARA_TEST_TEXT").expect("set IARA_TEST_TEXT to a text file of 5 MB or more")).expect("corpus");
         let dir = std::env::var("IARA_TEST_DIR").expect("set IARA_TEST_DIR to a folder with sparse-file support");
         let path = std::path::Path::new(&dir).join("iara_sparse.bin");
         let mut f = std::fs::File::create(&path).unwrap();

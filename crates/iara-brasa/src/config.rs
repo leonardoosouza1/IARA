@@ -260,6 +260,11 @@ impl BrasaConfig {
         if let Some(v) = get_f32(json, "norm_eps")? { c.norm_eps = v; }
         if let Some(v) = get_usize(json, "byte_embed_dim")? { c.byte_embed_dim = v; }
 
+        for (name, v) in [("d_model", c.d_model), ("n_layers", c.n_layers), ("n_heads", c.n_heads), ("n_kv_heads", c.n_kv_heads),
+            ("d_ff", c.d_ff), ("max_seq_len", c.max_seq_len), ("byte_embed_dim", c.byte_embed_dim)] {
+            if v == 0 { return Err(format!("'{name}' must be at least 1")); }
+        }
+
         let a = &mut c.arch;
         match get_val(json, "copier") {
             None | Some("off") => {}
@@ -269,7 +274,7 @@ impl BrasaConfig {
         }
         match get_val(json, "liquid_parallel") {
             None | Some("none") => {}
-            Some("all") => a.liquid_parallel = (1u64 << c.n_layers) - 1,
+            Some("all") => a.liquid_parallel = if c.n_layers < 64 { (1u64 << c.n_layers) - 1 } else { return Err("'liquid_parallel': all takes at most 63 blocks".into()) },
             Some(v) => a.liquid_parallel = v.parse().map_err(|_| format!("'liquid_parallel': expected all, none or a bit mask, got '{v}'"))?,
         }
         if a.liquid_parallel != 0 { c.liquid_tau = (8, 2048); }
@@ -407,6 +412,15 @@ mod tests {
         assert_eq!(c.d_model % c.n_heads, 0);
         assert_eq!(c.n_heads % c.n_kv_heads, 0);
         assert!(c.approx_params() > 0);
+    }
+
+    #[test]
+    fn shapes_that_cannot_exist_are_errors() {
+        for bad in [r#"{"n_heads": 0}"#, r#"{"n_kv_heads": 0}"#, r#"{"n_layers": 0}"#, r#"{"max_seq_len": 0}"#,
+            r#"{"n_layers": 64, "liquid_parallel": "all"}"#, r#"{"n_layers": 4294967360, "liquid_parallel": "all"}"#] {
+            assert!(BrasaConfig::from_json(bad).is_err(), "{bad}");
+        }
+        assert_eq!(BrasaConfig::from_json(r#"{"n_layers": 63, "liquid_parallel": "all"}"#).unwrap().arch.liquid_parallel, u64::MAX >> 1);
     }
 
     #[test]

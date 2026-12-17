@@ -452,9 +452,9 @@ pub(crate) struct Dims {
     pub(crate) wave: usize,
     /// Format of the matrix products and of the buffers around them.
     pub(crate) prec: Precision,
-    /// Concurrent parts of each matrix product (index: `QKV`, `OUT`, ...).
     /// Attention on the matrix cores, when this build, format and shape allow it.
     pub(crate) mfma: Option<&'static MfmaKernels>,
+    /// Concurrent parts of each matrix product (index: `QKV`, `OUT`, ...).
     pub(crate) parts: [Parts; ROLES],
     /// Level of the rows (0 = bytes) and positions a row attends to (0 = all).
     pub(crate) level: usize,
@@ -1215,7 +1215,6 @@ impl BrasaModel {
     pub fn forward_batch(&mut self, io: &BatchInput, stress: &StressArgs, gpu: &mut GpuContext) {
         self.forward_impl(io, stress, true, gpu);
     }
-
 
     /// Sum over `n_windows` consecutive samples of the mean loss per sample,
     /// forward only, in batches of at most `batch`. One scalar D2H.
