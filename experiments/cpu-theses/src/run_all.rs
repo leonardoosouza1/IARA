@@ -1,13 +1,13 @@
 //! Full battery: T1 grid, T2 and T3 in a 4-thread job queue, then CSV + HTML report.
 
 use crate::plot::{line_chart, Series, PALETTE};
-use crate::{t1, t2, DATA};
+use crate::{t1, t2, data};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// Output directory.
-pub const OUT: &str = "/media/llm-data/universe-runs/brasa-cpu-teses-1215";
+pub const OUT: &str = "runs/cpu-theses";
 /// Label-noise levels (std of Gaussian noise added to training targets; clean teacher output std is about 0.75).
 pub const NOISES: [f32; 3] = [0.1, 0.5, 1.0];
 /// T1 seeds.
@@ -128,7 +128,7 @@ pub fn run_all() {
     let t_start = Instant::now();
     std::fs::create_dir_all(OUT).unwrap();
     let log = Mutex::new(std::fs::File::create(format!("{OUT}/run.log")).unwrap());
-    let corpus = t2::load(DATA);
+    let corpus = t2::load(&data());
     let mut jobs = Vec::new();
     for s in 0..T2_SEEDS {
         jobs.push(Job::T2 { seed: s });

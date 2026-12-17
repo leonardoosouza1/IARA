@@ -1,13 +1,13 @@
 //! Round 2 battery: adapted garimpo (G1, G2) and adapted stress (S1, S2, S3), report in round2/.
 
 use crate::plot::{line_chart, Series, PALETTE};
-use crate::{t1, t2, t2b, DATA};
+use crate::{t1, t2, t2b, data};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// Output directory of round 2.
-pub const OUT: &str = "/media/llm-data/universe-runs/brasa-cpu-teses-1215/round2";
+pub const OUT: &str = "runs/cpu-theses/round2";
 const NOISES: [f32; 3] = [0.1, 0.5, 1.0];
 const T1_SEEDS: u64 = 5;
 const T2_SEEDS: u64 = 5;
@@ -153,7 +153,7 @@ pub fn run_round2() {
     let t0 = Instant::now();
     std::fs::create_dir_all(OUT).unwrap();
     let log = Mutex::new(std::fs::File::create(format!("{OUT}/run.log")).unwrap());
-    let corpus = t2::load(DATA);
+    let corpus = t2::load(&data());
     let ref2 = t2b::RefModel::build(&[&corpus.train]);
     let ref3 = t2b::RefModel::build(&[&corpus.train, &corpus.train_up]);
     logln(&log, &format!("reference models built in {:.1}s", t0.elapsed().as_secs_f64()));

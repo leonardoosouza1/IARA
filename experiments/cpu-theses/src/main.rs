@@ -11,8 +11,8 @@ mod t2b;
 
 use std::time::Instant;
 
-/// Byte dataset path.
-pub const DATA: &str = "/media/llm-data/datasets/gigaverbo-v2/brasa-e1-5mb.txt";
+/// Byte dataset: a text file named by `THESES_TEXT`.
+pub fn data() -> String { std::env::var("THESES_TEXT").expect("set THESES_TEXT to a text file") }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,7 +35,7 @@ fn main() {
             }
         }
         "diag-t2" => {
-            let c = t2::load(DATA);
+            let c = t2::load(&data());
             let steps: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
             let cfg = t2::Cfg { seed: 0, steps, batch: 32, lr: 2e-3, eval_every: 250, eval_n: 8192, shift_at: None, ema: 0.01 };
             let t0 = Instant::now();
@@ -67,7 +67,7 @@ fn main() {
                 let tl: Vec<String> = o.rows.iter().map(|r| format!("{}:{}", r.step, t1::H - r.frozen)).collect();
                 println!("{} {:.1}s kept {:.4} removed {:.4} k {} prec {:.3} rec {:.3} stop {} | {}", arm.label(), t0.elapsed().as_secs_f64(), o.final_test, o.final_abl, t1::H - o.final_frozen, o.prec, o.rec, o.stop_step, tl.join(" "));
             }
-            let c = t2::load(DATA);
+            let c = t2::load(&data());
             let refm = t2b::RefModel::build(&[&c.train]);
             let c2 = t2b::Cfg { seed: 0, steps: 1000, batch: 32, lr: 2e-3, eval_every: 500, eval_n: 8192, shift_at: None, ema: 0.01, calib_at: vec![] };
             for arm in [t2b::Arm::Uniform, t2b::Arm::Sel(t2b::Sig::S2Online), t2b::Arm::Weight(t2b::Sig::S2, 2.0)] {
@@ -85,7 +85,7 @@ fn main() {
                 let tl: Vec<String> = o.rows.iter().map(|r| format!("{}:{}/{:.2}", r.step, r.frozen, r.prec)).collect();
                 println!("{} test {:.4} removed {:.4} frozen {} prec {:.3} rec {:.3} | {}", arm.label(), o.final_test, o.final_abl, o.final_frozen, o.prec, o.rec, tl.join(" "));
             }
-            let c = t2::load(DATA);
+            let c = t2::load(&data());
             let refm = t2b::RefModel::build(&[&c.train]);
             let c1 = t2::Cfg { seed: 0, steps: 1000, batch: 32, lr: 2e-3, eval_every: 500, eval_n: 8192, shift_at: None, ema: 0.01 };
             let o1 = t2::run(&c1, &c, &t2::Arm::Uniform);

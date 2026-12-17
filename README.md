@@ -28,13 +28,11 @@ Accepted GGUF types: Q4_K, Q6_K, Q4_0, Q8_0, F16, BF16, F32. Details in [docs/IN
 
 ## How far it has come
 
-| What | First version | Now | Gain | Where |
-|---|---|---|---|---|
-| Training, 9.4 M, RX 6750 XT, batch 8 (bytes/s) | 1,632 | 163,200 | 100x | `main` |
-| Training, 9.4 M, MI300X, batch 64 (bytes/s) | 1,056,000 | 2,490,000 | 2.4x | work branch |
-| BRASA 171 M writing text, RX 6750 XT (bytes/s) | 39 | 385 | 10x | work branch |
-
-*Work branch* means measured, but not merged: a clone of `main` does not have that speed yet.
+| What | First version | Now | Gain |
+|---|---|---|---|
+| Training, 9.4 M, RX 6750 XT, batch 8 (bytes/s) | 1,632 | 163,200 | 100x |
+| Training, 9.4 M, MI300X, batch 64 (bytes/s) | 1,056,000 | 2,490,000 | 2.4x |
+| BRASA 171 M writing text, RX 6750 XT (bytes/s) | 39 | 385 | 10x |
 
 - **100x in training** came from sending the whole batch to each kernel, fusing kernels and using 16-bit products.
 - **2.4x on the MI300X** came mostly from moving attention to the card's matrix cores.
@@ -75,13 +73,13 @@ Output tokens per second for all users together: 512 tokens read and 128 written
 - IARA is behind llama.cpp in every case here, and vLLM is about 10 to 13 times faster at 128 users.
 - IARA and llama.cpp were measured inside the process. vLLM answered over local HTTP and used another 4-bit format (AWQ).
 - All requests started together. Text quality was not compared.
-- The server in `main` answers **one request at a time**. A server for many users is on a work branch.
+- The server in this version answers **one request at a time**. The engine for many users measured here is on a work branch, not merged yet.
 
 ### Training, MI300X
 
 BRASA with the same weights, data and bf16 format. Million bytes of text per second, higher is better.
 
-| Model | Batch | IARA (work branch) | Best PyTorch | Difference |
+| Model | Batch | IARA | Best PyTorch | Difference |
 |---|---|---|---|---|
 | 9.4 M | 8 | 1.272 | 1.286 | tie |
 | 9.4 M | 64 | **2.490** | 2.097 | +19 % |
@@ -114,7 +112,7 @@ BRASA writes real words and mostly correct grammar,
 but its facts are often wrong and the text loses the thread. It is a research model, not an assistant.
 
 **V2, in progress.** We are testing a longer window, a liquid layer beside the attention, a copier, two reading scales,
-adaptive boundaries and a memory in GPU RAM. Each piece is compared with a tuned baseline. Results come here after three seeds.
+adaptive boundaries and a memory in GPU RAM. The code is here, off by default and marked experimental. Each piece is compared with a tuned baseline. Results come here after three seeds.
 
 ## Use it
 
@@ -141,7 +139,11 @@ export ROCBLAS_USE_HIPBLASLT=1
 ./target/release/iara brasa train --preset medium --data text.txt --val-data heldout.txt \
   --batch-size 8 --precision fp16 --lr 4.8e-3 --epochs 1 --ckpt-every 1000 --output out
 
-# Write with it (checkpoints are saved every --ckpt-every steps; without it nothing is saved)
+# Stopped in the middle? Same command plus --resume: it continues from the newest checkpoint
+./target/release/iara brasa train --preset medium --data text.txt --val-data heldout.txt \
+  --batch-size 8 --precision fp16 --lr 4.8e-3 --epochs 1 --ckpt-every 1000 --resume out
+
+# Write with it (the last step is always saved; --ckpt-every adds more on the way)
 ./target/release/iara brasa generate --preset medium --checkpoint out/brasa-step-1000.safetensors \
   --prompt "A cidade de São Paulo" --max-bytes 300 --temperature 0.7
 
@@ -149,7 +151,7 @@ export ROCBLAS_USE_HIPBLASLT=1
 ./target/release/iara finetune train --model Qwen2.5-0.5B --data pairs.jsonl --output adapter
 ```
 
-The server has no login and no encryption. Keep its port behind a firewall.
+The server listens on this machine only. `--host 0.0.0.0` opens it to the network, but it has no login and no encryption: keep its port behind a firewall.
 
 ## Hardware
 
@@ -177,7 +179,7 @@ Other AMD cards have not been tried.
 - [x] Training from scratch in fp16 and bf16, with checkpoints
 - [x] 4-bit inference ahead of llama.cpp for one user on the RX 6750 XT
 - [x] Fine-tuning of Qwen2.5
-- [ ] Merge the faster MI300X training and the cached BRASA generation
+- [x] Faster MI300X training and cached BRASA generation
 - [ ] Serve many users at once, and close the gap to llama.cpp and vLLM
 - [ ] BRASA V2
 

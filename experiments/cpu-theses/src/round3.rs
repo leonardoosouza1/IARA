@@ -1,13 +1,13 @@
 //! Round 3 battery: RIC in its native role (G3 count, G4 greedy selection, G5 stopping) and S2 follow-ups.
 
 use crate::plot::{line_chart, Series, PALETTE};
-use crate::{t1, t2, t2b, DATA};
+use crate::{t1, t2, t2b, data};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// Output directory of round 3.
-pub const OUT: &str = "/media/llm-data/universe-runs/brasa-cpu-teses-1215/round3";
+pub const OUT: &str = "runs/cpu-theses/round3";
 const NOISES: [f32; 3] = [0.1, 0.5, 1.0];
 /// Forward cost as a fraction of one forward+backward sample-step (backward assumed 2x forward).
 const FWD: f64 = 1.0 / 3.0;
@@ -134,7 +134,7 @@ pub fn run_round3() {
     let t0 = Instant::now();
     std::fs::create_dir_all(OUT).unwrap();
     let log = Mutex::new(std::fs::File::create(format!("{OUT}/run.log")).unwrap());
-    let corpus = t2::load(DATA);
+    let corpus = t2::load(&data());
     let ref2 = t2b::RefModel::build(&[&corpus.train]);
     let mut jobs = Vec::new();
     for s in 0..5 {

@@ -35,7 +35,7 @@ BRASA, a byte-level transformer. Bytes of text per second.
 | MI300X | same code | 8 | bf16 | 189,800 (278,600 with hipBLASLt) |
 | MI300X | same code | 64 | bf16 | 1,056,000 |
 | MI300X | same code | 256 | bf16 | 1,176,000 (hipBLASLt) |
-| MI300X | attention on the matrix cores (work branch) | 64 | bf16 | 2,490,000 |
+| MI300X | attention on the matrix cores | 64 | bf16 | 2,490,000 |
 
 Why each step helped:
 
@@ -54,7 +54,7 @@ Why each step helped:
 | Card | Batch | Format | Bytes/s |
 |---|---|---|---|
 | MI300X | 64 | bf16 | 149,100 |
-| MI300X, attention on the matrix cores (work branch) | 64 | bf16 | 393,000 |
+| MI300X, attention on the matrix cores | 64 | bf16 | 393,000 |
 
 ## What the model learns
 

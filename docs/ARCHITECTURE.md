@@ -96,8 +96,8 @@ arch family. Kernels are parametrized at compile time, never hardcoded.
 
 | Source | Location | Key Takeaways |
 |--------|----------|---------------|
-| hipfire | `/media/llm-data/scratch/hipfire-ref/` | dlopen pattern (adopted), HSA dispatch, per-arch tables, PeaceMaker |
-| Burn | `/media/llm-data/scratch/burn-ref/` | async checkpoint, cautious weight decay, gradient checkpointing, autotuning |
+| hipfire | reference clone, not in this repository | dlopen pattern (adopted), HSA dispatch, per-arch tables, PeaceMaker |
+| Burn | reference clone, not in this repository | async checkpoint, cautious weight decay, gradient checkpointing, autotuning |
 
 ---
 
@@ -321,10 +321,8 @@ Scratch: temporary buffers for reductions, workspace.
 
 ## 13. Disk & Storage
 
-All data outputs: `/media/llm-data/` (90 GB partition).
-System disk: code only, no data.
-Reference clones: `/media/llm-data/scratch/{hipfire-ref,burn-ref}/`
-Free space: ~12 GB (monitor before large operations).
+No data in the repository and no machine-specific path in the source. Programs take folders as
+options; tests read them from the environment.
 
 ---
 
@@ -339,6 +337,9 @@ IARA_GPU_ARCH=gfx942 cargo build --release
 
 # Test (no GPU needed — dlopen)
 cargo test
+
+# Test on the GPU (one test at a time). Tests that need a text or a model say which variable to set.
+IARA_TEST_TEXT=text.txt cargo test --release -p iara-brasa --features gpu-tests -- --test-threads=1
 
 # Single crate
 cargo test -p iara-nn

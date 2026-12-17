@@ -90,15 +90,10 @@ cargo test --features gpu-tests
 
 ## Storage
 
-Data outputs (checkpoints, training runs, benchmarks) go to `/media/llm-data/`, never `/tmp` or the system disk. The system disk has limited space.
-
-```
-/media/llm-data/
-├── models/          # Weights, GGUF, checkpoints
-├── universe-runs/   # Training outputs
-├── datasets/        # Corpora
-└── scratch/         # Temporary heavy data
-```
+Checkpoints, runs, corpora and models do not belong in the repository, and no path of one machine
+belongs in the source: programs take folders as options, tests read them from the environment
+(`IARA_TEST_TEXT`, `IARA_QWEN_DIR`, `IARA_GGUF`, ...). Heavy data goes to the disk the owner of
+the machine sets aside for it, never to `/tmp`.
 
 ## Contributing
 
@@ -128,7 +123,7 @@ The training/inference hot loop MUST NOT touch the CPU. CPU loads data and orche
 - **Never add external crates** without discussion. The engine must stay self-contained.
 - **Never use Python.** This is a Rust-only project.
 - **Never mock GPU tests.** Real hardware or skip the test.
-- **Never write data to the system disk.** Use `/media/llm-data/`.
+- **Never write heavy data to `/tmp`**, and never hardcode a path of your machine.
 - **Never introduce circular crate dependencies.** The chain flows one way: hip -> kernels/tensor -> nn/optim/data/ckpt -> train/serve/cli.
 - **Never allocate memory (GPU or heap) in the training/inference hot loop.** Pre-allocate everything.
 - **Never copy data D2H mid-forward.** Accumulate on GPU, read once at the end.

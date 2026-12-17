@@ -676,6 +676,12 @@ mod tests {
     }
 
     #[test]
+    fn the_example_file_is_valid() {
+        let c = TrainConfig::from_toml(include_str!("../../../examples/train_byte_model.toml")).unwrap();
+        assert_eq!((c.model.vocab_size, c.data.format), (256, TokenFormat::Bytes));
+    }
+
+    #[test]
     fn toml_roundtrip() {
         let cfg = sample_config();
         let toml = cfg.to_toml();

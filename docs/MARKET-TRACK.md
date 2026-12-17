@@ -160,7 +160,7 @@ lm_head.weight                               → lm_head.weight
 [model]
 family = "qwen2.5"
 size = "0.5b"
-checkpoint = "/media/llm-data/models/qwen2.5-0.5b/"
+checkpoint = "models/qwen2.5-0.5b/"
 
 [optimizer]
 type = "adamw"
@@ -189,7 +189,7 @@ mixed_precision = true  # BF16
 [model]
 family = "qwen2.5"
 size = "7b"
-checkpoint = "/media/llm-data/models/qwen2.5-7b/"
+checkpoint = "models/qwen2.5-7b/"
 
 [optimizer]
 type = "adamw"
@@ -244,5 +244,4 @@ To fine-tune, we need to download model weights:
 | Llama-3.2-1B | ~2 GB | HuggingFace (gated) | ❌ |
 | Llama-3.2-3B | ~6 GB | HuggingFace (gated) | ❌ |
 
-Storage goes to `/media/llm-data/models/`. Currently ~12 GB free — need to
-check/clean before downloading larger models.
+Check the free disk space before downloading the larger models.
