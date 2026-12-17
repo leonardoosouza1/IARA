@@ -16,23 +16,47 @@ Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **`iara serve` listens on this machine only** unless `--host` says otherwise.
 - `iara bench` writes its results to a file only with `--save <DIR>`.
 
-### BRASA V2, first results
+### BRASA V2, results
 
-9.4 M parameters, 953 MB of Portuguese text, **one seed each**, so these are not conclusions yet. Error in bits per byte on unseen text, lower is better.
+9.4 M parameters, 953 MB of Portuguese text. Error in bits per byte on unseen text, lower is better.
+Every version uses the same learning rate, the best of the rates tried.
+
+**Three seeds each:**
+
+| Version | Mean error | Against the baseline | Each seed |
+|---|---|---|---|
+| Baseline, window of 1,024 bytes | 1.304 | | |
+| Window of 4,096 bytes | 1.262 | -0.042 | -0.048, -0.036, -0.044 |
+| Two scales, second design | 1.234 | -0.071 | -0.071, -0.070, -0.071 |
+| Window of 4,096 + liquid layer | 1.226 | -0.078 | -0.082, -0.080, -0.072 |
+| **Two scales + liquid layer** | **1.219** | **-0.086** | -0.086, -0.085, -0.086 |
+
+On a second held-out text the last two swap places (1.440 for window + liquid, 1.448 for scales + liquid), so they count as a tie.
+The two-scale versions also use the window of 4,096 bytes.
+
+**One seed only, not conclusions:**
 
 | Version | Error | Against the baseline |
 |---|---|---|
-| Baseline, window of 1,024 bytes | 1.304 | |
 | Copier | 1.303 | -0.001 (no gain) |
 | Two scales, first design | 1.281 | -0.023, but worse than the longer window alone |
-| Liquid layer | 1.278 | -0.027 |
-| Window of 4,096 bytes | 1.257 | -0.048 |
+| Liquid layer, window of 1,024 | 1.278 | -0.027 |
 | Window of 8,192 bytes | 1.248 | -0.057 |
-| Two scales, second design | 1.233 | -0.071 |
-| **Window of 4,096 + liquid layer** | **1.223** | **-0.082** |
-| The same + copier | 1.220 | -0.085 |
+| Window of 4,096 + liquid layer + copier | 1.220 | -0.085 (a tie with the same version without the copier) |
 
 We first credited the two scales with a gain that came from their longer window. A control with the same window showed it.
+
+### BRASA V2 at full size, in training
+
+Window of 4,096 + liquid layer, 177 M parameters, on the same text as the first 171 M model. One run each.
+
+| Text read | First model | V2 |
+|---|---|---|
+| 0.26 GB | 1.550 | 1.415 |
+| 1.05 GB | 1.309 | 1.223 |
+| 1.57 GB | 1.257 | 1.168 |
+| 1.79 GB (first model paused) | 1.242 | |
+| 4.72 GB | | 1.081 |
 
 ## 2026-12-17
 
