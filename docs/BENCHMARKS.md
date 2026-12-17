@@ -2,7 +2,7 @@
 
 Status: **in progress**, started 2026-12-16. Rows marked *pending* are not results.
 Every number below was read from a run log unless the row says "reported", which means
-it was measured by the same team but not yet re-read from the log by a second person.
+it was measured but not yet checked a second time against the log.
 
 ## The two cards
 
@@ -79,7 +79,7 @@ Batch size (8 against 64) and number of steps also differ between the two rows.
 
 The wider MLP was best at the highest rate tried (4.8e-3), so its tuning is not closed.
 
-On a second held-out file of 4 MB, scored by an independent reviewer, the mean gain is 0.057 (0.051 against the
+On a second held-out file of 4 MB, scored in a separate review (done with AI agents), the mean gain is 0.057 (0.051 against the
 equal-size model), in 16 of 16 pieces for every seed.
 At seed 1, liquid layers alone give 0.038 with exactly the baseline's parameter count, so they
 carry most of the gain. The dictionary also keeps a 403 MB table of counts.
@@ -131,7 +131,7 @@ tables for serving and for training against PyTorch are in the [README](../READM
 
 - The first comparison of architectures reported a gain of 0.107 bpb. The baseline's learning rate
   had never been tuned. At its best rate, 16 times higher, the gain became 0.044. Seeds and extra
-  held-out files do not catch this; an independent reviewer did.
+  held-out files do not catch this; a separate review, done with AI agents, did.
 - A monitor at 200 Hz pinned the consumer card's memory clock and halved inference speed.
 - Weighting the loss by "surprise" (per window, per byte, proportional) did not help; these runs used the
   untuned learning rate and have not been repeated.
