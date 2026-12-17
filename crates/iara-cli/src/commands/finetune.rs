@@ -26,7 +26,7 @@ DATA:
     --max-bytes N        Use only the first N bytes of a training text
     --val NAME=FILE      Held-out set, repeatable; evaluated before and after (--val-every N: also during)
     --val-windows N      At most N windows per held-out set (default: 256)
-    --cache DIR          Cache of tokenised texts
+    --cache DIR          Cache of tokenised texts (default: ~/.cache/iara)
 
 WHAT IS TRAINED:
     --targets LIST       LoRA projections: all, attn, mlp, or q_proj,v_proj,.. (default: all)

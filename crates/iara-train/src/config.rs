@@ -649,11 +649,11 @@ mod tests {
                 lr_min: 1e-5,
             },
             data: DataConfig {
-                dataset_path: PathBuf::from("/media/llm-data/datasets/train.bin"),
+                dataset_path: PathBuf::from("data/train.bin"),
                 batch_size: 16,
                 seq_len: 512,
                 format: TokenFormat::Bytes,
-                val_path: Some(PathBuf::from("/media/llm-data/datasets/val.bin")),
+                val_path: Some(PathBuf::from("data/val.bin")),
                 val_fraction: 0.0,
             },
             training: TrainingConfig {
@@ -665,7 +665,7 @@ mod tests {
                 seed: 7,
                 max_steps: 300,
                 val_every: 25,
-                out_dir: Some(PathBuf::from("/media/llm-data/universe-runs/x")),
+                out_dir: Some(PathBuf::from("runs/x")),
                 rope_base: 1000000.0,
             },
             hardware: HardwareConfig {
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(parsed.data.seq_len, 512);
         assert_eq!(
             parsed.data.dataset_path,
-            PathBuf::from("/media/llm-data/datasets/train.bin")
+            PathBuf::from("data/train.bin")
         );
 
         assert_eq!(parsed.training.epochs, 3);
@@ -710,11 +710,11 @@ mod tests {
         assert_eq!(parsed.hardware.gpu_arch, "gfx1030");
         assert!(parsed.hardware.mixed_precision);
         assert_eq!(parsed.data.format, TokenFormat::Bytes);
-        assert_eq!(parsed.data.val_path, Some(PathBuf::from("/media/llm-data/datasets/val.bin")));
+        assert_eq!(parsed.data.val_path, Some(PathBuf::from("data/val.bin")));
         assert_eq!(parsed.training.seed, 7);
         assert_eq!(parsed.training.max_steps, 300);
         assert_eq!(parsed.training.val_every, 25);
-        assert_eq!(parsed.training.out_dir, Some(PathBuf::from("/media/llm-data/universe-runs/x")));
+        assert_eq!(parsed.training.out_dir, Some(PathBuf::from("runs/x")));
         assert_eq!(parsed.training.rope_base, 1000000.0);
     }
 

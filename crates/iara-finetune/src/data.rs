@@ -236,8 +236,12 @@ impl ChatTemplate {
     }
 }
 
-/// Where tokenised text is cached.
-pub fn default_cache_dir() -> PathBuf { PathBuf::from("/media/llm-data/scratch/iara-finetune-cache") }
+/// Where tokenised text is cached: `$XDG_CACHE_HOME/iara`, else `~/.cache/iara`.
+pub fn default_cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir).join("iara")
+}
 
 #[cfg(test)]
 mod tests {

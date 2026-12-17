@@ -21,7 +21,6 @@ pub enum Cli {
     Version,
 }
 
-
 // ── Per-command arguments ──────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -44,6 +43,8 @@ pub struct ServeArgs {
     pub model_path: String,
     /// TCP port for the HTTP server.
     pub port: u16,
+    /// Address to listen on.
+    pub host: String,
     /// Quantise HuggingFace weights to Q4_0 at load (same as `--format q4_0`).
     pub quantize: bool,
     /// Weight encoding for HuggingFace checkpoints on the quantised engine:
@@ -74,6 +75,8 @@ pub struct BenchArgs {
     pub quantize: bool,
     /// Run the quantised engine with this encoding (`bf16`, `q8_0`, `q4_0`).
     pub format: Option<String>,
+    /// Folder of earlier results: compare with the newest, then add this one.
+    pub save: Option<String>,
 }
 
 impl BenchArgs {
@@ -292,6 +295,8 @@ pub struct BrasaTrainArgs {
     pub eval_batch: Option<usize>,
     /// Format of the matrix products: f32 (default), fp16 or bf16.
     pub precision: Option<String>,
+    /// Keep nothing (measurements).
+    pub no_save: bool,
     /// Launch every kernel on every step instead of replaying a recorded step.
     pub no_recorded_step: bool,
 }
@@ -329,6 +334,9 @@ pub struct BrasaGenerateArgs {
     pub preset: Option<String>,
     /// Path to a JSON config file.
     pub config: Option<String>,
+    /// Liquid layers the model was trained with.
+    pub liquid_layers: u64,
+    pub liquid_frozen: bool,
     /// Prompt bytes (UTF-8 string).
     pub prompt: String,
     /// Number of bytes to generate (default: 200).
@@ -370,7 +378,7 @@ COMMANDS:
     train   Start or resume a training run
     serve   Start the HTTP inference server
     bench   Benchmark forward-pass throughput
-    brasa   BRASA byte-level model (train, bench, info)
+    brasa   BRASA byte-level model (train, generate, bench, info)
     finetune  Fine-tune a pretrained Qwen2.5 model (train, eval, merge, sample)
     info    Show GPU device information
     check   Verify checkpoint integrity (FNV-1a hash)
@@ -401,20 +409,23 @@ OPTIONS:
 
 EXAMPLES:
     iara train run.toml
-    iara train --resume /media/llm-data/universe-runs/my-run
-    iara train --resume /media/llm-data/universe-runs/my-run --eval-only";
+    iara train --resume runs/my-run
+    iara train --resume runs/my-run --eval-only";
 
 const SERVE_HELP: &str = "\
 iara serve -- start the HTTP inference server
 
 USAGE:
-    iara serve <model_path> [--port PORT] [--context N] [--format F]
+    iara serve <model_path> [--port PORT] [--host ADDR] [--context N] [--format F]
 
 ARGUMENTS:
     <model_path>        A .gguf file or a HuggingFace model directory
 
 OPTIONS:
     --port <PORT>       TCP port to listen on (default: 8080)
+    --host <ADDR>       Address to listen on (default: 127.0.0.1, this machine only).
+                        0.0.0.0 opens it to the network: the server has no login and no
+                        encryption, so never do that on a machine with a public address
     --context <N>       Context length of the quantised engine (default: 4096)
     --format <F>        Encoding for HuggingFace weights: bf16 (lossless), q8_0, q4_0
                         (default: the f32 engine; GGUF files keep their encoding)
@@ -422,9 +433,9 @@ OPTIONS:
     --help              Show this help message
 
 EXAMPLES:
-    iara serve /media/llm-data/models/qwen2.5-1.5b
+    iara serve ./Qwen2.5-1.5B
     iara serve ./Qwen3-4B-Q4_K_M.gguf --context 8192
-    iara serve /media/llm-data/models/qwen2.5-0.5b --format bf16
+    iara serve ./qwen2.5-0.5b --format bf16
     iara serve ./checkpoint.safetensors --port 3000";
 
 const BENCH_HELP: &str = "\
@@ -448,12 +459,14 @@ OPTIONS:
     --seq-len <N>       Sequence length (default: 512)
     --format <F>        Bench the quantised engine on a HuggingFace directory with
                         this encoding: bf16, q8_0, q4_0
+    --save <DIR>        HuggingFace directories: write the result to DIR as JSON and
+                        compare it with the newest one there (default: nothing is written)
     --quantize          Same as --format q4_0
     --help              Show this help message
 
 EXAMPLES:
-    iara bench /media/llm-data/models/qwen2.5-0.5b
-    iara bench /media/llm-data/models/qwen2.5-1.5b --steps 20
+    iara bench ./qwen2.5-0.5b
+    iara bench ./qwen2.5-1.5b --steps 20
     iara bench ./model --prompt 'Hello world' --seq-len 1024";
 
 const INFO_HELP: &str = "\
@@ -503,10 +516,12 @@ USAGE:
     iara brasa <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    train      Train a BRASA byte model
-    generate   Generate text from a trained checkpoint
-    bench      Benchmark byte tokenization vs BPE
-    info       Show BRASA model configuration and parameter counts
+    train        Train a BRASA byte model
+    generate     Generate text from a trained checkpoint
+    bench        Benchmark byte tokenization vs BPE
+    info         Show BRASA model configuration and parameter counts
+    probe        Experimental: loss of a checkpoint on real and on broken text
+    memory-eval  Experimental: score the byte-addressed memories (options in train --help)
 
 Run `iara brasa <subcommand> --help` for details.";
 
@@ -514,19 +529,21 @@ const BRASA_TRAIN_HELP: &str = "\
 iara brasa train -- train a BRASA byte model
 
 USAGE:
-    iara brasa train --preset tiny --data <path>
-    iara brasa train --config <config.json> --data <path>
+    iara brasa train --preset tiny --data <path> --output <dir>
+    iara brasa train --config <config.json> --data <path> --output <dir>
 
 OPTIONS:
-    --preset <NAME>     Use preset config: tiny (~2M), small (~50M)
+    --help              Show this help message
+    --preset <NAME>     Use preset config: tiny (2 M parameters), medium (9.4 M), small (57 M)
     --config <PATH>     Path to a JSON config file (overrides --preset)
     --data <PATH>       Path to raw byte training data (text file)
-    --output <DIR>      Checkpoint output directory
+    --output <DIR>      Where checkpoints go. Needed, unless --resume names the folder or --no-save is given
+    --no-save           Measure only: keep nothing
     --epochs <N>        Number of training epochs (default: 5)
     --lr <RATE>         Peak learning rate (default: 1e-3)
     --batch-size <N>    Batch size (default: 1)
     --log-every <N>     Log metrics every N steps (default: 1)
-    --ckpt-every <N>    Save checkpoint every N steps (0 = end only)
+    --ckpt-every <N>    Also save every N steps (default 0: only the last step is saved)
     --max-grad-norm <V> Global-norm gradient clipping (0 or absent = no clipping)
     --seed <N>          Seed for weight init and all PRNGs (default: 42)
     --max-steps <N>     Stop after N steps (cosine horizon unchanged)
@@ -543,6 +560,17 @@ OPTIONS:
     --warmup-steps <N>  Linear warm-up (default: total / 20, between 10 and 200)
     --val-data <PATH>   Held-out byte file (non-overlapping windows, forward only)
     --val-every <N>     Held-out eval every N steps (0 = only at the end)
+    --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
+    --precision <P>         f32 (default) | fp16 | bf16: format of the matrix products. Weights,
+                            AdamW, norms, softmax, loss and sums stay F32. fp16 uses dynamic
+                            loss scaling; bf16 is for CDNA3 (slow on RDNA2)
+    --no-recorded-step      launch every kernel on every step (default: record the step once,
+                            replay it with one call; same results)
+
+
+EXPERIMENTAL, all off by default. Research arms and their controls: they can change or
+go away, and most do not work with --resume. The model shape of --config can also name
+experimental pieces (copier, liquid_parallel, scales, boundaries, hippocampus).
 
   E1 stress:
     --stress-mode <M>   scale | select | random | s2-weight | s2-select |
@@ -576,21 +604,19 @@ OPTIONS:
     --garimpo-log <FILE>    write per-evaluation per-layer frozen counts
     --garimpo-replay <FILE> controls: counts from a ric run's --garimpo-log
     --garimpo-check         verify frozen rows are bit-identical between evaluations
+
+  Liquid layers:
     --liquid-layers <LIST>  blocks whose attention is replaced by a liquid layer, e.g. 1,3,5,7
                             (same number of weights)
     --liquid-frozen         control: the time gates stay at their initial constants
     --liquid-gate-random    start the time gates with random input weights instead of zero
+
+  Cohesion loss:
     --twins <KIND>          cohesion loss: every window trains with a broken twin; loss =
                             NLL_real + lambda * softplus(margin - (NLL_twin - NLL_real)).
                             swap | shuffle-words | foreign-sentence | agreement | other-window
     --twin-lambda <L>       weight of the cohesion term (needed with --twins)
     --twin-margin <M>       margin in nats per window (needed with --twins)
-    --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
-    --precision <P>         f32 (default) | fp16 | bf16: format of the matrix products. Weights,
-                            AdamW, norms, softmax, loss and sums stay F32. fp16 uses dynamic
-                            loss scaling; bf16 is for CDNA3 (slow on RDNA2)
-    --no-recorded-step      launch every kernel on every step (default: record the step once,
-                            replay it with one call; same results)
 
   Memories (whole-batch step only):
     --memory-keys <K>       off | pins | ngram | words | board | mix24 | mix4: three trained tables addressed by the bytes so far
@@ -617,7 +643,7 @@ OPTIONS:
     --counts-from <file>    build the counts from this training file, then keep them frozen
     --fit-mixer             train only alpha (needs --init-from and --counts-from)
 
-  iara brasa memory-eval (same model flags, --init-from, --counts-from, --val-data):
+  iara brasa memory-eval, experimental (same model flags, --init-from, --counts-from, --val-data):
     --dump <file>           per-position losses (f32, nats)
     --seen-in <file>        split positions by whether their last 6 bytes occur in this file
     --count-alone           the count memory without the network
@@ -626,11 +652,11 @@ OPTIONS:
     --count-online          add each scored held-out batch to the counts (score first)
     --sample <N>            sample N bytes after each built-in prompt
     --eval-batch <N>        scoring batch (default: --batch-size, which also sets the count replay)
-    --help              Show this help message
 
 EXAMPLES:
-    iara brasa train --preset tiny --data corpus.txt
-    iara brasa train --preset small --data data.txt --epochs 10 --lr 3e-4 --batch-size 4";
+    iara brasa train --preset tiny --data corpus.txt --output runs/tiny
+    iara brasa train --preset tiny --data corpus.txt --resume runs/tiny
+    iara brasa train --preset small --data data.txt --output runs/small --epochs 10 --lr 3e-4 --batch-size 4";
 
 const BRASA_GENERATE_HELP: &str = "\
 iara brasa generate -- generate text from a trained BRASA checkpoint
@@ -640,8 +666,10 @@ USAGE:
 
 OPTIONS:
     --checkpoint <PATH> Path to a .safetensors checkpoint file
-    --preset <NAME>     Model preset (tiny or small)
+    --preset <NAME>     Model preset: tiny, medium or small (the one it was trained with)
     --config <PATH>     JSON config file (overrides --preset)
+    --liquid-layers <LIST>, --liquid-frozen
+                        Experimental: the same values as in training
     --prompt <TEXT>     Prompt text (default: empty)
     --max-bytes <N>     Bytes to generate (default: 200)
     --temperature <V>   Sampling temperature (default: 0.8; 0 = most likely byte)
@@ -649,7 +677,7 @@ OPTIONS:
     --help              Show this help message
 
 EXAMPLES:
-    iara brasa generate --checkpoint /media/llm-data/models/brasa-ckpt/brasa-step-100.safetensors --preset small
+    iara brasa generate --checkpoint runs/small/brasa-step-100.safetensors --preset small
     iara brasa generate --checkpoint ckpt.safetensors --preset tiny --prompt 'O que' --max-bytes 500";
 
 const BRASA_BENCH_HELP: &str = "\
@@ -669,19 +697,19 @@ OPTIONS:
 
 EXAMPLES:
     iara brasa bench
-    iara brasa bench --model /media/llm-data/models/qwen2.5-0.5b";
+    iara brasa bench --model ./qwen2.5-0.5b";
 
 const BRASA_INFO_HELP: &str = "\
 iara brasa info -- show BRASA model info
 
 USAGE:
-    iara brasa info [--preset tiny|small | --config FILE]
+    iara brasa info [--preset tiny|medium|small | --config FILE]
 
 Shows model configuration, parameter count breakdown, and architecture
-details. Without --preset, shows both tiny and small configurations.
+details. Without --preset, shows all three.
 
 OPTIONS:
-    --preset <NAME>     Show only this preset (tiny or small)
+    --preset <NAME>     Show only this preset (tiny, medium or small)
     --config <FILE>     Show the model of this JSON shape and its exact parameter count
     --help              Show this help message";
 
@@ -794,6 +822,7 @@ fn parse_serve(args: &[String]) -> Cli {
 
     let mut model_path: Option<String> = None;
     let mut port: u16 = 8080;
+    let mut host = iara_serve::ServerConfig::default().host;
     let mut quantize = false;
     let mut format = None;
     let mut context = iara_serve::model_server::DEFAULT_CONTEXT;
@@ -815,6 +844,7 @@ fn parse_serve(args: &[String]) -> Cli {
                     }
                 };
             }
+            "--host" => host = take_val(args, &mut i, "--host"),
             "--format" => {
                 i += 1;
                 if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
@@ -858,7 +888,7 @@ fn parse_serve(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Serve(ServeArgs { model_path, port, quantize, format, context })
+    Cli::Serve(ServeArgs { model_path, port, host, quantize, format, context })
 }
 
 fn parse_bench(args: &[String]) -> Cli {
@@ -876,10 +906,12 @@ fn parse_bench(args: &[String]) -> Cli {
     let mut seq_len: usize = 512;
     let mut quantize = false;
     let mut format = None;
+    let mut save = None;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--save" => save = Some(take_val(args, &mut i, "--save")),
             "--format" => {
                 i += 1;
                 if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
@@ -973,6 +1005,7 @@ fn parse_bench(args: &[String]) -> Cli {
         seq_len,
         quantize,
         format,
+        save,
     })
 }
 
@@ -1048,7 +1081,7 @@ fn parse_version(args: &[String]) -> Cli {
 fn parse_brasa(args: &[String]) -> Cli {
     if args.is_empty() || has_help(args) {
         if args.is_empty() {
-            eprintln!("error: brasa requires a subcommand (train, bench, info)");
+            eprintln!("error: brasa requires a subcommand (train, generate, bench, info, probe, memory-eval)");
             eprintln!();
         }
         println!("{BRASA_HELP}");
@@ -1114,7 +1147,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--preset" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("error: --preset requires a name (tiny or small)");
+                    eprintln!("error: --preset requires a name (tiny, medium or small)");
                     process::exit(1);
                 }
                 let name = args[i].as_str();
@@ -1146,10 +1179,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                     eprintln!("error: --epochs requires a number");
                     process::exit(1);
                 }
-                epochs = Some(args[i].parse().unwrap_or_else(|_| {
-                    eprintln!("error: --epochs must be a positive integer");
-                    process::exit(1);
-                }));
+                epochs = Some(parse_positive_usize(&args[i], "--epochs"));
             }
             "--lr" => {
                 i += 1;
@@ -1168,10 +1198,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
                     eprintln!("error: --batch-size requires a number");
                     process::exit(1);
                 }
-                batch_size = Some(args[i].parse().unwrap_or_else(|_| {
-                    eprintln!("error: --batch-size must be a positive integer");
-                    process::exit(1);
-                }));
+                batch_size = Some(parse_positive_usize(&args[i], "--batch-size"));
             }
             "--log-every" => {
                 i += 1;
@@ -1328,6 +1355,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--twin-margin" => extra.twin_margin = Some(take_val(args, &mut i, "--twin-margin")),
             "--gemm-plan" => extra.gemm_plan = Some(take_val(args, &mut i, "--gemm-plan")),
             "--precision" => extra.precision = Some(take_val(args, &mut i, "--precision")),
+            "--no-save" => extra.no_save = true,
             "--no-recorded-step" => extra.no_recorded_step = true,
             "--stress-threshold" => {
                 i += 1;
@@ -1421,6 +1449,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     let mut max_bytes: usize = 200;
     let mut temperature: f32 = 0.8;
     let mut seed: u64 = 1;
+    let (mut liquid_layers, mut liquid_frozen) = (0, false);
     let mut i = 0;
 
     while i < args.len() {
@@ -1479,6 +1508,8 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
                     process::exit(1);
                 });
             }
+            "--liquid-layers" => liquid_layers = parse_layer_mask(&take_val::<String>(args, &mut i, "--liquid-layers")),
+            "--liquid-frozen" => liquid_frozen = true,
             "--seed" => seed = take_val(args, &mut i, "--seed"),
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for brasa generate");
@@ -1500,7 +1531,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     });
 
     Cli::Brasa(BrasaArgs::Generate(BrasaGenerateArgs {
-        checkpoint, preset, config, prompt, max_bytes, temperature, seed,
+        checkpoint, preset, config, liquid_layers, liquid_frozen, prompt, max_bytes, temperature, seed,
     }))
 }
 
@@ -1583,9 +1614,23 @@ fn parse_brasa_probe(args: &[String]) -> Cli {
             "--liquid-layers" => a.liquid_layers = parse_layer_mask(&take_val::<String>(args, &mut i, "--liquid-layers")),
             "--liquid-frozen" => a.liquid_frozen = true,
             "--memory-keys-seen" => a.memory_keys_seen = true,
-            "--memory-trust" => a.memory_trust = Some(take_val(args, &mut i, "--memory-trust")),
+            "--memory-trust" => {
+                let m: String = take_val(args, &mut i, "--memory-trust");
+                if !matches!(m.as_str(), "full" | "evidence" | "garimpo" | "garimpo-rows") {
+                    eprintln!("error: --memory-trust must be full, evidence, garimpo or garimpo-rows");
+                    process::exit(1);
+                }
+                a.memory_trust = Some(m);
+            }
             "--seen-in" => a.seen_in = Some(take_val(args, &mut i, "--seen-in")),
-            "--memory-keys" => a.memory_keys = Some(take_val(args, &mut i, "--memory-keys")),
+            "--memory-keys" => {
+                let m: String = take_val(args, &mut i, "--memory-keys");
+                if !matches!(m.as_str(), "off" | "pins" | "ngram" | "words" | "board" | "mix24" | "mix4") {
+                    eprintln!("error: --memory-keys must be off, pins, ngram, words, board, mix24 or mix4");
+                    process::exit(1);
+                }
+                a.memory_keys = Some(m);
+            }
             "--draws" => a.draws = take_val(args, &mut i, "--draws"),
             "--seed" => a.seed = take_val(args, &mut i, "--seed"),
             "--samples" => a.samples = take_val(args, &mut i, "--samples"),

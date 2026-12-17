@@ -6,7 +6,10 @@ use crate::args::ServeArgs;
 pub fn run(args: &ServeArgs) {
     println!("Starting IARA inference server");
     println!("  model: {}", args.model_path);
-    println!("  port:  {}", args.port);
+    println!("  address: {}:{}", args.host, args.port);
+    if !matches!(args.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        eprintln!("warning: other machines can reach this address, and the server has no login and no encryption");
+    }
     let format = args.format.as_deref().or(args.quantize.then_some("q4_0"));
     if let Some(f) = format {
         println!("  format: {f}");
@@ -35,7 +38,7 @@ pub fn run(args: &ServeArgs) {
     );
 
     let config = iara_serve::ServerConfig {
-        host: "0.0.0.0".to_string(),
+        host: args.host.clone(),
         port: args.port,
     };
 

@@ -397,7 +397,6 @@ void mfma_gemm_bf16_f32_batched(
 
 #endif // IARA_HAS_MFMA
 
-
 // ============================================================================
 // 2. WMMA GEMM — RDNA3+ (gfx1100, gfx1101, gfx1200, gfx1201), Wave32
 // ============================================================================
@@ -637,7 +636,6 @@ void wmma_gemm_f16_f16(
 
 #endif // IARA_HAS_WMMA
 
-
 // ============================================================================
 // 3. Scalar fallback — RDNA2 and anything without matrix units
 // ============================================================================
@@ -770,7 +768,6 @@ void scalar_gemm_bf16_f32_batched(
 }
 
 #undef SCALAR_TILE
-
 
 // ============================================================================
 // 4. Stable entry-point names via compile-time selection

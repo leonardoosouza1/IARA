@@ -423,8 +423,6 @@ pub struct TransformerModel {
     /// GPU allocation for KV-cached attention scores: `[n_heads, kv_max_seq]`.
     /// Lazily allocated when KV cache is used.
     kv_scores_dev: GpuPtr,
-    /// Capacity (elements) of kv_scores_dev.
-    kv_scores_cap: usize,
     /// GPU allocation for argmax result: 1 i32 on device. Lazily allocated.
     argmax_dev: GpuPtr,
     /// Device pointer table for the fused Q/K/V decode GEMV (`gemv_multi_f32`):
@@ -559,7 +557,6 @@ impl TransformerModel {
             rope_sin_dev: GpuPtr::null(),
             kv_cache: None,
             kv_scores_dev: GpuPtr::null(),
-            kv_scores_cap: 0,
             argmax_dev: GpuPtr::null(),
             qkv_table_dev: GpuPtr::null(),
             qkv_table_qbuf: 0,
@@ -1305,7 +1302,7 @@ impl TransformerModel {
                 .expect("embed_fwd");
         }
 
-        let t_blocks = if do_profile { gpu.synchronize(); Some(std::time::Instant::now()) } else { None };
+        let t_blocks = if do_profile { gpu.synchronize().expect("sync"); Some(std::time::Instant::now()) } else { None };
 
         // Transformer block stack with KV caching.
         let n_blocks = self.blocks.len();
@@ -1315,7 +1312,7 @@ impl TransformerModel {
                                        block_idx > 0, gpu);
         }
 
-        if do_profile { gpu.synchronize(); }
+        if do_profile { gpu.synchronize().expect("sync"); }
         let blocks_ms = t_blocks.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
         // Final post-MLP residual add (deferred from last block).
@@ -1339,14 +1336,14 @@ impl TransformerModel {
             NormLayer::RMS(rms) => rms.forward(gpu, ibufs.x.rows_view(0, b * new_len), ibufs.norm_out.rows_view(0, b * new_len), ibufs.norm_rstd.view()),
         }
 
-        let t_head = if do_profile { gpu.synchronize(); Some(std::time::Instant::now()) } else { None };
+        let t_head = if do_profile { gpu.synchronize().expect("sync"); Some(std::time::Instant::now()) } else { None };
 
         // Output projection.
         // Only the last new token is consumed: project just that row (prefill
         // would otherwise run a [new_len, vocab] GEMM for unused rows).
         self.head.forward(gpu, ibufs.norm_out.rows_view(b * new_len - 1, 1), ibufs.logits.rows_view(0, 1));
 
-        if do_profile { gpu.synchronize(); }
+        if do_profile { gpu.synchronize().expect("sync"); }
         let head_ms = t_head.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
         // GPU argmax on the last token's logits — no D2H of the full vocab vector.
@@ -1747,7 +1744,6 @@ impl TransformerModel {
                 .expect("add grad norm1");
         }
     }
-
 
     // ── Speculative decoding: early-exit forward ─────────────────────
 

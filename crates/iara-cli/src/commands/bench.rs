@@ -20,8 +20,6 @@ use iara_train::HfLoader;
 
 use crate::args::BenchArgs;
 
-const BENCH_DIR: &str = "/media/llm-data/benchmarks";
-
 // ── BenchConfig ──────────────────────────────────────────────────────────
 
 /// Full benchmark configuration.
@@ -34,7 +32,6 @@ pub struct BenchConfig {
     pub bench_steps: usize,
     pub batch_size: usize,
     pub seq_len: usize,
-    pub quantize: bool,
 }
 
 impl BenchConfig {
@@ -47,7 +44,6 @@ impl BenchConfig {
             bench_steps: args.bench_steps,
             batch_size: args.batch_size,
             seq_len: args.seq_len,
-            quantize: args.quantize,
         }
     }
 
@@ -61,7 +57,6 @@ impl BenchConfig {
             bench_steps: 10,
             batch_size: 1,
             seq_len: 512,
-            quantize: false,
         }
     }
 }
@@ -73,7 +68,6 @@ impl BenchConfig {
 pub struct BenchResult {
     pub model_info: ModelInfo,
     pub tokenizer: TokenizerResult,
-    pub weights: WeightResult,
     pub gpu: Option<GpuResult>,
     pub inference: Option<InferenceResult>,
     pub kernels: Option<KernelResults>,
@@ -94,19 +88,8 @@ pub struct ModelInfo {
 #[derive(Debug)]
 pub struct TokenizerResult {
     pub vocab_size: usize,
-    pub total_tokens: usize,
-    pub total_bytes: usize,
     pub tokens_per_sec: f64,
     pub load_time_ms: f64,
-    pub encode_time_ms: f64,
-}
-
-#[derive(Debug)]
-pub struct WeightResult {
-    pub total_bytes: u64,
-    pub num_shards: usize,
-    pub num_tensors: usize,
-    pub parse_time_ms: f64,
 }
 
 #[derive(Debug)]
@@ -116,15 +99,9 @@ pub struct GpuResult {
     pub wave_size: u32,
     pub vram_total_mb: usize,
     pub vram_free_mb: usize,
-    pub weight_decode_ms: f64,
-    pub total_elements: usize,
     pub h2d_upload_ms: f64,
     pub h2d_bandwidth_gbs: f64,
-    pub gemm_m: usize,
-    pub gemm_n: usize,
-    pub gemm_k: usize,
     pub gemm_gflops: f64,
-    pub gemm_time_ms: f64,
 }
 
 #[derive(Debug)]
@@ -138,7 +115,6 @@ pub struct InferenceResult {
     pub tok_s_p99: f64,
     pub tok_s_min: f64,
     pub tok_s_max: f64,
-    pub all_tok_s: Vec<f64>,
 }
 
 #[derive(Debug)]
@@ -155,9 +131,6 @@ pub struct KernelResults {
 #[derive(Debug)]
 pub struct KernelBench {
     pub label: String,
-    pub m: usize,
-    pub n: usize,
-    pub k: usize,
     pub time_ms: f64,
     pub gflops: f64,
     pub gbs: f64,
@@ -169,8 +142,6 @@ pub struct BandwidthResult {
     pub d2h_gbs: f64,
     pub d2d_gbs: f64,
     pub h2d_size_mb: f64,
-    pub d2h_size_mb: f64,
-    pub d2d_size_mb: f64,
 }
 
 #[derive(Debug)]
@@ -180,8 +151,6 @@ pub struct MemoryResult {
     pub buffers_mb: f64,
     pub total_mb: f64,
     pub vram_total_mb: f64,
-    pub vram_free_before_mb: f64,
-    pub vram_free_after_mb: f64,
     pub utilization_pct: f64,
 }
 
@@ -208,7 +177,7 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchResult, String> {
     let tokenizer_result = bench_tokenizer(&tokenizer_path, &config.prompt)?;
 
     // Phase 3: Weight loading.
-    let weight_result = bench_weights(&config.model_path)?;
+    bench_weights(&config.model_path)?;
 
     // Phase 4: GPU benchmark.
     let gpu_result = match bench_gpu(&config.model_path, config) {
@@ -249,7 +218,6 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchResult, String> {
     Ok(BenchResult {
         model_info,
         tokenizer: tokenizer_result,
-        weights: weight_result,
         gpu: gpu_result,
         inference: inference_result,
         kernels: kernel_results,
@@ -272,7 +240,6 @@ fn bench_tokenizer(tokenizer_path: &str, prompt: &str) -> Result<TokenizerResult
     let vocab_size = tokenizer.vocab_size();
 
     let large_text = prompt.repeat(1000);
-    let total_bytes = large_text.len();
 
     let _ = tokenizer.encode(&large_text);
 
@@ -296,17 +263,14 @@ fn bench_tokenizer(tokenizer_path: &str, prompt: &str) -> Result<TokenizerResult
 
     Ok(TokenizerResult {
         vocab_size,
-        total_tokens,
-        total_bytes,
         tokens_per_sec,
         load_time_ms: load_time.as_secs_f64() * 1000.0,
-        encode_time_ms: best_time.as_secs_f64() * 1000.0,
     })
 }
 
 // ── Weights bench ───────────────────────────────────────────────────────
 
-fn bench_weights(model_dir: &str) -> Result<WeightResult, String> {
+fn bench_weights(model_dir: &str) -> Result<(), String> {
     let dir = std::fs::read_dir(model_dir)
         .map_err(|e| format!("cannot read model directory: {e}"))?;
 
@@ -341,12 +305,9 @@ fn bench_weights(model_dir: &str) -> Result<WeightResult, String> {
     }
     let parse_time = parse_start.elapsed();
 
-    Ok(WeightResult {
-        total_bytes,
-        num_shards: shards.len(),
-        num_tensors,
-        parse_time_ms: parse_time.as_secs_f64() * 1000.0,
-    })
+    println!("  files: {:.1} MB in {} shards, {num_tensors} tensors, headers read in {:.1} ms",
+        total_bytes as f64 / 1_048_576.0, shards.len(), parse_time.as_secs_f64() * 1000.0);
+    Ok(())
 }
 
 // ── GPU bench ───────────────────────────────────────────────────────────
@@ -449,15 +410,9 @@ fn bench_gpu(model_dir: &str, config: &BenchConfig) -> Result<GpuResult, String>
         wave_size,
         vram_total_mb: dev_info.total_mem / (1024 * 1024),
         vram_free_mb: dev_info.free_mem / (1024 * 1024),
-        weight_decode_ms: decode_ms,
-        total_elements,
         h2d_upload_ms: h2d_ms,
         h2d_bandwidth_gbs: h2d_bandwidth,
-        gemm_m: m,
-        gemm_n: n,
-        gemm_k: k,
         gemm_gflops: gflops,
-        gemm_time_ms: gemm_ms,
     })
 }
 
@@ -536,7 +491,6 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
         tok_s_p99: p99,
         tok_s_min: min,
         tok_s_max: max,
-        all_tok_s,
     })
 }
 
@@ -625,7 +579,6 @@ fn bench_gemm_sizes(
 
         results.push(KernelBench {
             label: format!("GEMM {m}x{n}x{k}"),
-            m, n, k,
             time_ms: secs * 1000.0,
             gflops,
             gbs,
@@ -672,7 +625,6 @@ fn bench_gemv_sizes(
 
         results.push(KernelBench {
             label: format!("GEMV 1x{n} @ {k}"),
-            m: 1, n, k,
             time_ms: secs * 1000.0,
             gflops,
             gbs,
@@ -716,7 +668,6 @@ fn bench_softmax_sizes(
 
         results.push(KernelBench {
             label: format!("softmax V={vocab}"),
-            m: 1, n: vocab, k: 0,
             time_ms: secs * 1000.0,
             gflops: 0.0,
             gbs,
@@ -762,7 +713,6 @@ fn bench_rmsnorm_sizes(
 
         results.push(KernelBench {
             label: format!("rmsnorm {rows}x{d}"),
-            m: rows, n: d, k: 0,
             time_ms: secs * 1000.0,
             gflops: 0.0,
             gbs,
@@ -811,7 +761,6 @@ fn bench_rope_sizes(
 
         results.push(KernelBench {
             label: format!("rope {seq}x{nh}x{d_head}"),
-            m: seq, n: nh, k: d_head,
             time_ms: secs * 1000.0,
             gflops: 0.0,
             gbs,
@@ -859,7 +808,6 @@ fn bench_embed_sizes(
 
         results.push(KernelBench {
             label: format!("embed {seq}x{d} (V={vocab})"),
-            m: seq, n: d, k: vocab,
             time_ms: secs * 1000.0,
             gflops: 0.0,
             gbs,
@@ -931,15 +879,13 @@ fn bench_bandwidth(gpu: &GpuContext) -> Result<BandwidthResult, String> {
         d2h_gbs,
         d2d_gbs,
         h2d_size_mb: n_mb,
-        d2h_size_mb: n_mb,
-        d2d_size_mb: n_mb,
     })
 }
 
 // ── Memory bench ────────────────────────────────────────────────────────
 
 fn bench_memory(_model_dir: &str, hf_config: &HfModelConfig) -> Result<MemoryResult, String> {
-    let (free_before, total) = iara_hip::mem_info()
+    let (_, total) = iara_hip::mem_info()
         .map_err(|e| format!("mem_info failed: {e}"))?;
 
     // Weight memory: total params * 4 bytes (f32).
@@ -964,11 +910,9 @@ fn bench_memory(_model_dir: &str, hf_config: &HfModelConfig) -> Result<MemoryRes
 
     let total_mb = weights_mb + kv_cache_mb + buffers_mb;
     let vram_total_mb = total as f64 / 1_048_576.0;
-    let vram_free_before_mb = free_before as f64 / 1_048_576.0;
     let utilization_pct = total_mb / vram_total_mb * 100.0;
 
     // After-load free VRAM is estimated (we don't want to load model twice).
-    let vram_free_after_mb = vram_free_before_mb - total_mb;
 
     Ok(MemoryResult {
         weights_mb,
@@ -976,8 +920,6 @@ fn bench_memory(_model_dir: &str, hf_config: &HfModelConfig) -> Result<MemoryRes
         buffers_mb,
         total_mb,
         vram_total_mb,
-        vram_free_before_mb,
-        vram_free_after_mb,
         utilization_pct,
     })
 }
@@ -993,18 +935,6 @@ fn format_params(params: usize) -> String {
         format!("{}K", params / 1_000)
     } else {
         format!("{params}")
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1_073_741_824 {
-        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-    } else if bytes >= 1_048_576 {
-        format!("{} MB", bytes / 1_048_576)
-    } else if bytes >= 1024 {
-        format!("{} KB", bytes / 1024)
-    } else {
-        format!("{bytes} B")
     }
 }
 
@@ -1155,10 +1085,9 @@ struct PrevResult {
     ttft_ms: f64,
 }
 
-fn save_json(result: &BenchResult) {
-    let dir = Path::new(BENCH_DIR);
+fn save_json(result: &BenchResult, dir: &Path) {
     if std::fs::create_dir_all(dir).is_err() {
-        eprintln!("  [warn] cannot create {BENCH_DIR}, skipping JSON save");
+        eprintln!("  [warn] cannot create {}, skipping JSON save", dir.display());
         return;
     }
 
@@ -1166,7 +1095,7 @@ fn save_json(result: &BenchResult) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let ts = now.as_secs();
-    let filename = format!("{BENCH_DIR}/iara-{ts}.json");
+    let filename = dir.join(format!("iara-{ts}.json"));
 
     let mut json = String::with_capacity(4096);
     json.push_str("{\n");
@@ -1203,13 +1132,12 @@ fn save_json(result: &BenchResult) {
     json.push_str("}\n");
 
     match std::fs::write(&filename, &json) {
-        Ok(()) => println!("  saved: {filename}"),
+        Ok(()) => println!("  saved: {}", filename.display()),
         Err(e) => eprintln!("  [warn] failed to save JSON: {e}"),
     }
 }
 
-fn load_prev() -> Option<PrevResult> {
-    let dir = Path::new(BENCH_DIR);
+fn load_prev(dir: &Path) -> Option<PrevResult> {
     if !dir.exists() { return None; }
 
     let mut files: Vec<String> = Vec::new();
@@ -1278,7 +1206,8 @@ pub fn run(args: &BenchArgs) {
     println!("  tokens: {}", config.n_tokens);
     println!();
 
-    let prev = load_prev();
+    let save = args.save.as_ref().map(Path::new);
+    let prev = save.and_then(load_prev);
     if prev.is_some() {
         println!("  [comparing against previous benchmark]");
     }
@@ -1286,7 +1215,7 @@ pub fn run(args: &BenchArgs) {
     match run_bench(&config) {
         Ok(result) => {
             print_report(&result, &config, &prev);
-            save_json(&result);
+            if let Some(dir) = save { save_json(&result, dir); }
         }
         Err(e) => {
             eprintln!("error: benchmark failed: {e}");
@@ -1304,7 +1233,7 @@ mod tests {
     #[test]
     fn bench_config_from_args_defaults() {
         let args = BenchArgs {
-            model_path: "/media/llm-data/models/qwen2.5-0.5b".to_string(),
+            model_path: "models/qwen2.5-0.5b".to_string(),
             prompt: BenchArgs::DEFAULT_PROMPT.to_string(),
             n_tokens: 128,
             warmup_steps: 3,
@@ -1313,9 +1242,10 @@ mod tests {
             seq_len: 512,
             quantize: false,
             format: None,
+            save: None,
         };
         let config = BenchConfig::from_args(&args);
-        assert_eq!(config.model_path, "/media/llm-data/models/qwen2.5-0.5b");
+        assert_eq!(config.model_path, "models/qwen2.5-0.5b");
         assert_eq!(config.n_tokens, 128);
         assert_eq!(config.warmup_steps, 3);
         assert_eq!(config.bench_steps, 10);
@@ -1333,6 +1263,7 @@ mod tests {
             seq_len: 1024,
             quantize: false,
             format: None,
+            save: None,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/my/model");
@@ -1359,14 +1290,6 @@ mod tests {
     fn format_params_small() {
         assert_eq!(format_params(500_000), "500K");
         assert_eq!(format_params(42), "42");
-    }
-
-    #[test]
-    fn format_bytes_scales() {
-        assert_eq!(format_bytes(500), "500 B");
-        assert_eq!(format_bytes(2048), "2 KB");
-        assert_eq!(format_bytes(943_718_400), "900 MB");
-        assert_eq!(format_bytes(2_147_483_648), "2.0 GB");
     }
 
     #[test]
@@ -1430,7 +1353,6 @@ mod tests {
             bench_steps: 1,
             batch_size: 1,
             seq_len: 64,
-            quantize: false,
         };
         let result = run_bench(&config);
         assert!(result.is_err());

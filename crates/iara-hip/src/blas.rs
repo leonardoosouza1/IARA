@@ -253,7 +253,6 @@ pub unsafe fn sgemm(
     }
 }
 
-
 // ── Half-precision GEMM ─────────────────────────────────────────────────────
 
 /// 16-bit element type of a half-precision GEMM.

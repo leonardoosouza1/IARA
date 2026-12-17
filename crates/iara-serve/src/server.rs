@@ -872,7 +872,7 @@ pub fn route(req: &HttpRequest, model: Option<&mut ModelServer>) -> HttpResponse
 
 /// Server configuration.
 pub struct ServerConfig {
-    /// Address to bind to (e.g. "0.0.0.0").
+    /// Address to bind to (default `127.0.0.1`: this machine only).
     pub host: String,
     /// Port to listen on.
     pub port: u16,
@@ -881,7 +881,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8080,
         }
     }
@@ -949,8 +949,8 @@ fn handle_client(mut stream: TcpStream, model: Option<&mut ModelServer>) {
 /// Accepts connections sequentially (one at a time). For production use,
 /// spawn threads or use an async runtime.
 pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std::io::Result<()> {
-    let addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&addr)?;
+    let listener = TcpListener::bind((config.host.as_str(), config.port))?;
+    let addr = listener.local_addr()?;
     eprintln!("[iara-serve] listening on {addr}");
 
     if model.is_some() {
@@ -979,6 +979,13 @@ pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server has no login: other machines only with an explicit address.
+    #[test]
+    fn listens_on_this_machine_by_default() {
+        let c = ServerConfig::default();
+        assert!(c.host.parse::<std::net::IpAddr>().unwrap().is_loopback());
+    }
 
     #[test]
     fn json_escape_basic() {

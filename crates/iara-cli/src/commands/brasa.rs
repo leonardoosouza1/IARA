@@ -21,6 +21,17 @@ pub fn run(args: &BrasaArgs) {
     }
 }
 
+/// Where a training run keeps its checkpoints; `None` with `--no-save`. A run
+/// that would end with nothing saved has to say so.
+fn output_dir(args: &BrasaTrainArgs) -> Result<Option<String>, String> {
+    if args.no_save {
+        let kept = args.output.is_some() || args.ckpt_every.unwrap_or(0) > 0 || args.sample_every > 0 || args.extra_val.is_some();
+        return if kept { Err("--no-save cannot be combined with --output, --ckpt-every, --sample-every or --extra-val".into()) } else { Ok(None) };
+    }
+    args.output.clone().or_else(|| args.resume.clone()).map(Some)
+        .ok_or_else(|| "--output <dir> is required: the trained model is saved there (--no-save to keep nothing)".into())
+}
+
 // ── Train ────────────────────────────────────────────────────────────────────
 
 fn run_train(args: &BrasaTrainArgs) {
@@ -57,8 +68,12 @@ fn run_train(args: &BrasaTrainArgs) {
         }
     }
 
-    let ckpt_dir = args.output.clone()
-        .unwrap_or_else(|| "/media/llm-data/models/brasa-ckpt".to_string());
+    let output = output_dir(args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    if output.is_none() { println!("note: --no-save: nothing of this run is kept"); }
+    let ckpt_dir = output.clone().unwrap_or_default();
 
     let epochs = args.epochs.unwrap_or(5);
     let lr = args.lr.unwrap_or(1e-3);
@@ -141,6 +156,7 @@ fn run_train(args: &BrasaTrainArgs) {
         log_every,
         ckpt_every,
         ckpt_dir: std::path::PathBuf::from(&ckpt_dir),
+        save_final: output.is_some(),
         max_grad_norm,
         grad_accum_steps: 1,
         profile: args.profile.unwrap_or(false),
@@ -161,7 +177,8 @@ fn run_train(args: &BrasaTrainArgs) {
                 eprintln!("error: --stop-at needs HH:MM, got '{s}'");
                 std::process::exit(1);
             })),
-            file: Some(args.stop_file.as_ref().map_or_else(|| std::path::Path::new(&ckpt_dir).join("STOP"), std::path::PathBuf::from)),
+            file: args.stop_file.as_ref().map(std::path::PathBuf::from)
+                .or_else(|| output.as_ref().map(|d| std::path::Path::new(d).join("STOP"))),
         },
         val2_path: args.val_data2.as_ref().map(std::path::PathBuf::from),
         val2_bytes: args.val_data2_bytes,
@@ -258,7 +275,6 @@ fn resolve_config(args: &BrasaTrainArgs) -> BrasaConfig {
     }
 }
 
-
 // ── Generate ─────────────────────────────────────────────────────────────────
 
 fn run_generate(args: &BrasaGenerateArgs) {
@@ -268,7 +284,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
     println!();
 
     // Resolve model config.
-    let model_config = if let Some(ref path) = args.config {
+    let mut model_config = if let Some(ref path) = args.config {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
             eprintln!("error: cannot read config '{path}': {e}");
             std::process::exit(1);
@@ -287,6 +303,13 @@ fn run_generate(args: &BrasaGenerateArgs) {
     } else {
         BrasaConfig::tiny()
     };
+
+    model_config.liquid_layers = args.liquid_layers;
+    model_config.liquid_frozen = args.liquid_frozen;
+    if model_config.n_layers < 64 && args.liquid_layers >> model_config.n_layers != 0 {
+        eprintln!("error: --liquid-layers names a block the model does not have ({} blocks)", model_config.n_layers);
+        std::process::exit(1);
+    }
 
     if let Err(e) = check_temperature(args.temperature as f64) {
         eprintln!("error: {e}");
@@ -317,7 +340,7 @@ fn run_generate(args: &BrasaGenerateArgs) {
         Ok(missing) if missing.is_empty() => {}
         // Anything left at its random initial value would only produce noise.
         Ok(missing) => {
-            eprintln!("error: {} tensors of this configuration are not in the checkpoint (first: {}); check --preset",
+            eprintln!("error: {} tensors of this configuration are not in the checkpoint (first: {}); check --preset, --config and --liquid-layers",
                 missing.len(), missing[0]);
             std::process::exit(1);
         }
@@ -490,7 +513,7 @@ fn run_bench(args: &BrasaBenchArgs) {
         println!("  Adaptive pooling (F1+) recovers the length.");
     } else {
         println!("── No BPE comparison (use --model <path>) ──");
-        println!("  iara brasa bench --model /media/llm-data/models/qwen2.5-0.5b");
+        println!("  iara brasa bench --model ./qwen2.5-0.5b");
     }
     println!();
 }
@@ -549,49 +572,6 @@ fn run_info(args: &BrasaInfoArgs) {
     println!("  - Bit 5 = case (a<->A), validated GPU KL=0.003");
     println!("  - Causal conv n-grams capture local byte patterns");
     println!("  - Universal: any language without retrain");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_tiny() {
-        let a = BrasaTrainArgs {
-            config: None, preset: Some("tiny".into()), data: None, output: None,
-            ..Default::default()
-        };
-        let c = resolve_config(&a);
-        assert_eq!(c.d_model, 128);
-    }
-
-    #[test]
-    fn resolve_small() {
-        let a = BrasaTrainArgs {
-            config: None, preset: Some("small".into()), data: None, output: None,
-            ..Default::default()
-        };
-        let c = resolve_config(&a);
-        assert_eq!(c.d_model, 512);
-    }
-
-    #[test]
-    fn json_basic() {
-        let c = BrasaConfig::from_json(r#"{"d_model": 256, "n_layers": 6, "n_heads": 4, "n_kv_heads": 2}"#).unwrap();
-        assert_eq!(c.d_model, 256);
-        assert_eq!(c.n_layers, 6);
-    }
-
-    #[test]
-    fn json_defaults() {
-        let c = BrasaConfig::from_json("{}").unwrap();
-        assert_eq!(c.d_model, 128);
-    }
-
-    #[test]
-    fn json_bad_divisibility() {
-        assert!(BrasaConfig::from_json(r#"{"d_model": 100, "n_heads": 3}"#).is_err());
-    }
 }
 
 // ── Memories ─────────────────────────────────────────────────────────────────
@@ -657,6 +637,8 @@ fn run_memory_eval(args: &BrasaTrainArgs) {
     model.init_rope_cache(10000.0, &mut gpu);
     if let Some(p) = &args.init_from {
         let missing = model.load_weights(std::path::Path::new(p), &mut gpu).unwrap_or_else(|e| fail(e));
+        // The memories may be new; a network left at its random start would only give wrong numbers.
+        if let Some(name) = missing.iter().find(|n| !n.starts_with("brasa.mem.")) { fail(format!("{p} has no {name}: not a checkpoint of this model")); }
         println!("weights: {p} | not in the file: {missing:?}");
     }
     if let Some(p) = &args.counts_from {
@@ -733,5 +715,60 @@ fn run_memory_eval(args: &BrasaTrainArgs) {
         let text = model.sample_bytes(p.as_bytes(), args.sample, 0.8, 1000 + i as u64, &mut gpu).unwrap_or_else(|e| fail(e));
         println!("--- sample {i} (temperature 0.8, seed {})\n{}", 1000 + i, String::from_utf8_lossy(&text));
         println!("copy check | {}", copy_line(&text[p.len()..]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_tiny() {
+        let a = BrasaTrainArgs {
+            config: None, preset: Some("tiny".into()), data: None, output: None,
+            ..Default::default()
+        };
+        let c = resolve_config(&a);
+        assert_eq!(c.d_model, 128);
+    }
+
+    #[test]
+    fn resolve_small() {
+        let a = BrasaTrainArgs {
+            config: None, preset: Some("small".into()), data: None, output: None,
+            ..Default::default()
+        };
+        let c = resolve_config(&a);
+        assert_eq!(c.d_model, 512);
+    }
+
+    #[test]
+    fn json_basic() {
+        let c = BrasaConfig::from_json(r#"{"d_model": 256, "n_layers": 6, "n_heads": 4, "n_kv_heads": 2}"#).unwrap();
+        assert_eq!(c.d_model, 256);
+        assert_eq!(c.n_layers, 6);
+    }
+
+    #[test]
+    fn json_defaults() {
+        let c = BrasaConfig::from_json("{}").unwrap();
+        assert_eq!(c.d_model, 128);
+    }
+
+    #[test]
+    fn json_bad_divisibility() {
+        assert!(BrasaConfig::from_json(r#"{"d_model": 100, "n_heads": 3}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_that_keeps_nothing_has_to_say_so() {
+        let a = |f: &dyn Fn(&mut BrasaTrainArgs)| { let mut a = BrasaTrainArgs::default(); f(&mut a); output_dir(&a) };
+        assert!(a(&|_| ()).unwrap_err().contains("--output"));
+        assert!(a(&|a| a.ckpt_every = Some(100)).is_err());
+        assert_eq!(a(&|a| a.output = Some("out".into())), Ok(Some("out".into())));
+        assert_eq!(a(&|a| a.resume = Some("old".into())), Ok(Some("old".into())));
+        assert_eq!(a(&|a| { a.resume = Some("old".into()); a.output = Some("new".into()) }), Ok(Some("new".into())));
+        assert_eq!(a(&|a| a.no_save = true), Ok(None));
+        assert!(a(&|a| { a.no_save = true; a.ckpt_every = Some(100) }).is_err());
     }
 }
