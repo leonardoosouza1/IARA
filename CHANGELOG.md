@@ -5,10 +5,16 @@ Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Unreleased: on work branches, not in `main` yet
 
+- **Many users at once.** Batched decoding and a new server. Still well behind llama.cpp and vLLM on the MI300X.
+
+## Unreleased: in this version
+
 - **Faster training on the MI300X.** Attention runs on the matrix cores. The 9.4 M model went from 1.06 to 2.49 million bytes per second at batch 64.
 - **BRASA writes 10 times faster.** Keys, values and layer states are cached, so a new byte no longer recomputes the whole window. The 171 M model went from 39 to 385 bytes per second on an RX 6750 XT, with the same text.
-- **BRASA V2 pieces**, all off by default: longer window, liquid layer beside the attention, copier, two or three reading scales, adaptive boundaries, memory in GPU RAM.
-- **Many users at once.** Batched decoding and a new server. Still well behind llama.cpp and vLLM on the MI300X.
+- **BRASA V2 pieces**, all off by default and experimental: longer window, liquid layer beside the attention, copier, two or three reading scales, adaptive boundaries, memory in GPU RAM.
+- **`iara brasa train` always saves the last step**, and fails if it cannot. It now needs `--output` (or `--no-save`).
+- **`iara serve` listens on this machine only** unless `--host` says otherwise.
+- `iara bench` writes its results to a file only with `--save <DIR>`.
 
 ### BRASA V2, first results
 
