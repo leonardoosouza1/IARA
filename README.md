@@ -7,11 +7,12 @@ no PyTorch, no Python, and `libc` as the only external crate. The same source ru
 
 > 🇧🇷 Named after [Iara](https://en.wikipedia.org/wiki/Iara), the enchanting siren of Brazilian mythology.
 
-**In short** (measured 2026-12-16 and 17, conditions below)
+**In short** (measured 2026-12-16 to 18, conditions below)
 
 - **One user on a Radeon RX 6750 XT:** 1.51x the speed of llama.cpp on the same Qwen3-4B file (137.7 against 91.3 tokens/s).
 - **Training on an MI300X:** 12 to 19 % faster than PyTorch on our byte-level model at batch 64 and above; a tie at batch 8.
-- **BRASA, our own model trained from scratch with IARA:** after its first lessons it answers 66 % of taught facts asked in new words (0.1 % before). It still fails at everyday conversation.
+- **BRASA, our own model trained from scratch with IARA:** after a closing run on clean Brazilian text with lessons, it answers 72.5 % of taught facts asked in new words (0.1 % before), reads a passage and answers 94 % of the time, and stops by itself. A strict judge still finds only 27 % of its conversation answers both on topic and correct.
+- **A byte bank beside BRASA (experimental):** 10 GB of raw text indexed on the GPU, searched in under half a millisecond per question. Navigating it from the question lifted never-taught facts from 26.5 % to 31.3 %.
 - **Many users on an MI300X:** IARA loses clearly to llama.cpp and vLLM. This is the main thing to fix.
 
 ## What runs today
@@ -35,7 +36,8 @@ Accepted GGUF types: Q4_K, Q6_K, Q4_0, Q8_0, F16, BF16, F32. Details in [docs/IN
 | Training, 9.4 M, MI300X, batch 64 (bytes/s) | 1,056,000 | 2,490,000 | 2.4x |
 | BRASA 171 M writing text, RX 6750 XT (bytes/s) | 39 | 385 | 10x |
 | BRASA V2, error after about 1.8 GB of text (bits per byte, second test text) | 1.242 | 1.164 | 6 % lower |
-| BRASA V2, taught facts asked in new words | 0.1 % | 66.2 % | first lessons |
+| BRASA V2, taught facts asked in new words | 0.1 % | 72.5 % | closing run with lessons |
+| BRASA V2, conversation answers on topic and correct (strict judge) | 4.5 % | 27.3 % | 6x |
 
 - **100x in training** came from sending the whole batch to each kernel, fusing kernels and using 16-bit products.
 - **2.4x on the MI300X** came mostly from moving attention to the card's matrix cores.
@@ -143,6 +145,39 @@ A model that only read text does not know how to answer. On 2026-12-17 we taught
 This is one run. The model still gets easy questions wrong ("7 plus 5" gives "7"), and two harder checks on an earlier version failed.
 Real answers, failures and method: [Teaching BRASA to answer](docs/BRASA-LEARNING-TO-ANSWER.md).
 
+**Closing the V2 (2026-12-17).** Instead of one more pass of the same web text, the V2 finished on 3.6 GB of clean Brazilian text with document ends marked, plus 5 % lessons, while the learning rate fell to zero.
+
+| Exam | Reading only | Closed V2 |
+|---|---|---|
+| Error on held-out text (bits per byte) | 1.071 | **0.982** |
+| Taught fact, asked in new words | 0.1 % | **72.5 %** |
+| Answer is in the passage / says "I don't know" when it is not | 0 % / 0 % | **94.2 % / 96.4 %** |
+| Stops by itself in conversation | 22 % | **100 %** |
+| Conversation answer on topic and correct (strict judge) | 4.5 % | **27.3 %** |
+
+The strict judge is Qwen2.5-7B with the reference answer, three separate marks and automatic failure for answers that loop. Its own checks: the reference against itself 95.5 %, another question's reference 1.5 %, a reference with a planted error 33 % (so it still lets one error in three pass).
+
+### A byte bank beside the model (experimental, branch `exp/byte-memory`)
+
+The idea: keep the model small and let it learn to read and decide, while facts live in a large bank of raw bytes it consults.
+
+- **The bank:** a suffix array over the word starts of 10.26 GB of Brazilian text, stored as one container of raw blocks (text, index, pins). It loads into the MI300X's memory in 0.8 s (18.25 GB) and answers a batch of questions in 0.3 to 0.4 ms each. Search on the GPU returns the same windows as on the CPU for 4,304 of 4,304 questions.
+- **Pins and cached reading:** searches and the model's reading state are kept for reuse. Answers are byte-identical with and without them.
+
+What we measured (close V2, never-taught facts, every third exam row, a control that consults the bank with another question):
+
+| How the bank is used | Never-taught facts | Control | Conversations, strict judge |
+|---|---|---|---|
+| Not used | 26.5 % | | 27.3 % |
+| Passage of 1,500 bytes in front of the question | 19.0 % | | 13.8 % |
+| Short sentences shaped like answers | 28.3 % | 23.7 % | 28.3 % (control 28.8 %) |
+| Bank as a second voice on every byte | 26.5 % | 26.5 % | 27.1 % |
+| **Navigating from the question:** words found right after anchors like "capital do Paquistão," compete with BRASA's first word, a small learned gate picks | **31.3 %** | 25.0 % | no gain |
+
+- The last row is the first gain over its control: 31 answers turned right, 6 turned wrong (sign test p = 4·10⁻⁵), with no loss on taught facts (73.1 %). Examples: "Cabul" became "Islamabad", "Vinicius de Moraes" became "Pedro Álvares Cabral".
+- Why the others failed: a passage of web text is not an answer and the model either copies it or ignores it; a voice keyed on the last bytes written almost never sees the question (0.4 % of bytes).
+- Limits: the right word is among the bank's 40 best candidates for only 26 % of questions, and conversation answers are explanations, where the bank does not help yet. One seed each.
+
 ## Use it
 
 Needs Linux, an AMD GPU, Rust 1.85+ and ROCm with hipcc and hipBLAS (used here: 7.2.1 and 7.2.4).
@@ -211,10 +246,12 @@ Other AMD cards have not been tried.
 - [x] Faster MI300X training and cached BRASA generation
 - [ ] Serve many users at once, and close the gap to llama.cpp and vLLM
 - [x] BRASA V2: design chosen with three seeds
-- [ ] Finish the large V2 run (254,000 steps)
-- [ ] BRASA that holds a simple conversation in Brazilian Portuguese
-- [ ] BRASA that looks facts up in a text memory and says when it does not know
-- [ ] Next BRASA: cleaner Brazilian text, with document ends marked
+- [ ] Finish the large V2 run (254,000 steps; about 170,000 done)
+- [x] BRASA that answers in Brazilian Portuguese, stops by itself and says when a passage lacks the answer
+- [ ] BRASA whose conversation answers are mostly correct (27 % today, strict judge)
+- [x] Byte bank on the GPU: build, search, pins, cached reading
+- [ ] Byte bank that helps conversation, not only short facts (31 % on never-taught facts today)
+- [ ] Next BRASA: cleaner Brazilian text, with document ends marked (text ready, 10 GB)
 
 More: [changelog](CHANGELOG.md) · [teaching BRASA](docs/BRASA-LEARNING-TO-ANSWER.md) · [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
 

@@ -5,6 +5,10 @@ Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Unreleased: on work branches, not in `main` yet
 
+- **Byte bank for BRASA** (`exp/byte-memory`). Suffix array over raw bytes in a block container, GPU and CPU search (identical on 4,304 of 4,304 questions), pins, cached reading state, and five ways to use it. Only navigating from the question beat its control: never-taught facts 26.5 % → 31.3 % (control 25.0 %). Reading a passage in front, sentences shaped like answers, a byte-level second voice, and fine-tuning on retrieved passages all gave no gain over their controls.
+- **Strict judge for conversations.** Qwen2.5-7B grades against the reference answer, with separate marks for topic and facts and automatic failure for looping answers. The earlier lenient judge gave the closed V2 82 %; the strict one gives 27.3 %.
+- **Closing run of the V2.** 55,000 steps on clean Brazilian text with 5 % lessons and a falling learning rate: held-out error 1.071 → 0.982, taught facts 72.5 %, stops by itself 100 %.
+
 - **Many users at once.** Batched decoding and a new server. Still well behind llama.cpp and vLLM on the MI300X.
 
 ## Unreleased: in this version
