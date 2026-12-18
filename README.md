@@ -157,6 +157,8 @@ Real answers, failures and method: [Teaching BRASA to answer](docs/BRASA-LEARNIN
 | Stops by itself in conversation | 22 % | **100 %** |
 | Conversation answer on topic and correct (strict judge) | 4.5 % | **27.3 %** |
 
+**Reading longer, then closing again (2026-12-18).** The long V2 read on to step 202,000 (held-out error 0.978), then got the same kind of closing run with 10 % lessons and conversation. Against the closed V2, in the same judge call: conversation answers on topic and correct 27.1 → **30.7 %**, taught facts 72.5 → **75.5 %**, never-taught 26.5 → 27.5 %, "I don't know" when the passage lacks the answer 96.4 → **99.6 %**. One run each.
+
 The strict judge is Qwen2.5-7B with the reference answer, three separate marks and automatic failure for answers that loop. Its own checks: the reference against itself 95.5 %, another question's reference 1.5 %, a reference with a planted error 33 % (so it still lets one error in three pass).
 
 ### A byte bank beside the model (experimental, branch `exp/byte-memory`)
