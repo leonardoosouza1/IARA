@@ -11,7 +11,7 @@ no PyTorch, no Python, and `libc` as the only external crate. The same source ru
 
 - **One user on a Radeon RX 6750 XT:** 1.51x the speed of llama.cpp on the same Qwen3-4B file (137.7 against 91.3 tokens/s).
 - **Training on an MI300X:** 12 to 19 % faster than PyTorch on our byte-level model at batch 64 and above; a tie at batch 8.
-- **BRASA, our own model trained from scratch with IARA:** after a closing run on clean Brazilian text with lessons, it answers 72.5 % of taught facts asked in new words (0.1 % before), reads a passage and answers 94 % of the time, and stops by itself. A strict judge still finds only 27 % of its conversation answers both on topic and correct.
+- **[BRASA](https://github.com/leonardoosouza1/BRASA), our own model trained from scratch with IARA:** after a closing run on clean Brazilian text with lessons, it answers 72.5 % of taught facts asked in new words (0.1 % before), reads a passage and answers 94 % of the time, and stops by itself. A strict judge still finds only 27 % of its conversation answers both on topic and correct.
 - **A byte bank beside BRASA (experimental):** 10 GB of raw text indexed on the GPU, searched in under half a millisecond per question. Navigating it from the question lifted never-taught facts from 26.5 % to 31.3 %.
 - **Many users on an MI300X:** IARA loses clearly to llama.cpp and vLLM. This is the main thing to fix.
 
@@ -99,6 +99,8 @@ BRASA with the same weights, data and bf16 format. Million bytes of text per sec
 - IARA used more card memory (10.4 against 8.2 GB for 9.4 M at batch 64) and less CPU (4 % of a core against 199 %).
 
 ## BRASA, our own model
+
+> **BRASA has its own repository: [leonardoosouza1/BRASA](https://github.com/leonardoosouza1/BRASA)**, with its configurations, results and the byte-bank design. Its code stays here, in the `iara-brasa` crate.
 
 BRASA (**B**yte-**R**aw **A**daptive **S**equence **A**rchitecture) reads and writes raw bytes. It has no tokenizer:
 its vocabulary is the 256 byte values. We train it from scratch on Portuguese text.
@@ -253,7 +255,7 @@ Other AMD cards have not been tried.
 - [ ] Byte bank that helps conversation, not only short facts (31 % on never-taught facts today)
 - [ ] Next BRASA: cleaner Brazilian text, with document ends marked (text ready, 10 GB)
 
-More: [changelog](CHANGELOG.md) · [teaching BRASA](docs/BRASA-LEARNING-TO-ANSWER.md) · [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
+More: [BRASA repository](https://github.com/leonardoosouza1/BRASA) · [changelog](CHANGELOG.md) · [teaching BRASA](docs/BRASA-LEARNING-TO-ANSWER.md) · [benchmarks and mistakes](docs/BENCHMARKS.md) · [inference](docs/INFERENCE.md) · [architecture](docs/ARCHITECTURE.md) · [byte-model research](docs/RESEARCH-BYTE-MODEL.md)
 
 ## License
 
