@@ -61,7 +61,12 @@ pub unsafe fn stream_destroy(stream: ffi::hipStream_t) -> Result<()> {
 }
 
 /// Block until all work on `stream` finishes.
-pub fn stream_synchronize(stream: ffi::hipStream_t) -> Result<()> {
+///
+/// # Safety
+/// `stream` must be null (the default stream) or a stream returned by
+/// [`stream_create`] and not yet passed to [`stream_destroy`]. HIP dereferences
+/// the handle; a dangling or forged one is undefined behaviour.
+pub unsafe fn stream_synchronize(stream: ffi::hipStream_t) -> Result<()> {
     unsafe { hip_check(ffi::hipStreamSynchronize(stream)) }
 }
 

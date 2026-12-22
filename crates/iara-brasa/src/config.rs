@@ -10,6 +10,24 @@ pub enum Copier {
     On,
     /// Control: same match lengths, bytes from random earlier positions.
     Shuffled,
+    /// Residual of the byte bank (`bank_mix::set_bank`): `logits + alpha * ln P_bank`, where `P_bank` is the
+    /// Witten-Bell smoothed next-byte distribution after the longest suffix of the window that occurs in the
+    /// bank. The network is trained (and evaluated) on the sum, so it learns what the bank does not pay.
+    Bank,
+    /// Control: position `j` gets the bank record of position `j - min(T/2, 256)` of its window, so the
+    /// bank speaks about another (earlier) place of the text; causal, same record statistics.
+    BankShifted,
+    /// SUGGESTION arm: probability mix `(1 - g) p_model + g p_bank` with the copier's trained gate
+    /// (the naive mixing that failed in the literature; kept as a comparison).
+    BankMix,
+}
+
+impl Copier {
+    /// Whether the candidates come from the byte bank.
+    pub fn is_bank(self) -> bool { matches!(self, Copier::Bank | Copier::BankShifted | Copier::BankMix) }
+
+    /// Whether the bank enters as a residual on the logits (not as a probability mix).
+    pub fn is_residual(self) -> bool { matches!(self, Copier::Bank | Copier::BankShifted) }
 }
 
 /// Where a word block closes.
@@ -64,6 +82,14 @@ pub struct ArchConfig {
     /// Surprise that gets a passage written: this many thousandths of a standard
     /// deviation above the mean of its batch.
     pub hippo_stress: i32,
+    /// Weight of `ln P_bank` added to the logits by a residual bank copier, in thousandths (config key
+    /// `bank_alpha`, default 1.0).
+    pub bank_alpha_milli: u32,
+    /// Lag in bytes of the `bank_shifted` control (config key `bank_lag`, default
+    /// [`crate::bank_mix::SHIFT_LAG`] = 256): position `j` reads the bank record of
+    /// `j - bank_lag`. A fixed value saved with the model, so generation (windows that
+    /// grow byte by byte) reads the records training read. 0 only without that copier.
+    pub bank_lag: usize,
 }
 
 impl ArchConfig {
@@ -85,6 +111,12 @@ impl ArchConfig {
         if self.hippo != Hippo::Off && (self.hippo_entries == 0 || self.hippo_entries > 1 << 30) {
             return Err(format!("{} hippocampus entries: expected 1 to 2^30", self.hippo_entries));
         }
+        if (self.copier == Copier::BankShifted) != (self.bank_lag > 0) {
+            return Err(format!("bank_lag {} with copier {:?}: the bank_shifted control needs a lag of at least 1, other copiers none", self.bank_lag, self.copier));
+        }
+        if self.copier.is_bank() && self.hippo != Hippo::Off {
+            return Err("a bank copier cannot be combined with the hippocampus (its kernel reads the old candidate records)".into());
+        }
         if self.coarse == 0 {
             return if self.byte_window == 0 { Ok(()) } else { Err("byte_window needs scales >= 2".into()) };
         }
@@ -103,7 +135,7 @@ impl ArchConfig {
 ///
 /// All byte-level: vocab is always 256, no tokenizer needed.
 /// The transformer blocks reuse iara-nn's standard layers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrasaConfig {
     /// Model hidden dimension. The byte embedding + bit features
     /// are projected to this size before entering the transformer.
@@ -226,9 +258,13 @@ impl BrasaConfig {
             let after = &json[pos + needle.len()..];
             let colon = after.find(':')?;
             let value = after[colon + 1..].trim_start();
+            // A quoted value ends at its closing quote: a path may hold ',' or '}'.
+            if let Some(q) = value.strip_prefix('"') {
+                return Some(&q[..q.find('"').unwrap_or(q.len())]);
+            }
             let end = value.find(|c: char| c == ',' || c == '}' || c == ']')
                 .unwrap_or(value.len());
-            Some(value[..end].trim().trim_matches('"'))
+            Some(value[..end].trim())
         }
         fn get_usize(json: &str, key: &str) -> Result<Option<usize>, String> {
             match get_val(json, key) {
@@ -243,12 +279,18 @@ impl BrasaConfig {
             }
         }
 
-        const KNOWN: [&str; 24] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
-            "copier", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions", "boundaries", "surprise_table",
+        const KNOWN: [&str; 26] = ["d_model", "n_layers", "n_heads", "n_kv_heads", "d_ff", "max_seq_len", "norm_eps", "byte_embed_dim",
+            "copier", "bank_alpha", "bank_lag", "liquid_parallel", "liquid_channels", "tau_min", "tau_max", "scales", "in_blocks", "out_blocks", "phrase_blocks", "byte_window", "positions", "boundaries", "surprise_table",
             "hippocampus", "hippocampus_entries", "hippocampus_stress"];
-        for (k, part) in json.split('"').enumerate() {
-            let is_key = k % 2 == 1 && json.split('"').nth(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
-            if is_key && !KNOWN.contains(&part) { return Err(format!("unknown field '{part}'")); }
+        let parts: Vec<&str> = json.split('"').collect();
+        let mut seen = Vec::new();
+        for (k, part) in parts.iter().enumerate() {
+            let is_key = k % 2 == 1 && parts.get(k + 1).is_some_and(|a| a.trim_start().starts_with(':'));
+            if is_key && !KNOWN.contains(part) { return Err(format!("unknown field '{part}'")); }
+            // Contract: each field once. Only the first would be read, so a
+            // second one would be silently ignored.
+            if is_key && seen.contains(part) { return Err(format!("field '{part}' given twice")); }
+            if is_key { seen.push(*part); }
         }
         let mut c = BrasaConfig::tiny();
         if let Some(v) = get_usize(json, "d_model")? { c.d_model = v; }
@@ -258,6 +300,7 @@ impl BrasaConfig {
         if let Some(v) = get_usize(json, "d_ff")? { c.d_ff = v; }
         if let Some(v) = get_usize(json, "max_seq_len")? { c.max_seq_len = v; }
         if let Some(v) = get_f32(json, "norm_eps")? { c.norm_eps = v; }
+        if !(c.norm_eps.is_finite() && c.norm_eps > 0.0) { return Err(format!("'norm_eps' must be a positive number, got {}", c.norm_eps)); }
         if let Some(v) = get_usize(json, "byte_embed_dim")? { c.byte_embed_dim = v; }
 
         for (name, v) in [("d_model", c.d_model), ("n_layers", c.n_layers), ("n_heads", c.n_heads), ("n_kv_heads", c.n_kv_heads),
@@ -270,7 +313,25 @@ impl BrasaConfig {
             None | Some("off") => {}
             Some("on") => a.copier = Copier::On,
             Some("shuffled") => a.copier = Copier::Shuffled,
-            Some(v) => return Err(format!("'copier': expected off, on or shuffled, got '{v}'")),
+            Some("bank") => a.copier = Copier::Bank,
+            Some("bank_shifted") => a.copier = Copier::BankShifted,
+            Some("bank_mix") => a.copier = Copier::BankMix,
+            Some(v) => return Err(format!("'copier': expected off, on, shuffled, bank, bank_shifted or bank_mix, got '{v}'")),
+        }
+        if !a.copier.is_residual() && get_val(json, "bank_alpha").is_some() {
+            return Err("'bank_alpha' is read only with copier bank or bank_shifted".into());
+        }
+        if a.copier.is_residual() {
+            let alpha: f64 = match get_val(json, "bank_alpha") { None => 1.0, Some(v) => v.parse().map_err(|_| format!("'bank_alpha': expected a number, got '{v}'"))? };
+            if !(0.0..=10.0).contains(&alpha) { return Err(format!("'bank_alpha': expected 0 to 10, got {alpha}")); }
+            a.bank_alpha_milli = (alpha * 1000.0).round() as u32;
+        }
+        if a.copier != Copier::BankShifted && get_val(json, "bank_lag").is_some() {
+            return Err("'bank_lag' is read only with copier bank_shifted".into());
+        }
+        if a.copier == Copier::BankShifted {
+            a.bank_lag = get_usize(json, "bank_lag")?.unwrap_or(crate::bank_mix::SHIFT_LAG);
+            if !(1..=1 << 20).contains(&a.bank_lag) { return Err(format!("'bank_lag': expected 1 to 2^20, got {}", a.bank_lag)); }
         }
         match get_val(json, "liquid_parallel") {
             None | Some("none") => {}
@@ -281,6 +342,9 @@ impl BrasaConfig {
         if let Some(v) = get_usize(json, "liquid_channels")? { c.liquid_channels = v; }
         if let Some(v) = get_usize(json, "tau_min")? { c.liquid_tau.0 = v; }
         if let Some(v) = get_usize(json, "tau_max")? { c.liquid_tau.1 = v; }
+        if c.liquid_tau.1 != 0 && c.liquid_tau.0 > c.liquid_tau.1 {
+            return Err(format!("'tau_min' {} is above 'tau_max' {}", c.liquid_tau.0, c.liquid_tau.1));
+        }
         if let Some(v) = get_usize(json, "scales")? { a.coarse = v.checked_sub(1).ok_or("'scales' starts at 1")?; }
         if a.coarse > 0 { (a.in_blocks, a.out_blocks, a.byte_window, a.no_positions) = (2, 2, 256, true); }
         if a.coarse > 1 { a.phrase_blocks = 2; }
@@ -304,7 +368,11 @@ impl BrasaConfig {
         };
         if a.hippo != Hippo::Off { (a.hippo_entries, a.hippo_stress) = (1 << 19, 1000); }
         if let Some(v) = get_usize(json, "hippocampus_entries")? { a.hippo_entries = v; }
-        if let Some(v) = get_f32(json, "hippocampus_stress")? { a.hippo_stress = (v * 1000.0).round() as i32; }
+        if let Some(v) = get_val(json, "hippocampus_stress") {
+            let v: f64 = v.parse().map_err(|_| format!("'hippocampus_stress': expected number, got '{v}'"))?;
+            if !v.is_finite() || (v * 1000.0).abs() > i32::MAX as f64 { return Err(format!("'hippocampus_stress' {v} out of range")); }
+            a.hippo_stress = (v * 1000.0).round() as i32;
+        }
         match get_val(json, "positions") {
             None => {}
             Some("table") => a.no_positions = false,
@@ -319,6 +387,34 @@ impl BrasaConfig {
             return Err(format!("n_heads ({}) not divisible by n_kv_heads ({})", c.n_heads, c.n_kv_heads));
         }
         Ok(c)
+    }
+
+    /// JSON accepted by [`from_json`](Self::from_json) that gives back this
+    /// configuration. Contract: `from_json(&c.to_json()) == Ok(c)` for every
+    /// configuration `from_json` returns (fields that JSON cannot name, such as
+    /// `liquid_layers` or `conv_kernels`, must keep their `tiny` values).
+    pub fn to_json(&self) -> String {
+        let a = &self.arch;
+        let mut s = format!(
+            "{{\"d_model\":{},\"n_layers\":{},\"n_heads\":{},\"n_kv_heads\":{},\"d_ff\":{},\"max_seq_len\":{},\"norm_eps\":{:?},\"byte_embed_dim\":{}",
+            self.d_model, self.n_layers, self.n_heads, self.n_kv_heads, self.d_ff, self.max_seq_len, self.norm_eps, self.byte_embed_dim);
+        let copier = match a.copier {
+            Copier::Off => "off", Copier::On => "on", Copier::Shuffled => "shuffled",
+            Copier::Bank => "bank", Copier::BankShifted => "bank_shifted", Copier::BankMix => "bank_mix",
+        };
+        let cut = match a.cut { Cut::Fixed => "fixed", Cut::Adaptive => "adaptive", Cut::Random => "random" };
+        let hippo = match a.hippo { Hippo::Off => "off", Hippo::Stress => "stress", Hippo::Random => "random" };
+        s += &format!(",\"copier\":\"{copier}\",\"liquid_parallel\":{},\"liquid_channels\":{},\"tau_min\":{},\"tau_max\":{}",
+            a.liquid_parallel, self.liquid_channels, self.liquid_tau.0, self.liquid_tau.1);
+        if a.copier.is_residual() { s += &format!(",\"bank_alpha\":{}", a.bank_alpha_milli as f64 / 1000.0); }
+        if a.copier == Copier::BankShifted { s += &format!(",\"bank_lag\":{}", a.bank_lag); }
+        s += &format!(",\"scales\":{},\"in_blocks\":{},\"out_blocks\":{},\"phrase_blocks\":{},\"byte_window\":{}",
+            a.coarse + 1, a.in_blocks, a.out_blocks, a.phrase_blocks, a.byte_window);
+        s += &format!(",\"positions\":\"{}\",\"boundaries\":\"{cut}\",\"surprise_table\":\"{}\"",
+            if a.no_positions { "rotary" } else { "table" }, self.surprise_table);
+        s += &format!(",\"hippocampus\":\"{hippo}\",\"hippocampus_entries\":{},\"hippocampus_stress\":{}}}",
+            a.hippo_entries, a.hippo_stress as f64 / 1000.0);
+        s
     }
 
     /// Whether block `i` is a liquid layer.
@@ -405,6 +501,30 @@ impl BrasaConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lag of the `bank_shifted` control is a saved value: 256 when the file
+    /// does not name it, kept through a JSON round trip, refused with other copiers
+    /// and refused as 0 (it would be the bank itself, not a control).
+    #[test]
+    fn bank_lag_is_a_saved_value_of_the_shifted_control() {
+        let base = r#"{"d_model": 64, "n_layers": 2, "n_heads": 2, "n_kv_heads": 1"#;
+        let c = BrasaConfig::from_json(&format!(r#"{base}, "copier": "bank_shifted"}}"#)).unwrap();
+        assert_eq!(c.arch.bank_lag, crate::bank_mix::SHIFT_LAG);
+        let c = BrasaConfig::from_json(&format!(r#"{base}, "copier": "bank_shifted", "bank_lag": 64}}"#)).unwrap();
+        assert_eq!(c.arch.bank_lag, 64);
+        assert_eq!(BrasaConfig::from_json(&c.to_json()).unwrap(), c);
+        assert!(c.to_json().contains("\"bank_lag\":64"));
+        assert!(BrasaConfig::from_json(&format!(r#"{base}, "copier": "bank", "bank_lag": 64}}"#)).is_err());
+        assert!(BrasaConfig::from_json(&format!(r#"{base}, "bank_lag": 64}}"#)).is_err());
+        assert!(BrasaConfig::from_json(&format!(r#"{base}, "copier": "bank_shifted", "bank_lag": 0}}"#)).is_err());
+        let plain = BrasaConfig::from_json(&format!(r#"{base}, "copier": "bank"}}"#)).unwrap();
+        assert_eq!(plain.arch.bank_lag, 0);
+        assert!(!plain.to_json().contains("bank_lag"));
+        // Built in code: the shifted copier without a lag is refused by `check`.
+        let a = ArchConfig { copier: Copier::BankShifted, ..ArchConfig::default() };
+        assert!(a.check(2, 128).is_err());
+        assert!(ArchConfig { bank_lag: 256, ..a }.check(2, 128).is_ok());
+    }
 
     #[test]
     fn tiny_config_valid() {

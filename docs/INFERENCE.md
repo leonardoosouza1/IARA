@@ -32,7 +32,7 @@ There is no terminal chat command; use the server.
 | `lookup` | prompt lookup for greedy requests, default `true`; does not change the text |
 
 A HuggingFace directory works too: `iara serve <dir> --format bf16` (lossless for bf16
-checkpoints), `q8_0` or `q4_0`. Without `--format` it uses the older f32 engine (Qwen3
+checkpoints), `q8_0`, `q5_k`, `q5_0` or `q4_0`. Without `--format` it uses the older f32 engine (Qwen3
 always uses the new one).
 
 ## What loads
@@ -40,7 +40,7 @@ always uses the new one).
 | | Supported |
 |---|---|
 | Architectures | `qwen2`, `qwen3`, `llama` |
-| GGUF tensor types | Q4_K, Q6_K, Q4_0, Q8_0, F16, BF16, F32 (stored as bf16); enough for Q4_K_M, Q4_K_S, Q6_K and Q8_0 files |
+| GGUF tensor types | Q4_K, Q5_K, Q6_K, Q4_0, Q5_0, Q8_0, F16, BF16, F32 (stored as bf16); enough for Q4_K_M, Q4_K_S, Q5_K_M, Q5_K_S, Q6_K and Q8_0 files, and for Q4_K_M files of models whose rows are not a multiple of 256 (Qwen2.5-0.5B: llama.cpp falls back to Q5_0 and Q8_0; follows from its quantizer rules, no such file tried yet) |
 | Tokenizer | byte-level BPE with the `qwen2` or `llama-bpe` splitter |
 | Head size | 64 or 128 |
 
@@ -53,7 +53,7 @@ How each was checked:
 | Llama layout (permuted Q/K, RoPE factors, 3-digit tokenizer) | tested with a GGUF made from Qwen2.5-0.5B weights, against llama.cpp |
 | Qwen2.5 GGUF files, Qwen2.5-7B, Llama 3 / 3.1 8B | should load; **no real file has been tried** |
 
-Not supported: Q5_K, Q3_K, Q2_K, IQ types, SentencePiece tokenizers (Llama 2, Mistral),
+Not supported on the GPU: Q5_1 (the Q5_K_M fallback for rows not a multiple of 256), Q4_1, Q3_K, Q2_K, IQ types (all of these except the IQ code-book types dequantize on the host), SentencePiece tokenizers (Llama 2, Mistral),
 mixture-of-experts, sliding-window attention, several GPUs, parallel requests.
 
 ## Speed

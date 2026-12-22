@@ -1,0 +1,13 @@
+# Golden hashes of the default training path (tests/gpu_golden.rs).
+# One line per GPU target and configuration:
+#   <GPU_ARCH>/wave<WAVE> <case> <FNV-1a 64 of weights and AdamW moments> text=<FNV-1a 64 of the generated text>
+# Written by the previous public version (12ef792) with gpu_golden.rs copied into it, in record mode
+# (IARA_GOLDEN_RECORD=<file>, each case trained twice with equal hashes); never by the code under test. A target without
+# lines fails the test.
+# gfx1030/wave32: recorded by 12ef792 on an RX 6750 XT (gfx1031 run as gfx1030). gfx942/wave64: pending.
+gfx1030/wave32 plain-f32 2676a80f848029d0 text=6ecd933e0ed20ae5
+gfx1030/wave32 plain-fp16 ba87331dfe6fb7d8 text=6ecd933e0ed20ae5
+gfx1030/wave32 plain-bf16 8c7721e238fae16d text=6ecd933e0ed20ae5
+gfx1030/wave32 rotary-fp16 4eb796b62595df00 text=6ecd933e0ed20ae5
+gfx1030/wave32 two-scales-fixed-fp16 fa84db611ef0901f text=6ecd933e0ed20ae5
+gfx1030/wave32 liquid-parallel-fp16 7d15266ec10f4bde text=6ecd933e0ed20ae5

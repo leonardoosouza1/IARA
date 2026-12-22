@@ -1,13 +1,15 @@
 //! `iara bench` — full benchmark suite: inference, kernels, memory, tokenizer.
 //!
-//! Phases:
-//! 1. **Model load** — parse config.json, load tokenizer, open safetensors.
+//! Phases (in `run_bench` order), for HF folders on the f32 engine; GGUF files,
+//! `--format`/`--quantize` and Qwen3 go to `bench_quant`:
+//! 1. **Config** — parse config.json.
 //! 2. **Tokenizer** — encode throughput (tokens/sec).
-//! 3. **GPU init** — model upload, weight decode, H2D bandwidth.
-//! 4. **Inference** — end-to-end token generation (tok/s, TTFT, percentiles).
-//! 5. **Kernels** — GEMM/GEMV/softmax/RMSNorm/RoPE/embed at multiple sizes.
-//! 6. **Memory** — VRAM breakdown (weights, KV cache, buffers, peak, free).
-//! 7. **Report** — formatted output + JSON persistence + delta comparison.
+//! 3. **Weights** — read the safetensors headers.
+//! 4. **GPU** — device info, GEMM GFLOPS, H2D bandwidth.
+//! 5. **Inference** — end-to-end token generation (tok/s, TTFT, percentiles).
+//! 6. **Kernels** — GEMM/GEMV/softmax/RMSNorm/RoPE/embed at multiple sizes.
+//! 7. **Memory** — estimated VRAM breakdown (computed, not measured).
+//! Then the report, with JSON persistence and delta comparison (`--save`).
 
 use std::path::Path;
 use std::time::Instant;
@@ -161,6 +163,11 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchResult, String> {
     let config_path = format!("{}/config.json", config.model_path);
     let hf_config = HfModelConfig::from_file(&config_path)
         .map_err(|e| format!("failed to load config.json: {e}"))?;
+    if hf_config.model_type == "qwen3" {
+        // The f32 engine has no q/k norm: it would time a different model.
+        return Err("qwen3 runs on the quantised engine only (`iara bench` routes it there; \
+                    the f32 suite has no q/k norm)".into());
+    }
 
     let model_info = ModelInfo {
         model_type: hf_config.model_type.clone(),
@@ -434,6 +441,8 @@ fn bench_inference(model_dir: &str, config: &BenchConfig) -> Result<InferenceRes
         seed: 42,
         stop_token: None,
         lookup: false,
+        sampling: None,
+        stops: Vec::new(),
     };
 
     let prompt = "The theory of relativity explains that";
@@ -1174,6 +1183,16 @@ fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
 
 // ── CLI entry point ─────────────────────────────────────────────────────
 
+/// Whether the model is timed on the quantised engine: a format was asked for,
+/// the file is a GGUF, or the folder holds a Qwen3, which only the quantised
+/// engine runs correctly (the same rule as `ModelServer::open`).
+fn uses_quant_engine(args: &BenchArgs, path: &Path) -> bool {
+    args.quantize
+        || args.format.is_some()
+        || path.extension().is_some_and(|e| e == "gguf")
+        || iara_serve::ModelServer::is_qwen3(path)
+}
+
 pub fn run(args: &BenchArgs) {
     let config = BenchConfig::from_args(args);
 
@@ -1182,7 +1201,7 @@ pub fn run(args: &BenchArgs) {
         eprintln!("error: model path not found: {}", config.model_path);
         std::process::exit(1);
     }
-    if args.quantize || args.format.is_some() || path.extension().is_some_and(|e| e == "gguf") {
+    if uses_quant_engine(args, path) {
         if let Err(e) = super::bench_quant::run(args) {
             eprintln!("error: {e}");
             std::process::exit(1);
@@ -1229,6 +1248,40 @@ pub fn run(args: &BenchArgs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder next to the test binary (inside the build folder, never `/tmp`).
+    fn qwen3_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join("test-scratch").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{\"model_type\":\"qwen3\",\"hidden_size\":64,\
+            \"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"vocab_size\":32}").unwrap();
+        dir
+    }
+
+    fn args_for(path: &std::path::Path) -> BenchArgs {
+        BenchArgs {
+            model_path: path.to_string_lossy().into_owned(),
+            prompt: BenchArgs::DEFAULT_PROMPT.to_string(),
+            n_tokens: 4, warmup_steps: 0, bench_steps: 1, batch_size: 1, seq_len: 8,
+            quantize: false, format: None, save: None,
+        }
+    }
+
+    /// A Qwen3 folder without `--format` is timed on the quantised engine (the f32
+    /// suite has no q/k norm and would time another model), and the f32 suite
+    /// refuses it before loading anything.
+    #[test]
+    fn qwen3_without_format_is_not_timed_on_the_f32_engine() {
+        let dir = qwen3_folder("bench-qwen3");
+        let args = args_for(&dir);
+        assert!(uses_quant_engine(&args, &dir), "a qwen3 folder went to the f32 suite");
+        let err = run_bench(&BenchConfig::from_args(&args)).err().expect("the f32 suite accepted qwen3");
+        assert!(err.contains("qwen3"), "{err}");
+        // A qwen2 folder still goes to the f32 suite.
+        let other = qwen3_folder("bench-qwen2");
+        std::fs::write(other.join("config.json"), std::fs::read_to_string(dir.join("config.json")).unwrap().replace("qwen3", "qwen2")).unwrap();
+        assert!(!uses_quant_engine(&args_for(&other), &other));
+    }
 
     #[test]
     fn bench_config_from_args_defaults() {

@@ -28,7 +28,13 @@ impl BlasHandle {
     }
 
     /// Route subsequent hipBLAS operations through `stream`.
-    pub fn set_stream(&self, stream: ffi::hipStream_t) -> Result<()> {
+    ///
+    /// # Safety
+    /// `stream` must be null (the default stream) or a live HIP stream that
+    /// outlives every hipBLAS call made through this handle until the stream is
+    /// changed again. hipBLAS dereferences it; a dangling handle is undefined
+    /// behaviour.
+    pub unsafe fn set_stream(&self, stream: ffi::hipStream_t) -> Result<()> {
         unsafe { blas_check(ffi::hipblasSetStream(self.raw, stream)) }
     }
 
@@ -350,7 +356,12 @@ impl SolverHandle {
     }
 
     /// Route subsequent solver operations through `stream`.
-    pub fn set_stream(&self, stream: ffi::hipStream_t) -> Result<()> {
+    ///
+    /// # Safety
+    /// `stream` must be null (the default stream) or a live HIP stream that
+    /// outlives every hipSOLVER call made through this handle until the stream
+    /// is changed again.
+    pub unsafe fn set_stream(&self, stream: ffi::hipStream_t) -> Result<()> {
         unsafe { solver_check(ffi::hipsolverDnSetStream(self.raw, stream)) }
     }
 

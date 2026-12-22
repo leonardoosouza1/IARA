@@ -3,11 +3,13 @@
 use std::io::Write;
 use std::time::Instant;
 
-use crate::args::{BrasaArgs, BrasaTrainArgs, BrasaGenerateArgs, BrasaBenchArgs, BrasaInfoArgs, BrasaProbeArgs};
+use crate::args::{BrasaArgs, BrasaTrainArgs, BrasaGenerateArgs, BrasaBenchArgs, BrasaInfoArgs, BrasaProbeArgs, BrasaServeArgs};
 use iara_brasa::config::BrasaConfig;
 use iara_brasa::cache::CachedGenerator;
-use iara_brasa::generate::{check_temperature, draw, Generator};
-use iara_brasa::model::{BrasaModel, SimpleRng};
+use iara_brasa::generate::{check_temperature, Generator};
+use iara_serve::sampler::{SamplerChain, SamplingParams};
+use iara_serve::stream::TextStream;
+use iara_brasa::model::BrasaModel;
 
 /// Dispatch a BRASA subcommand.
 pub fn run(args: &BrasaArgs) {
@@ -18,6 +20,7 @@ pub fn run(args: &BrasaArgs) {
         BrasaArgs::Info(a) => run_info(a),
         BrasaArgs::Probe(a) => run_probe(a),
         BrasaArgs::MemoryEval(a) => run_memory_eval(a),
+        BrasaArgs::Serve(a) => run_serve(a),
     }
 }
 
@@ -30,6 +33,27 @@ fn output_dir(args: &BrasaTrainArgs) -> Result<Option<String>, String> {
     }
     args.output.clone().or_else(|| args.resume.clone()).map(Some)
         .ok_or_else(|| "--output <dir> is required: the trained model is saved there (--no-save to keep nothing)".into())
+}
+
+/// Learning-rate schedule from `--schedule`, `--decay-from-step`, `--decay-steps`.
+fn schedule_of(args: &BrasaTrainArgs) -> Result<iara_brasa::LrSchedule, String> {
+    use iara_brasa::LrSchedule;
+    let decay = args.decay_from_step.is_some() || args.decay_steps.is_some();
+    match args.schedule.as_deref().unwrap_or("cosine") {
+        "cosine" if decay => Err("--decay-from-step and --decay-steps need --schedule wsd".into()),
+        "cosine" => Ok(LrSchedule::Cosine),
+        "wsd" => {
+            if args.warmup_steps.is_none() {
+                return Err("--schedule wsd needs --warmup-steps (the plateau and its decay branches must share it)".into());
+            }
+            match (args.decay_from_step, args.decay_steps) {
+                (None, None) => Ok(LrSchedule::Wsd { decay_from: None, decay_steps: 0 }),
+                (Some(s), Some(d)) if d > 0 => Ok(LrSchedule::Wsd { decay_from: Some(s), decay_steps: d }),
+                _ => Err("--decay-from-step and --decay-steps go together, with --decay-steps > 0".into()),
+            }
+        }
+        other => Err(format!("--schedule must be cosine or wsd, got '{other}'")),
+    }
 }
 
 // ── Train ────────────────────────────────────────────────────────────────────
@@ -80,7 +104,7 @@ fn run_train(args: &BrasaTrainArgs) {
     let batch_size = args.batch_size.unwrap_or(1);
     let log_every = args.log_every.unwrap_or(1);
     let ckpt_every = args.ckpt_every.unwrap_or(0);
-    let max_grad_norm = args.max_grad_norm.unwrap_or(0.0);
+    let max_grad_norm = args.max_grad_norm.unwrap_or(iara_brasa::trainer::DEFAULT_MAX_GRAD_NORM);
 
     // Warmup proportional to expected steps.
     let data_len = std::fs::metadata(&data_path).map(|m| m.len() as usize).unwrap_or(0);
@@ -144,6 +168,17 @@ fn run_train(args: &BrasaTrainArgs) {
     // per-sample select arm keeps its 0.1 default.
     let default_ema = if stress_mode.is_s2() { 0.01 } else { 0.1 };
 
+    if model_config.arch.copier.is_bank() {
+        let Some(bank) = args.bank.as_ref() else {
+            eprintln!("error: a copier in bank mode needs --bank <container>");
+            std::process::exit(1);
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        match iara_brasa::bank_mix::set_bank(std::path::Path::new(bank), threads) {
+            Ok(b) => println!("bank: {bank} | {} bytes, {} word starts, {} documents", b.index.text().len(), b.index.count, b.docs.len()),
+            Err(e) => { eprintln!("error: bank {bank}: {e}"); std::process::exit(1); }
+        }
+    }
     let train_config = iara_brasa::BrasaTrainConfig {
         model: model_config,
         data_path: std::path::PathBuf::from(&data_path),
@@ -152,6 +187,10 @@ fn run_train(args: &BrasaTrainArgs) {
         lr,
         lr_min: lr * 0.01, // 1% of peak
         warmup_steps,
+        schedule: schedule_of(args).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }),
         weight_decay: 0.01,
         log_every,
         ckpt_every,
@@ -167,11 +206,14 @@ fn run_train(args: &BrasaTrainArgs) {
                 std::process::exit(1);
             })
         }),
+        half_scores: args.attention_half,
         recorded_step: !args.no_recorded_step,
+        fast_train_kernels: args.fast_train_kernels,
         seed: args.seed.unwrap_or(42),
         max_steps: args.max_steps,
         keep_last: args.keep_last,
         resume: args.resume.as_ref().map(std::path::PathBuf::from),
+        resume_allow_older: args.resume_allow_older,
         stop: iara_brasa::resume::StopRule {
             at: args.stop_at.as_ref().map(|s| iara_brasa::resume::StopRule::parse_clock(s).unwrap_or_else(|| {
                 eprintln!("error: --stop-at needs HH:MM, got '{s}'");
@@ -315,6 +357,10 @@ fn run_generate(args: &BrasaGenerateArgs) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+    let sampling = generate_sampling(args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
 
     // Before the model: its tensors are the first GPU work of the process.
     let mut gpu = iara_hip::dispatch::GpuContext::new(
@@ -359,7 +405,13 @@ fn run_generate(args: &BrasaGenerateArgs) {
     // An empty prompt continues a line break.
     let mut text = if args.prompt.is_empty() { vec![b'\n'] } else { args.prompt.as_bytes().to_vec() };
     let start_len = text.len();
-    let mut rng = SimpleRng::new(args.seed);
+    let mut chain = SamplerChain::new(&sampling, 256, model_config.max_seq_len).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    for &b in &text[text.len().saturating_sub(model_config.max_seq_len)..] { chain.accept(b as u32); }
+    let mut stream = TextStream::new(&args.stops);
+    let mut piece = String::new();
     // One row of work per byte where the model allows it, else the whole window.
     let (mut cached, mut whole) = match CachedGenerator::new(&mut model, 1, &mut gpu) {
         Ok(g) => (Some(g), None),
@@ -371,30 +423,120 @@ fn run_generate(args: &BrasaGenerateArgs) {
     let mut out = std::io::stdout().lock();
 
     let start = Instant::now();
+    let mut stopped = false;
     for _ in 0..args.max_bytes {
         let logits = match (&mut cached, &mut whole) {
             (Some(g), _) => g.next_logits(&mut model, &text, &mut gpu),
             (None, Some(g)) => g.next_logits(&mut model, &text, &mut gpu),
             (None, None) => unreachable!("one of the two generators exists"),
         };
-        let byte = draw(logits, args.temperature as f64, &mut rng).unwrap_or_else(|e| {
+        let byte = chain.sample(logits).unwrap_or_else(|e| {
             let _ = writeln!(out);
             eprintln!("error: after {} generated bytes: {e}", text.len() - start_len);
             std::process::exit(1);
-        });
-        // Raw bytes: a UTF-8 character may span several of them.
-        let _ = out.write_all(&[byte]);
-        let _ = out.flush();
+        }) as u8;
+        chain.accept(byte as u32);
         text.push(byte);
+        // Whole characters only; a stop string ends the text before it.
+        piece.clear();
+        stopped = stream.push(&[byte], &mut piece);
+        let _ = out.write_all(piece.as_bytes());
+        let _ = out.flush();
+        if stopped { break; }
+    }
+    if !stopped {
+        piece.clear();
+        stream.finish(&mut piece);
+        let _ = out.write_all(piece.as_bytes());
     }
     let elapsed = start.elapsed().as_secs_f64();
+    let made = text.len() - start_len;
     drop(out);
     if let Some(g) = cached { g.free(&mut model, &mut gpu); }
     if let Some(g) = whole { g.free(&mut model, &mut gpu); }
 
     println!();
     println!();
-    println!("generated {} bytes in {elapsed:.2}s ({:.1} bytes/s)", args.max_bytes, args.max_bytes as f64 / elapsed);
+    println!("generated {made} bytes in {elapsed:.2}s ({:.1} bytes/s)", made as f64 / elapsed);
+}
+
+/// The sampler of `brasa generate`: `--temperature` and `--seed` over the whole
+/// distribution (as before the chain existed), plus any `--sampling` settings.
+fn generate_sampling(args: &BrasaGenerateArgs) -> Result<SamplingParams, String> {
+    let mut s = SamplingParams {
+        seed: args.seed, temperature: args.temperature, top_k: 0, top_p: 1.0, min_p: 0.0, ..Default::default()
+    };
+    if let Some(j) = &args.sampling {
+        let j = iara_serve::json::Json::parse(j)?;
+        iara_serve::brasa_server::sampling_settings(&j, &mut s)?;
+    }
+    s.validate(256)?;
+    Ok(s)
+}
+
+// ── Serve ────────────────────────────────────────────────────────────────────
+
+/// The API key from a file or `IARA_API_KEY`; at least 16 characters. A key
+/// file that its group or other users can read or write is refused (as ssh does
+/// with private keys): the key would no longer be a secret of its owner.
+pub(crate) fn api_key(file: Option<&str>) -> Result<Option<String>, String> {
+    let key = match file {
+        Some(f) => {
+            key_file_is_private(std::path::Path::new(f))?;
+            Some(std::fs::read_to_string(f).map_err(|e| format!("cannot read the API key file: {e}"))?.trim().to_string())
+        }
+        None => std::env::var("IARA_API_KEY").ok(),
+    }.filter(|k| !k.is_empty());
+    if key.as_ref().is_some_and(|k| k.len() < 16) {
+        return Err("the API key must have at least 16 characters".into());
+    }
+    Ok(key)
+}
+
+/// Refuse a key file whose permissions let the group or others read or write it
+/// (any bit of 0o077), or that is not a regular file. The message names the mode
+/// and the fix, never the content.
+#[cfg(unix)]
+fn key_file_is_private(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read the API key file: {e}"))?;
+    if !meta.is_file() {
+        return Err("the API key file is not a regular file".into());
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!("the API key file has mode {mode:03o}: other users can read it; run chmod 600 on it"));
+    }
+    Ok(())
+}
+
+/// No permission bits to check off Unix.
+#[cfg(not(unix))]
+fn key_file_is_private(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn run_serve(args: &BrasaServeArgs) {
+    let api_key = match api_key(args.api_key_file.as_deref()) {
+        Ok(k) => k,
+        Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+    };
+    let cfg = iara_serve::brasa_server::BrasaServeConfig {
+        host: args.host.clone(), port: args.port, model_name: args.name.clone(), api_key,
+        max_bytes_cap: args.max_bytes_cap, request_seconds: args.request_timeout, ..Default::default()
+    };
+    let (config, checkpoint, slots) = (std::path::PathBuf::from(&args.config), std::path::PathBuf::from(&args.checkpoint), args.slots);
+    let make = move || {
+        let mut gpu = iara_hip::dispatch::GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).map_err(|e| format!("cannot initialize the GPU: {e}"))?;
+        let model = iara_serve::brasa_engine::load_brasa(&config, &checkpoint, &mut gpu)?;
+        let (engine, note) = iara_serve::brasa_engine::BrasaEngine::new(model, gpu, slots)?;
+        if let Some(why) = note { eprintln!("note: one slot, whole-window generation ({why})"); }
+        Ok(engine)
+    };
+    if let Err(e) = iara_serve::brasa_server::serve_bytes(cfg, make, args.reuse_max) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
 }
 
 // ── Probe ────────────────────────────────────────────────────────────────────
@@ -722,6 +864,68 @@ fn run_memory_eval(args: &BrasaTrainArgs) {
 mod tests {
     use super::*;
 
+    fn generate_args(seed: u64, sampling: Option<&str>) -> BrasaGenerateArgs {
+        BrasaGenerateArgs {
+            checkpoint: String::new(), preset: None, config: None, liquid_layers: 0, liquid_frozen: false,
+            prompt: String::new(), max_bytes: 0, temperature: 0.8, seed, sampling: sampling.map(str::to_string), stops: vec![],
+        }
+    }
+
+    /// 64 bytes drawn by the sampler chain of `brasa generate` from fixed, flat-ish logits.
+    fn sampled_bytes(s: &SamplingParams) -> Vec<u32> {
+        let logits: Vec<f32> = (0..256).map(|i| ((i * 37 % 101) as f32) / 40.0).collect();
+        let mut chain = SamplerChain::new(s, 256, 4096).unwrap();
+        (0..64).map(|_| { let t = chain.sample(&logits).unwrap(); chain.accept(t); t }).collect()
+    }
+
+    /// From a review: an explicit `--seed` must win over the random
+    /// default even when `--sampling` is given without a `seed` key.
+    #[test]
+    fn generate_sampling_keeps_the_cli_seed() {
+        for sampling in [None, Some(r#"{"top_k":40}"#), Some(r#"{"top_k":40,"min_p":0.05}"#)] {
+            let s = generate_sampling(&generate_args(7, sampling)).unwrap();
+            assert_eq!(s.seed, 7, "{sampling:?}");
+            // Same seed, same bytes, run after run.
+            assert_eq!(sampled_bytes(&s), sampled_bytes(&generate_sampling(&generate_args(7, sampling)).unwrap()), "{sampling:?}");
+        }
+        // A seed named in --sampling wins over --seed; 0 is a seed like any other.
+        assert_eq!(generate_sampling(&generate_args(7, Some(r#"{"top_k":40,"seed":9}"#))).unwrap().seed, 9);
+        assert_eq!(generate_sampling(&generate_args(7, Some(r#"{"seed":0}"#))).unwrap().seed, 0);
+        // -1 asks for a random seed: two draws give different bytes.
+        let a = generate_sampling(&generate_args(7, Some(r#"{"seed":-1}"#))).unwrap();
+        let b = generate_sampling(&generate_args(7, Some(r#"{"seed":-1}"#))).unwrap();
+        assert_ne!(a.seed, b.seed);
+        assert_ne!(sampled_bytes(&a), sampled_bytes(&b));
+        // A different explicit seed gives different bytes (the test is not blind).
+        assert_ne!(sampled_bytes(&generate_sampling(&generate_args(8, None)).unwrap()), sampled_bytes(&generate_sampling(&generate_args(7, None)).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_scratch().join(format!("iara-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("key");
+        std::fs::write(&f, "0123456789abcdef0123\n").unwrap();
+        let name = f.to_str().unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660, 0o622] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = api_key(Some(name)).unwrap_err();
+            assert!(e.contains(&format!("{mode:03o}")) && !e.contains("0123456789"), "{mode:o}: {e}");
+        }
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(api_key(Some(name)).unwrap().as_deref(), Some("0123456789abcdef0123"), "{mode:o}");
+        }
+        // A short key in a private file is still refused for its length.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&f, "short").unwrap();
+        assert!(api_key(Some(name)).unwrap_err().contains("16 characters"));
+        assert!(api_key(Some(dir.to_str().unwrap())).unwrap_err().contains("regular file"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn resolve_tiny() {
         let a = BrasaTrainArgs {
@@ -758,6 +962,21 @@ mod tests {
     #[test]
     fn json_bad_divisibility() {
         assert!(BrasaConfig::from_json(r#"{"d_model": 100, "n_heads": 3}"#).is_err());
+    }
+
+    #[test]
+    fn schedule_flags() {
+        use iara_brasa::LrSchedule;
+        let a = |f: &dyn Fn(&mut BrasaTrainArgs)| { let mut a = BrasaTrainArgs::default(); f(&mut a); schedule_of(&a) };
+        assert_eq!(a(&|_| ()), Ok(LrSchedule::Cosine));
+        assert!(a(&|a| a.decay_steps = Some(5)).is_err());
+        assert!(a(&|a| a.schedule = Some("wsd".into())).unwrap_err().contains("--warmup-steps"));
+        assert_eq!(a(&|a| { a.schedule = Some("wsd".into()); a.warmup_steps = Some(100) }), Ok(LrSchedule::Wsd { decay_from: None, decay_steps: 0 }));
+        assert_eq!(a(&|a| { a.schedule = Some("wsd".into()); a.warmup_steps = Some(100); a.decay_from_step = Some(9000); a.decay_steps = Some(1000) }),
+            Ok(LrSchedule::Wsd { decay_from: Some(9000), decay_steps: 1000 }));
+        assert!(a(&|a| { a.schedule = Some("wsd".into()); a.warmup_steps = Some(100); a.decay_from_step = Some(9000) }).is_err());
+        assert!(a(&|a| { a.schedule = Some("wsd".into()); a.warmup_steps = Some(100); a.decay_from_step = Some(9); a.decay_steps = Some(0) }).is_err());
+        assert!(a(&|a| a.schedule = Some("linear".into())).is_err());
     }
 
     #[test]

@@ -175,7 +175,8 @@ impl SafetensorsFile {
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]) as usize;
 
-        if 8 + header_len > bytes.len() {
+        // Contract: the header lies inside the file (no wrap-around on a hostile length).
+        if header_len > bytes.len() - 8 {
             return Err(CkptError::InvalidFormat(format!(
                 "header length ({header_len}) exceeds file size ({})",
                 bytes.len()
@@ -188,9 +189,9 @@ impl SafetensorsFile {
         let tensors = parse_header(header_json)?;
         let data_offset = 8 + header_len;
 
-        // Validate all tensor data ranges fit within the file.
+        // Contract: every tensor's byte range lies inside the data section.
         for (name, info) in &tensors {
-            if data_offset + info.data_end > bytes.len() {
+            if info.data_end > bytes.len() - data_offset {
                 return Err(CkptError::InvalidFormat(format!(
                     "tensor '{name}' data range [{}, {}) exceeds file size {}",
                     data_offset + info.data_start,
@@ -255,15 +256,23 @@ enum JVal {
     Arr(Vec<JVal>),
     Str(String),
     Num(i64),
+    /// A number with a fraction or an exponent: never a size or an offset.
+    #[allow(dead_code)]
+    Frac(f64),
     #[allow(dead_code)]
     Bool(bool),
     #[allow(dead_code)]
     Null,
 }
 
+/// Deepest nesting of objects and arrays accepted (a safetensors header needs 3).
+const MAX_DEPTH: usize = 64;
+
 struct JParser<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Objects and arrays open at `pos`.
+    depth: usize,
 }
 
 impl<'a> JParser<'a> {
@@ -271,6 +280,7 @@ impl<'a> JParser<'a> {
         Self {
             src: src.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -308,7 +318,9 @@ impl<'a> JParser<'a> {
     fn parse_string(&mut self) -> CkptResult<String> {
         self.skip_ws();
         self.eat(b'"')?;
-        let mut s = String::new();
+        // Raw bytes first: the header is UTF-8 and a name may hold any character.
+        let mut s: Vec<u8> = Vec::new();
+        let push = |s: &mut Vec<u8>, c: char| s.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         loop {
             if self.pos >= self.src.len() {
                 return Err(CkptError::JsonParse("unterminated string".into()));
@@ -316,7 +328,9 @@ impl<'a> JParser<'a> {
             let c = self.src[self.pos];
             self.pos += 1;
             match c {
-                b'"' => return Ok(s),
+                b'"' => {
+                    return String::from_utf8(s).map_err(|_| CkptError::JsonParse("string is not UTF-8".into()));
+                }
                 b'\\' => {
                     if self.pos >= self.src.len() {
                         return Err(CkptError::JsonParse("unterminated escape".into()));
@@ -324,45 +338,61 @@ impl<'a> JParser<'a> {
                     let esc = self.src[self.pos];
                     self.pos += 1;
                     match esc {
-                        b'"' => s.push('"'),
-                        b'\\' => s.push('\\'),
-                        b'/' => s.push('/'),
-                        b'b' => s.push('\u{08}'),
-                        b'f' => s.push('\u{0c}'),
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
+                        b'"' => s.push(b'"'),
+                        b'\\' => s.push(b'\\'),
+                        b'/' => s.push(b'/'),
+                        b'b' => s.push(0x08),
+                        b'f' => s.push(0x0c),
+                        b'n' => s.push(b'\n'),
+                        b'r' => s.push(b'\r'),
+                        b't' => s.push(b'\t'),
                         b'u' => {
                             if self.pos + 4 > self.src.len() {
                                 return Err(CkptError::JsonParse(
                                     "incomplete \\u escape".into(),
                                 ));
                             }
-                            let hex =
-                                std::str::from_utf8(&self.src[self.pos..self.pos + 4])
-                                    .map_err(|_| {
-                                        CkptError::JsonParse("invalid \\u hex".into())
-                                    })?;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| {
-                                CkptError::JsonParse("invalid \\u hex digits".into())
-                            })?;
-                            if let Some(ch) = char::from_u32(cp) {
-                                s.push(ch);
+                            let mut cp = self.hex4()?;
+                            // A high surrogate takes the low one of the next escape.
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.src[self.pos..].starts_with(b"\\u")
+                            {
+                                self.pos += 2;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err(CkptError::JsonParse("unpaired surrogate".into()));
+                                }
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                             }
-                            self.pos += 4;
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| CkptError::JsonParse("unpaired surrogate".into()))?;
+                            push(&mut s, ch);
                         }
                         _ => {
-                            s.push('\\');
-                            s.push(esc as char);
+                            s.push(b'\\');
+                            s.push(esc);
                         }
                     }
                 }
-                _ => s.push(c as char),
+                _ => s.push(c),
             }
         }
     }
 
-    fn parse_number(&mut self) -> CkptResult<i64> {
+    /// Four hex digits of a `\\u` escape.
+    fn hex4(&mut self) -> CkptResult<u32> {
+        let digits = self.src.get(self.pos..self.pos + 4)
+            .ok_or_else(|| CkptError::JsonParse("incomplete \\u escape".into()))?;
+        let mut v = 0u32;
+        for &d in digits {
+            v = v << 4 | (d as char).to_digit(16)
+                .ok_or_else(|| CkptError::JsonParse("invalid \\u hex digits".into()))?;
+        }
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn parse_number(&mut self) -> CkptResult<JVal> {
         self.skip_ws();
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -400,9 +430,10 @@ impl<'a> JParser<'a> {
             let f: f64 = s
                 .parse()
                 .map_err(|_| CkptError::JsonParse(format!("invalid float: {s}")))?;
-            Ok(f as i64)
+            Ok(JVal::Frac(f))
         } else {
             s.parse::<i64>()
+                .map(JVal::Num)
                 .map_err(|_| CkptError::JsonParse(format!("invalid integer: {s}")))
         }
     }
@@ -446,7 +477,7 @@ impl<'a> JParser<'a> {
                     )))
                 }
             }
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number().map(JVal::Num),
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
             Some(c) => Err(CkptError::JsonParse(format!(
                 "unexpected '{}' at byte {}",
                 c as char, self.pos
@@ -455,7 +486,29 @@ impl<'a> JParser<'a> {
         }
     }
 
+    fn enter(&mut self) -> CkptResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(CkptError::JsonParse(format!("nesting deeper than {MAX_DEPTH}")));
+        }
+        Ok(())
+    }
+
     fn parse_object(&mut self) -> CkptResult<Vec<(String, JVal)>> {
+        self.enter()?;
+        let r = self.parse_object_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_array(&mut self) -> CkptResult<Vec<JVal>> {
+        self.enter()?;
+        let r = self.parse_array_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_object_inner(&mut self) -> CkptResult<Vec<(String, JVal)>> {
         self.eat(b'{')?;
         self.skip_ws();
         let mut entries = Vec::new();
@@ -494,7 +547,7 @@ impl<'a> JParser<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> CkptResult<Vec<JVal>> {
+    fn parse_array_inner(&mut self) -> CkptResult<Vec<JVal>> {
         self.eat(b'[')?;
         self.skip_ws();
         let mut items = Vec::new();
@@ -543,6 +596,10 @@ fn parse_header(json: &str) -> CkptResult<HashMap<String, TensorInfo>> {
         if name == "__metadata__" {
             continue;
         }
+        // Contract: one entry per name (a map would silently keep only one).
+        if tensors.contains_key(&name) {
+            return Err(CkptError::JsonParse(format!("tensor '{name}' appears twice")));
+        }
 
         let JVal::Obj(fields) = val else {
             return Err(CkptError::JsonParse(format!(
@@ -580,25 +637,29 @@ fn parse_header(json: &str) -> CkptResult<HashMap<String, TensorInfo>> {
                 }
                 "data_offsets" => {
                     if let JVal::Arr(arr) = fval {
-                        if arr.len() == 2 {
-                            let start = match &arr[0] {
-                                JVal::Num(n) => *n as usize,
-                                _ => {
-                                    return Err(CkptError::JsonParse(
-                                        "data_offsets[0] not a number".into(),
-                                    ));
-                                }
-                            };
-                            let end = match &arr[1] {
-                                JVal::Num(n) => *n as usize,
-                                _ => {
-                                    return Err(CkptError::JsonParse(
-                                        "data_offsets[1] not a number".into(),
-                                    ));
-                                }
-                            };
-                            data_offsets = Some((start, end));
+                        if arr.len() != 2 {
+                            return Err(CkptError::JsonParse(format!(
+                                "tensor '{name}': data_offsets needs 2 entries, has {}",
+                                arr.len()
+                            )));
                         }
+                        let start = match &arr[0] {
+                            JVal::Num(n) if *n >= 0 => *n as usize,
+                            _ => {
+                                return Err(CkptError::JsonParse(
+                                    "data_offsets[0] is not a non-negative integer".into(),
+                                ));
+                            }
+                        };
+                        let end = match &arr[1] {
+                            JVal::Num(n) if *n >= 0 => *n as usize,
+                            _ => {
+                                return Err(CkptError::JsonParse(
+                                    "data_offsets[1] is not a non-negative integer".into(),
+                                ));
+                            }
+                        };
+                        data_offsets = Some((start, end));
                     }
                 }
                 _ => {} // ignore unknown fields
@@ -616,6 +677,17 @@ fn parse_header(json: &str) -> CkptResult<HashMap<String, TensorInfo>> {
         let (data_start, data_end) = data_offsets.ok_or_else(|| {
             CkptError::JsonParse(format!("tensor '{name}' missing 'data_offsets'"))
         })?;
+        // Contract: start <= end, and the range holds exactly the elements
+        // the shape and type say (no overflow on hostile dimensions).
+        let want = shape
+            .iter()
+            .try_fold(dtype.element_size(), |acc, &d| acc.checked_mul(d));
+        if data_start > data_end || want != Some(data_end - data_start) {
+            return Err(CkptError::InvalidFormat(format!(
+                "tensor '{name}': data_offsets [{data_start}, {data_end}) do not hold shape {shape:?} of {}",
+                dtype.as_str()
+            )));
+        }
 
         tensors.insert(
             name,
@@ -699,7 +771,7 @@ mod tests {
 
     #[test]
     fn open_roundtrip() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_sf_read.safetensors");
 
         // Build a safetensors file manually.
@@ -747,7 +819,7 @@ mod tests {
 
     #[test]
     fn tensor_not_found() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_sf_notfound.safetensors");
         let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
         let mut file_data = Vec::new();
@@ -765,7 +837,7 @@ mod tests {
 
     #[test]
     fn file_too_small() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_sf_toosmall.safetensors");
         std::fs::write(&path, &[0u8; 4]).unwrap();
         assert!(SafetensorsFile::open(&path).is_err());
@@ -774,7 +846,7 @@ mod tests {
 
     #[test]
     fn header_exceeds_file() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_sf_headerlarge.safetensors");
         // header_len says 1000 but file is only 16 bytes.
         let mut file_data = Vec::new();
@@ -787,7 +859,7 @@ mod tests {
 
     #[test]
     fn bf16_tensor_data() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_sf_bf16.safetensors");
 
         // BF16 for [1.0, -1.0] = [0x3F80, 0xBF80]

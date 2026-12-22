@@ -10,6 +10,7 @@ repository.workspace = true
 gpu-tests = []
 
 [dependencies]
+iara-contract = { path = "../iara-contract" }
 iara-hip = { path = "../iara-hip" }
 iara-tensor = { path = "../iara-tensor" }
 iara-kernels = { path = "../iara-kernels" }

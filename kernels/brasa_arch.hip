@@ -149,6 +149,194 @@ AR_INLINE void cp_mix(typename S::T* __restrict__ logits, const unsigned char* _
     }
 }
 
+// ============================================================================
+// Bank copier: q = (1 - g) * softmax(logits) + g * C, C from the byte bank (bank_mix.rs)
+// ============================================================================
+// Record of a position (BK_W u16): byte_k | 0x100 (x4, 0 = unused), share_k * 65535 (x4),
+// rest * 65535, match length, log2(n) * 1024, distinct-document share * 65535, distinct next bytes;
+// length 0 = no match.
+// C(y) = share_k for the four bytes, rest / (256 - used) for every other byte.
+// The gate is the copier's (same parameters, same record, same cp_grad_part/cp_grad_sum), with
+//   f0 = match length / 64       f1 = log2(occurrences) / 24
+//   f2 = distinct-document share f3 = largest share
+//   f4 = entropy of the model's distribution / ln 256
+#define BK_W 13
+template <class S>
+AR_INLINE void bk_mix(typename S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,
+                      const int* __restrict__ ctl, const unsigned short* __restrict__ side0,
+                      const float* __restrict__ w, float* __restrict__ loss_rows,
+                      typename S::T* __restrict__ dlogits, float* __restrict__ record,
+                      const float* __restrict__ ls, int B, int T, int stride, int rec, float scale) {
+    const int V = 256;
+    if (ls) scale *= ls[0];
+    const unsigned char* tb = tgt + (ctl ? (size_t)ctl[4] * stride : 0);
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int row = blockIdx.x * wpb + threadIdx.x / WAVE; row < B * T; row += gridDim.x * wpb) {
+        const int b = row / T, pos = row % T;
+        typename S::T* x = logits + (size_t)row * V;
+        const int t = tb[(size_t)b * stride + pos];
+        float m = -INFINITY;
+        for (int c = lane; c < V; c += WAVE) m = fmaxf(m, S::load(x + c));
+        m = wave_max_f32(m);
+        float z = 0.f;
+        for (int c = lane; c < V; c += WAVE) z += expf(S::load(x + c) - m);
+        z = wave_sum_f32(z);
+        const unsigned short* e = side + (size_t)b * rec + (size_t)pos * BK_W;
+        const float inv = 1.f / z;
+        float* r = record ? record + (size_t)row * CP_REC : nullptr;
+        if (e[9] == 0) {
+            // No match: same arithmetic as bb_ce.
+            if (lane == (t % WAVE)) loss_rows[row] = (m + logf(z)) - S::load(x + t);
+            if (dlogits) {
+                typename S::T* dx = dlogits + (size_t)row * V;
+                for (int c = lane; c < V; c += WAVE) {
+                    float p = expf(S::load(x + c) - m) * inv;
+                    S::store(dx + c, scale * (p - (c == t ? 1.f : 0.f)));
+                }
+                for (int k = lane; k < CP_REC; k += WAVE) r[k] = 0.f;
+            }
+            continue;
+        }
+        int byte[4], used = 0;
+        float share[4], top = 0.f;
+        for (int k = 0; k < 4; k++) {
+            byte[k] = (e[k] & 0x100) ? (e[k] & 255) : -1;
+            share[k] = byte[k] >= 0 ? (float)e[4 + k] * (1.f / 65535.f) : 0.f;
+            used += byte[k] >= 0;
+            top = fmaxf(top, share[k]);
+        }
+        const float other = (float)e[8] * (1.f / 65535.f) / (float)(V - used);
+        const float logz = m + logf(z);
+        float ent = 0.f;
+        for (int c = lane; c < V; c += WAVE) {
+            const float lp = S::load(x + c) - logz;
+            ent -= expf(lp) * lp;
+        }
+        ent = wave_sum_f32(ent);
+        const float f[CP_F] = {(float)e[9] / 64.f, (float)e[10] * (1.f / 1024.f) / 24.f, (float)e[11] * (1.f / 65535.f), top, ent / CP_LN256};
+        const float *b1 = w + CP_H * CP_F, *w2 = b1 + CP_H;
+        float h[CP_H], s = w2[CP_H], ds_dent = 0.f;
+        for (int k = 0; k < CP_H; k++) {
+            float a = b1[k];
+            for (int j = 0; j < CP_F; j++) a += w[k * CP_F + j] * f[j];
+            h[k] = tanhf(a);
+            s += w2[k] * h[k];
+            ds_dent += w2[k] * (1.f - h[k] * h[k]) * w[k * CP_F + CP_F - 1];
+        }
+        ds_dent /= CP_LN256;
+        const float g = 1.f / (1.f + expf(-s)), keep = 1.f / (1.f + expf(s));   // keep = 1 - g
+        float cy = other;
+        for (int k = 0; k < 4; k++) if (byte[k] == t) cy = share[k];
+        const float lpy = S::load(x + t) - logz, py = expf(lpy);
+        float loss, own, ds;   // own = (1 - g) p_y / q, ds = dL/ds
+        const float q = keep * py + g * cy;
+        if (q > 0.f) {
+            loss = -logf(q);
+            own = keep * py / q;
+            ds = g * keep * (py - cy) / q;
+        } else {
+            loss = -lpy + log1pf(expf(s));
+            if (s > 30.f) loss = -lpy + s;
+            own = 1.f;
+            ds = g;
+        }
+        if (lane == 0) loss_rows[row] = loss;
+        if (dlogits) {
+            typename S::T* dx = dlogits + (size_t)row * V;
+            for (int c = lane; c < V; c += WAVE) {
+                const float lp = S::load(x + c) - logz, p = expf(lp);
+                const float d = own * (p - (c == t ? 1.f : 0.f)) - ds * ds_dent * p * (lp + ent);
+                S::store(dx + c, scale * d);
+            }
+            if (lane == 0) {
+                r[0] = scale * ds;
+                for (int j = 0; j < CP_F; j++) r[1 + j] = f[j];
+                for (int k = 0; k < CP_H; k++) r[1 + CP_F + k] = h[k];
+            }
+        } else {
+            // Readers of the logits get log q: its softmax is q.
+            for (int c = lane; c < V; c += WAVE) {
+                float cq = other;
+                for (int k = 0; k < 4; k++) if (byte[k] == c) cq = share[k];
+                const float qc = keep * expf(S::load(x + c) - logz) + g * cq;
+                S::store(x + c, logf(fmaxf(qc, 1e-38f)));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Bank residual: logits' = logits + alpha * ln B, plain cross-entropy on logits'
+// ============================================================================
+// B(y) = (n C(y) + d / 256) / (n + d): Witten-Bell smoothing of the bank counts toward the uniform
+// distribution (n occurrences, d distinct next bytes, C as in bk_mix). Rows without a match keep the
+// logits. The network gets the gradient of the cross-entropy of the sum, so where the bank already
+// gives the byte a high probability little is left for the weights. In evaluation the logits are
+// replaced by logits' (their softmax is the system's distribution). No trained parameter: the
+// copier's record is zeroed, its gate gets no gradient.
+template <class S>
+AR_INLINE float bk_res_shift(const unsigned short* e, int c, const int* byte, const float* share, float other,
+                             float n, float d, float alpha) {
+    float cq = other;
+    for (int k = 0; k < 4; k++) if (byte[k] == c) cq = share[k];
+    return alpha * logf((n * cq + d * (1.f / 256.f)) / (n + d));
+}
+
+template <class S>
+AR_INLINE void bk_res(typename S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,
+                      const int* __restrict__ ctl, const unsigned short* __restrict__ side0,
+                      float* __restrict__ loss_rows, typename S::T* __restrict__ dlogits, float* __restrict__ record,
+                      const float* __restrict__ ls, int B, int T, int stride, int rec, float scale, float alpha) {
+    const int V = 256;
+    if (ls) scale *= ls[0];
+    const unsigned char* tb = tgt + (ctl ? (size_t)ctl[4] * stride : 0);
+    const unsigned short* side = ar_side(side0, ctl, B, rec);
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wpb = blockDim.x / WAVE;
+    for (int row = blockIdx.x * wpb + threadIdx.x / WAVE; row < B * T; row += gridDim.x * wpb) {
+        const int b = row / T, pos = row % T;
+        typename S::T* x = logits + (size_t)row * V;
+        const int t = tb[(size_t)b * stride + pos];
+        const unsigned short* e = side + (size_t)b * rec + (size_t)pos * BK_W;
+        const bool on = e[9] != 0;
+        int byte[4], used = 0;
+        float share[4];
+        for (int k = 0; k < 4; k++) {
+            byte[k] = (e[k] & 0x100) ? (e[k] & 255) : -1;
+            share[k] = byte[k] >= 0 ? (float)e[4 + k] * (1.f / 65535.f) : 0.f;
+            used += byte[k] >= 0;
+        }
+        const float other = (float)e[8] * (1.f / 65535.f) / (float)(V - used);
+        const float n = exp2f((float)e[10] * (1.f / 1024.f)), d = (float)max(1, (int)e[12]);
+        float m = -INFINITY;
+        for (int c = lane; c < V; c += WAVE) {
+            const float v = S::load(x + c) + (on ? bk_res_shift<S>(e, c, byte, share, other, n, d, alpha) : 0.f);
+            m = fmaxf(m, v);
+        }
+        m = wave_max_f32(m);
+        float z = 0.f;
+        for (int c = lane; c < V; c += WAVE)
+            z += expf(S::load(x + c) + (on ? bk_res_shift<S>(e, c, byte, share, other, n, d, alpha) : 0.f) - m);
+        z = wave_sum_f32(z);
+        const float logz = m + logf(z);
+        const float yt = S::load(x + t) + (on ? bk_res_shift<S>(e, t, byte, share, other, n, d, alpha) : 0.f);
+        if (lane == 0) loss_rows[row] = logz - yt;
+        if (dlogits) {
+            typename S::T* dx = dlogits + (size_t)row * V;
+            for (int c = lane; c < V; c += WAVE) {
+                const float p = expf(S::load(x + c) + (on ? bk_res_shift<S>(e, c, byte, share, other, n, d, alpha) : 0.f) - logz);
+                S::store(dx + c, scale * (p - (c == t ? 1.f : 0.f)));
+            }
+            if (record) for (int k = lane; k < CP_REC; k += WAVE) record[(size_t)row * CP_REC + k] = 0.f;
+        } else if (on) {
+            for (int c = lane; c < V; c += WAVE)
+                S::store(x + c, S::load(x + c) + bk_res_shift<S>(e, c, byte, share, other, n, d, alpha));
+        }
+    }
+}
+
 // ---- part[blk, j] = sum over the block's `chunk` rows of w_sample * dL/dw[j] ----
 // One thread per parameter. sw (may be NULL) [B]: backward weight per sample.
 extern "C" __global__ __launch_bounds__(64)
@@ -347,6 +535,18 @@ AR_KERNEL void cp_mix_##X(S::T* __restrict__ logits, const unsigned char* __rest
         float* __restrict__ loss_rows, S::T* __restrict__ dlogits, float* __restrict__ record,         \
         const float* __restrict__ ls, int B, int T, int stride, int rec, float scale) {                \
     cp_mix<S>(logits, tgt, ctl, side, w, loss_rows, dlogits, record, ls, B, T, stride, rec, scale);                   \
+}                                                                                                                     \
+AR_KERNEL void bk_mix_##X(S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,                            \
+        const int* __restrict__ ctl, const unsigned short* __restrict__ side, const float* __restrict__ w,             \
+        float* __restrict__ loss_rows, S::T* __restrict__ dlogits, float* __restrict__ record,                        \
+        const float* __restrict__ ls, int B, int T, int stride, int rec, float scale) {                               \
+    bk_mix<S>(logits, tgt, ctl, side, w, loss_rows, dlogits, record, ls, B, T, stride, rec, scale);                    \
+}                                                                                                                     \
+AR_KERNEL void bk_res_##X(S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,                            \
+        const int* __restrict__ ctl, const unsigned short* __restrict__ side, float* __restrict__ loss_rows,          \
+        S::T* __restrict__ dlogits, float* __restrict__ record, const float* __restrict__ ls,                         \
+        int B, int T, int stride, int rec, float scale, float alpha) {                                                \
+    bk_res<S>(logits, tgt, ctl, side, loss_rows, dlogits, record, ls, B, T, stride, rec, scale, alpha);               \
 }                                                                                                                     \
 AR_KERNEL void ar_up_##X(const S::T* __restrict__ x, const int* __restrict__ ctl, const unsigned short* __restrict__ side,\
         S::T* __restrict__ last, float* __restrict__ mean, int B, int R0, int R1, int D, int rec, int at_closed, int at_end) {\

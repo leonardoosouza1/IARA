@@ -6,8 +6,9 @@
 //! 2. `clip_scale_f32` — reduce partials, compute global norm, and derive a
 //!    scale factor `min(1, max_norm / (norm + 1e-6))`.
 //!
-//! The resulting scale factor is stored on the device and can be fed directly
-//! into `adamw_f32` (the host-computed variant) without a D2H copy.
+//! The scale factor is computed on the device; the functions of this file still
+//! copy the partial sums and the norm back to the host (one D2H per parameter
+//! plus one for the result).
 
 use std::ffi::c_void;
 

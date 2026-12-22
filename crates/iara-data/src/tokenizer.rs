@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn bpe_from_file_roundtrip() {
-        let dir = std::env::temp_dir().join("iara_bpe_test");
+        let dir = crate::test_scratch().join("iara_bpe_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tokenizer.json");
 

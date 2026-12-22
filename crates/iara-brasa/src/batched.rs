@@ -401,6 +401,27 @@ const FLASH_KERNELS: [FlashKernels; 4] = [
         ["flash_train_fwd_dh64_local", "flash_train_bwd_row_dh64_local", "flash_train_bwd_col_dh64_local"]),
 ];
 
+/// fp16-score attention kernels (head width 64): forward, row and column
+/// backward, without and with a limited reach.
+const HALF_SCORES: [[&str; 3]; 2] = [
+    ["flash_half_fwd_dh64", "flash_half_bwd_row_dh64", "flash_half_bwd_col_dh64"],
+    ["flash_half_fwd_dh64_local", "flash_half_bwd_row_dh64_local", "flash_half_bwd_col_dh64_local"],
+];
+
+/// The column backward of the F32 attention in two launches (dV, then dK), or
+/// `None` for the joint kernel. With 32-lane waves (RDNA) a lane of the joint
+/// kernel at head width 64 holds 256 floats and spills to scratch on every
+/// query; the halves do not, and they write the same bits. Measured on an
+/// RX 6750 XT at T = 4096: two query heads per KV head (177 M cfg) 36.8 -> 32.9 ms
+/// per layer; one (medium V2 cfg) 71.6 -> 78.8 ms, so only shared KV heads split.
+pub(crate) fn col_split(dh: usize, wave: usize, rep: usize, local: bool) -> Option<[&'static str; 2]> {
+    (dh == 64 && wave == 32 && rep >= 2).then_some(if local {
+        ["flash_train_bwd_col_dh64_local_dv", "flash_train_bwd_col_dh64_local_dk"]
+    } else {
+        ["flash_train_bwd_col_dh64_dv", "flash_train_bwd_col_dh64_dk"]
+    })
+}
+
 /// bf16 attention on the matrix cores (`flash_mfma.hip`): head width, names of the
 /// forward, row and column kernels, the same with a limited reach, and positions per wave of each.
 type MfmaKernels = (usize, [&'static str; 3], [&'static str; 3], [usize; 3]);
@@ -454,6 +475,8 @@ pub(crate) struct Dims {
     pub(crate) prec: Precision,
     /// Attention on the matrix cores, when this build, format and shape allow it.
     pub(crate) mfma: Option<&'static MfmaKernels>,
+    /// fp16 attention scores (`flash_half_*`, see [`BrasaModel::half_scores`]).
+    pub(crate) half_scores: bool,
     /// Concurrent parts of each matrix product (index: `QKV`, `OUT`, ...).
     pub(crate) parts: [Parts; ROLES],
     /// Level of the rows (0 = bytes) and positions a row attends to (0 = all).
@@ -465,6 +488,8 @@ pub(crate) struct Dims {
     pub(crate) nb: usize,
     /// Whether `parts` follows the plan (batch of the planned size).
     pub(crate) planned: bool,
+    /// `BrasaModel::fast_train_kernels`.
+    pub(crate) fast: bool,
 }
 
 impl BrasaModel {
@@ -502,8 +527,10 @@ impl BrasaModel {
             mfma: MFMA_KERNELS.iter().find(|k| k.0 == dh
                 && self.precision == Precision::Bf16 && self.matrix_cores
                 && iara_kernels::GPU_ARCH == "gfx942" && seq_len % 64 == 0),
+            half_scores: self.half_scores && self.precision == Precision::Fp16 && dh == 64,
             parts: plan.unwrap_or([Parts::ONE; ROLES]),
             planned: plan.is_some(),
+            fast: self.fast_train_kernels,
             level,
             win: if level == 0 && c.arch.coarse > 0 { c.arch.byte_window } else { 0 },
             chunk: if level == 0 { chunk } else { n.div_ceil(nb) }, nb,
@@ -541,7 +568,7 @@ impl BrasaModel {
         if c.liquid_layers != 0 {
             roles.extend([(LIQ_IN, 3 * c.liquid_dim(), d), (LIQ_OUT, d, c.liquid_dim())]);
         }
-        if self.memory.as_ref().is_some_and(|m| m.tables.is_some()) {
+        if level == 0 && self.memory.as_ref().is_some_and(|m| m.tables.is_some()) {
             roles.push((MEM, d, crate::memory::KEYS * crate::memory::ROW_DIM));
         }
         roles
@@ -564,6 +591,7 @@ impl BrasaModel {
             let copies = if self.precision == Precision::F32 { 0.0 } else { layers * d as f64 + (d + ld) as f64 };
             let per_row = 4.0 * (layer * layers + levels * d as f64 + shared) + self.precision.bytes() as f64 * (layer_p * layers + shared_p + copies);
             return (batch * seq_len) as usize * per_row.ceil() as usize
+                + self.memory.as_ref().map_or(0, |m| m.batch_bytes(batch * seq_len, self.precision))
                 + self.arch.as_ref().map_or(0, |a| a.bytes(d, batch, seq_len, 64, recompute, self.precision));
         }
         let layers = if recompute { 1 } else { c.n_layers };
@@ -715,7 +743,7 @@ impl BrasaModel {
         if let Some(t) = self.memory.as_ref().and_then(|m| m.tables.as_ref()) {
             products.push((MEM, gp(&t.proj), true, 0));
         }
-        // Never together with the table of byte-addressed memories.
+        // After the table projection of the memories: see `piece_product`.
         products.extend(self.piece_products().into_iter().map(|(r, g, l)| (r, g, true, l)));
         let mut dw_off = vec![usize::MAX; products.len()];
         let mut total = 0usize;
@@ -834,6 +862,8 @@ impl BrasaModel {
             if let Some(m) = mask { gpu.copy_h2d(m, tp(&s.mask_tab)).expect("H2D mask table"); }
             if let Some(r) = ref_nll { gpu.copy_h2d(r, tp(&s.ref_tab)).expect("H2D reference table"); }
         }
+        // A new window: its steps have no block and copy tables until `upload_side`.
+        if let Some(a) = &mut self.arch { a.begin_window(steps.len()); }
     }
 
     /// Records of the first `out.len() / STATE_WORDS` steps of the window
@@ -1101,6 +1131,15 @@ impl BrasaModel {
                     .dim(m.n).dim(m.t).dim(m.h).dim(m.kv).dim(m.dh);
                 gpu.launch_module_kernel(BATCH, rope, grid(m.n * heads * m.dh / 2, 4), BLOCK as u32, 0, &mut a)
                     .expect("bb_rope_qk_f32");
+                if m.half_scores {
+                    // The rotated Q|K|V rounded to fp16; `qkv_h` is free once the rotation has read it.
+                    Self::narrow(m, tp(&l.qkv), tp(&s.qkv_h), m.n * m.ld, gpu);
+                    let mut a = Args::new()
+                        .ptr(tp(&l.qkv).0).ptr(tp(&s.qkv_h).0).ptr(tp(&l.attn).0).ptr(tp(&l.lse).0)
+                        .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale).dim(m.win);
+                    gpu.launch_module_kernel(FLASH, HALF_SCORES[(m.win > 0) as usize][0], (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                        .expect("flash_half_fwd");
+                } else {
                 let mut a = Args::new()
                     .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&l.lse).0)
                     .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
@@ -1108,6 +1147,7 @@ impl BrasaModel {
                 let name = if m.win > 0 { a = a.dim(m.win); k.2[0] } else { k.1[0] };
                 gpu.launch_module_kernel(FLASH, name, (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
                     .expect("flash_train_fwd");
+                }
                 if m.prec != Precision::F32 {
                     Self::narrow(m, tp(&l.attn), tp(&l.attn_h), m.n * m.d, gpu);
                 }
@@ -1245,9 +1285,11 @@ impl BrasaModel {
         let mut a = Args::new()
             .ptr(dy.0).ptr(x.0).ptr(g.0).ptr(rstd.0).ptr(dx.0).ptr(part.0).ptr(part_dx.0).ptr(dx_h.0)
             .dim(m.n).dim(m.d).dim(chunk).i32(acc as i32);
+        // Opt-in: rows of up to 32 * wave channels keep the column sums in registers
+        // (same bits on gfx1030 / ROCm 7.2.1, no LDS). Off: the kernel of origin/main.
+        let (name, lds) = if m.fast && m.d <= 32 * m.wave { (kernel!(m.prec, "bb_rmsnorm_bwd_reg"), 0) } else { (kernel!(m.prec, "bb_rmsnorm_bwd"), 2 * m.d * 4) };
         unsafe {
-            gpu.launch_module_kernel(BATCH, kernel!(m.prec, "bb_rmsnorm_bwd"), nb as u32, m.wave as u32, (2 * m.d * 4) as u32, &mut a)
-                .expect("bb_rmsnorm_bwd_f32");
+            gpu.launch_module_kernel(BATCH, name, nb as u32, m.wave as u32, lds as u32, &mut a).expect("bb_rmsnorm_bwd");
         }
     }
 
@@ -1335,6 +1377,23 @@ impl BrasaModel {
                         let mut a = Args::new().ptr(dn.0).ptr(tp(&s.d_attn).0).dim(m.n * m.d);
                         gpu.launch_module_kernel(BATCH, k, grid(m.n * m.d, 4), BLOCK as u32, 0, &mut a).expect("bb_widen");
                     }
+                    if m.half_scores {
+                        // fp16 rotated Q|K|V again (the forward's copy is gone); dO in fp16 is still in `dn`.
+                        Self::narrow(&m, tp(&l.qkv), tp(&s.qkv_h), m.n * m.ld, gpu);
+                        let names = HALF_SCORES[(m.win > 0) as usize];
+                        let mut a = Args::new()
+                            .ptr(tp(&l.qkv).0).ptr(tp(&s.qkv_h).0).ptr(tp(&l.attn).0).ptr(tp(&s.d_attn).0).ptr(dn.0)
+                            .ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0).ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
+                            .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale).dim(m.win);
+                        gpu.launch_module_kernel(FLASH, names[1], (m.b * m.h * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                            .expect("flash_half_bwd_row");
+                        let mut a = Args::new()
+                            .ptr(tp(&l.qkv).0).ptr(tp(&s.qkv_h).0).ptr(tp(&s.d_attn).0).ptr(dn.0)
+                            .ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0).ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
+                            .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale).dim(m.win);
+                        gpu.launch_module_kernel(FLASH, names[2], (m.b * m.kv * m.tiles) as u32, m.wave as u32, 0, &mut a)
+                            .expect("flash_half_bwd_col");
+                    } else {
                     let mut a = Args::new()
                         .ptr(tp(&l.qkv).0).ptr(tp(&l.attn).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0)
                         .ptr(tp(&s.rdot).0).ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
@@ -1346,9 +1405,20 @@ impl BrasaModel {
                         .ptr(tp(&l.qkv).0).ptr(tp(&s.d_attn).0).ptr(tp(&l.lse).0).ptr(tp(&s.rdot).0)
                         .ptr(tp(&s.d_qkv).0).ptr(self.rope_cos_dev.0).ptr(self.rope_sin_dev.0)
                         .dim(m.b).dim(m.t).dim(m.h).dim(m.kv).f32(m.scale);
-                    let name = if m.win > 0 { a = a.dim(m.win); fk.2[2] } else { fk.1[2] };
-                    gpu.launch_module_kernel(FLASH, name, (m.b * m.kv * m.tiles) as u32, m.wave as u32, 0, &mut a)
-                        .expect("flash_train_bwd_col");
+                    let grid_col = (m.b * m.kv * m.tiles) as u32;
+                    if let Some(split) = col_split(m.dh, m.wave, m.h / m.kv, m.win > 0).filter(|_| self.col_split) {
+                        // Both halves take the reach as their last argument.
+                        a = a.dim(m.win);
+                        for name in split {
+                            gpu.launch_module_kernel(FLASH, name, grid_col, m.wave as u32, 0, &mut a)
+                                .expect("flash_train_bwd_col (split)");
+                        }
+                    } else {
+                        let name = if m.win > 0 { a = a.dim(m.win); fk.2[2] } else { fk.1[2] };
+                        gpu.launch_module_kernel(FLASH, name, grid_col, m.wave as u32, 0, &mut a)
+                            .expect("flash_train_bwd_col");
+                    }
+                    }
                     if half {
                         Self::narrow(&m, tp(&s.d_qkv), tp(&s.qkv_h), m.n * m.ld, gpu);
                     }
@@ -1459,6 +1529,7 @@ impl BrasaModel {
         let s = self.bs();
         let ar = &self.arena;
         let np = len.div_ceil(SUMSQ_CHUNK);
+        self.weights_changed();
         let ls = if s.prec == Precision::F32 { GpuPtr::null() } else { tp(&s.loss_scale) };
         unsafe {
             let mut a = Args::new().ptr(off(tp(&ar.grads), at).0).ptr(tp(&s.state).0).ptr(ls.0).ptr(tp(&s.opt_part).0).dim(len).dim(SUMSQ_CHUNK);
@@ -1471,7 +1542,15 @@ impl BrasaModel {
             let mut a = Args::new()
                 .ptr(off(tp(&ar.weights), at).0).ptr(off(tp(&ar.grads), at).0).ptr(off(tp(&ar.m), at).0).ptr(off(tp(&ar.v), at).0)
                 .ptr(tp(&s.opt).0).dim(len).f32(beta1).f32(beta2).f32(eps);
-            gpu.launch_module_kernel(BATCH, "bb_flat_adamw", grid(len, 16), BLOCK as u32, 0, &mut a).expect("bb_flat_adamw");
+            // Off (default): the scalar kernel of origin/main. Opt-in: 16-byte accesses when
+            // the segment starts on a multiple of 4, else the same helper one element at a
+            // time (`bb_adamw_one`), so a step never mixes the two roundings.
+            let (name, blocks) = match (self.fast_train_kernels, at.is_multiple_of(4)) {
+                (false, _) => ("bb_flat_adamw", grid(len, 16)),
+                (true, true) => ("bb_flat_adamw4", grid(len.div_ceil(4), 4)),
+                (true, false) => ("bb_flat_adamw1", grid(len, 16)),
+            };
+            gpu.launch_module_kernel(BATCH, name, blocks, BLOCK as u32, 0, &mut a).expect("bb_flat_adamw");
         }
     }
 
@@ -1491,6 +1570,18 @@ impl BrasaModel {
         let m = self.all_dims(io.batch, io.seq_len, gpu);
         self.prepare_front(&m[0], false, gpu);
         self.forward_body(&m, io, &StressArgs::OFF, false, gpu);
+    }
+
+    /// Logits of rows `first..first + count` of the last forward, row after row (one D2H in F32).
+    pub fn logits_rows(&self, first: usize, count: usize, out: &mut [f32], gpu: &mut GpuContext) {
+        let v = BrasaConfig::VOCAB_SIZE;
+        let s = self.bs();
+        if s.prec != Precision::F32 {
+            for (k, o) in out[..count * v].chunks_exact_mut(v).enumerate() { self.logits_row(first + k, o, gpu) }
+            return;
+        }
+        let at = byte_off(tp(&s.logits), first * v * 4);
+        unsafe { gpu.copy_d2h(at, &mut out[..count * v]).expect("D2H logits rows"); }
     }
 
     /// Logits `[256]` of row `n = b * T + t` of the last forward (one D2H).
@@ -1523,6 +1614,23 @@ impl BrasaModel {
             gpu.copy_d2h(tp(&s.loss_rows), &mut rows[..m[0].n]).expect("D2H loss rows");
         }
         if let Some(l) = last_logits { self.logits_row(m[0].n - 1, l, gpu); }
+    }
+
+    /// Forward-only batch, then `out[b] = sum_t weights[b * T + t] * loss(b, t)`
+    /// for every sample, written to the device array `out` (`B` floats).
+    /// `weights` is a device `[B, T]` F32 array (1 on the scored target bytes,
+    /// 0 elsewhere scores a continuation by its total negative log-likelihood
+    /// in nats). No device-to-host copy: the caller reads `out` once.
+    pub fn weighted_losses(&mut self, io: &BatchInput, weights: GpuPtr, out: GpuPtr, gpu: &mut GpuContext) {
+        self.forward_eval(io, gpu);
+        let s = self.bs();
+        let mut a = Args::new()
+            .ptr(tp(&s.loss_rows).0).ptr(weights.0).ptr(out.0)
+            .dim(io.batch).dim(io.seq_len);
+        unsafe {
+            gpu.launch_module_kernel(BATCH, "bb_weighted_sum_f32", io.batch as u32, BLOCK as u32, 0, &mut a)
+                .expect("bb_weighted_sum_f32");
+        }
     }
 
     /// Per-sample loss sums of the last batch (diagnostics: one D2H).

@@ -3,11 +3,12 @@
 //! Used by all modern transformer architectures (Llama, Qwen, Mistral, Gemma, Phi)
 //! to inject position information into Q and K tensors before attention.
 //!
-//! For each position `p` and dimension pair `(2i, 2i+1)` within a head:
+//! Halves convention (HF / Qwen): for each position `p` and `i < d_head / 2`,
+//! the pair is `(i, i + d_head / 2)`:
 //! ```text
 //! theta  = p / base^(2i / d_head)
-//! q[2i]' = q[2i] * cos(theta) - q[2i+1] * sin(theta)
-//! q[2i+1]' = q[2i] * sin(theta) + q[2i+1] * cos(theta)
+//! q[i]'          = q[i] * cos(theta) - q[i + d_head/2] * sin(theta)
+//! q[i + d_head/2]' = q[i + d_head/2] * cos(theta) + q[i] * sin(theta)
 //! ```
 //!
 //! The backward pass is the inverse rotation (negate the sin terms).
@@ -364,7 +365,7 @@ mod tests {
         let half_d = 8;
 
         for i in 0..half_d {
-            let idx = 0 * half_d + i; // pos=0
+            let idx = i; // pos = 0: the first row of the tables
             assert!(
                 approx_eq(rope.cos_cache()[idx], 1.0, EPS),
                 "cos[0,{i}] should be 1.0, got {}", rope.cos_cache()[idx]

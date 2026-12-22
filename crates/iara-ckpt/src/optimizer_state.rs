@@ -52,6 +52,10 @@ pub fn save_optimizer_state(path: &Path, params: &[OptimizerParam]) -> CkptResul
         }
 
         let name_bytes = p.name.as_bytes();
+        iara_contract::ensure!(
+            u32::try_from(name_bytes.len()).is_ok(),
+            CkptError::InvalidFormat(format!("param name of {} bytes does not fit the format", name_bytes.len()))
+        );
         buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(name_bytes);
         buf.extend_from_slice(&p.step.to_le_bytes());
@@ -91,6 +95,12 @@ pub fn load_optimizer_state(path: &Path) -> CkptResult<Vec<OptimizerParam>> {
     let np_bytes = read_chunk(&data, &mut pos, 8)?;
     let num_params = u64::from_le_bytes(np_bytes.try_into().unwrap()) as usize;
 
+    // Contract: never allocate from a count the file has not backed with bytes.
+    // Each parameter takes at least 4 + 8 + 8 bytes.
+    iara_contract::ensure!(
+        num_params <= (data.len() - pos) / 20,
+        CkptError::InvalidFormat(format!("{num_params} parameters cannot fit in {} bytes", data.len()))
+    );
     let mut params = Vec::with_capacity(num_params);
     for _ in 0..num_params {
         // Name.
@@ -131,12 +141,18 @@ pub fn load_optimizer_state(path: &Path) -> CkptResult<Vec<OptimizerParam>> {
         params.push(OptimizerParam { name, step, m, v });
     }
 
+    // Contract: the whole file was read (bytes written == bytes read back).
+    iara_contract::ensure!(
+        pos == data.len(),
+        CkptError::InvalidFormat(format!("{} bytes after the last parameter", data.len() - pos))
+    );
     Ok(params)
 }
 
 /// Read `n` bytes from `data` at `*pos`, advancing `*pos`.
 fn read_chunk<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> CkptResult<&'a [u8]> {
-    if *pos + n > data.len() {
+    // `n` may be any value read from the file: compare without adding.
+    if n > data.len() - *pos {
         return Err(CkptError::InvalidFormat(format!(
             "unexpected end of optimizer file at byte {} (need {} more, have {})",
             *pos,
@@ -157,7 +173,7 @@ mod tests {
 
     #[test]
     fn save_load_roundtrip() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_state.bin");
 
         let params = vec![
@@ -195,7 +211,7 @@ mod tests {
 
     #[test]
     fn save_load_empty() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_empty.bin");
 
         save_optimizer_state(&path, &[]).unwrap();
@@ -207,7 +223,7 @@ mod tests {
 
     #[test]
     fn save_load_large_step() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_large_step.bin");
 
         let params = vec![OptimizerParam {
@@ -228,7 +244,7 @@ mod tests {
 
     #[test]
     fn bad_magic() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_badmagic.bin");
         let mut data = Vec::new();
         data.extend_from_slice(b"NOTMAGIC");
@@ -243,7 +259,7 @@ mod tests {
 
     #[test]
     fn truncated_file() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_truncated.bin");
         // Magic only, no param count.
         std::fs::write(&path, MAGIC).unwrap();
@@ -257,7 +273,7 @@ mod tests {
     #[test]
     fn hash_integration() {
         // Verify that optimizer state files can be hashed and verified.
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_opt_hash.bin");
 
         let params = vec![OptimizerParam {

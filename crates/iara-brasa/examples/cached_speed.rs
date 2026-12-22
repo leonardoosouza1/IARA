@@ -1,20 +1,28 @@
 //! Generation from cached state against the whole-window path, with trained weights:
 //! equality of the logits over real text, greedy text, and bytes per second.
 //!
-//! `cargo run --release -p iara-brasa --example cached_speed -- config.json weights.safetensors text.txt [offset [steps]]`
+//! `cargo run --release -p iara-brasa --example cached_speed -- config.json weights.safetensors text.txt [offset [steps|options]]`
 //! (`-` instead of a weights file: random values.)
+//!
+//! `options`: every variant of the step (see `DecodeOptions`) over the same real
+//! texts (`TEXTS` slices, `TEXT_STRIDE` bytes apart from OFFSET), at short and long
+//! context: bytes per second, bits per byte of the real next byte, and, teacher-forced,
+//! how far the logits move from the F32 reference step and how often the top byte stays.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Instant;
 
 use iara_brasa::batched::BatchInput;
-use iara_brasa::cache::CachedGenerator;
+use iara_brasa::cache::{CachedGenerator, DecodeOptions};
 use iara_brasa::generate::Generator;
 use iara_brasa::{BrasaConfig, BrasaModel};
 use iara_hip::dispatch::GpuContext;
 
 const PROMPT: usize = 200;
+/// Texts of the `options` comparison and their distance in the file.
+const TEXTS: usize = 3;
+const TEXT_STRIDE: u64 = 10_000_000;
 
 fn top2(x: &[f32]) -> (usize, f32) {
     let best = (0..256).fold(0, |b, i| if x[i] > x[b] { i } else { b });
@@ -29,7 +37,8 @@ fn main() {
     let t = cfg.max_seq_len;
     let mut real = vec![0u8; PROMPT + t * 3 / 2 + 8];
     let mut file = std::fs::File::open(&a[3]).expect("text");
-    file.seek(SeekFrom::Start(a.get(4).map_or(0, |x| x.parse().expect("offset")))).expect("seek");
+    let offset: u64 = a.get(4).map_or(0, |x| x.parse().expect("offset"));
+    file.seek(SeekFrom::Start(offset)).expect("seek");
     file.read_exact(&mut real).expect("text");
     let mut gpu = GpuContext::new(0, iara_kernels::MODULES, iara_kernels::WAVE_SIZE).expect("gpu");
     let mut m = BrasaModel::new(cfg);
@@ -41,15 +50,32 @@ fn main() {
     }
     println!("{} parameters, window {t}", m.n_params());
 
+    if a.get(5).is_some_and(|x| x == "options") {
+        let texts: Vec<Vec<u8>> = (0..TEXTS as u64).map(|j| {
+            let mut r = vec![0u8; real.len()];
+            file.seek(SeekFrom::Start(offset + j * TEXT_STRIDE)).expect("seek");
+            file.read_exact(&mut r).expect("text");
+            r
+        }).collect();
+        return options(&mut m, &texts, &mut gpu);
+    }
     if a.get(5).is_some_and(|x| x == "steps") {
-        // Steps alone, e.g. for IARA_KPROF=1.
+        // Steps alone, e.g. for IARA_KPROF=1 or a profiler. Words after `steps` turn on
+        // `half`, `split`, `record` (see DecodeOptions); `long`: context 3584..4095
+        // instead of 200..1024.
+        let on = |w: &str| a[6..].iter().any(|x| x == w);
+        for w in &a[6..] { assert!(["half", "split", "record", "long"].contains(&w.as_str()), "unknown word {w}"); }
+        let o = DecodeOptions { half_weights: on("half"), split_attention: on("split"), record: on("record") };
+        let (first, end) = if on("long") { ((t - 512).max(PROMPT), t - 1) } else { (PROMPT, t.min(1024)) };
         let mut g = CachedGenerator::new(&mut m, 1, &mut gpu).expect("cached path");
-        g.start(&mut m, 0, &real[..PROMPT], &mut gpu);
-        g.step(&mut m, &[Some(real[PROMPT])], &mut gpu);
+        g.set_options(&m, o, &mut gpu);
+        g.start(&mut m, 0, &real[..first], &mut gpu);
+        g.step(&mut m, &[Some(real[first])], &mut gpu);
         iara_hip::kprof::reset();
         let start = Instant::now();
-        for &b in &real[PROMPT + 1..t.min(1024)] { g.step(&mut m, &[Some(b)], &mut gpu); }
-        println!("{:.1} bytes/s", (t.min(1024) - PROMPT - 1) as f64 / start.elapsed().as_secs_f64());
+        for &b in &real[first + 1..end] { g.step(&mut m, &[Some(b)], &mut gpu); }
+        println!("{o:?}: {} steps at {first}..{end} bytes of context, {:.1} bytes/s", end - first - 1,
+            (end - first - 1) as f64 / start.elapsed().as_secs_f64());
         return g.free(&mut m, &mut gpu);
     }
 
@@ -126,4 +152,69 @@ fn main() {
         g.free(&mut m, &mut gpu);
     }
     println!("device memory of the process and the desktop: {:.2} GB", iara_hip::device::mem_info().map_or(0.0, |(f, all)| (all - f) as f64 / 1e9));
+}
+
+/// Bits of the real next byte under `logits`.
+fn bits(logits: &[f32], next: u8) -> f64 {
+    let top = logits.iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x)) as f64;
+    let sum: f64 = logits.iter().map(|&x| (x as f64 - top).exp()).sum();
+    ((top + sum.ln()) - logits[next as usize] as f64) / std::f64::consts::LN_2
+}
+
+/// Every option set over the same texts, at short and long context: speed, bits per
+/// byte, and (teacher-forced: every step reads the real byte) distance to the reference.
+fn options(m: &mut BrasaModel, texts: &[Vec<u8>], gpu: &mut GpuContext) {
+    let t = m.config.max_seq_len;
+    let reference = DecodeOptions { half_weights: false, split_attention: false, record: false };
+    let sets = [
+        ("reference (F32, one workgroup per head, eager)", reference),
+        ("split attention", DecodeOptions { split_attention: true, ..reference }),
+        ("split attention + recorded", DecodeOptions { split_attention: true, record: true, ..reference }),
+        ("fp16 weights", DecodeOptions { half_weights: true, ..reference }),
+        ("all three", DecodeOptions { half_weights: true, split_attention: true, record: true }),
+    ];
+    // Short: bytes PROMPT..1024. Long: the last 512 bytes before the window is full.
+    let ranges = [PROMPT..t.min(1024), (t - 512).max(PROMPT)..t - 1];
+    println!("{} texts, {TEXT_STRIDE} bytes apart; short context {}..{}, long context {}..{}",
+        texts.len(), ranges[0].start, ranges[0].end, ranges[1].start, ranges[1].end);
+    let mut want: [Vec<Vec<f32>>; 2] = Default::default();
+    for (k, (name, o)) in sets.iter().enumerate() {
+        let mut g = CachedGenerator::new(m, 1, gpu).expect("cached path");
+        g.set_options(m, *o, gpu);
+        let mut got: [Vec<Vec<f32>>; 2] = Default::default();
+        let mut nll = [0.0f64; 2];
+        let (mut bytes, mut secs) = ([0usize; 2], [0.0f64; 2]);
+        for real in texts {
+            for (r, range) in ranges.iter().enumerate() {
+                let l = g.start(m, 0, &real[..range.start], gpu).to_vec();
+                nll[r] += bits(&l, real[range.start]);
+                got[r].push(l);
+                let start = Instant::now();
+                for i in range.clone() {
+                    g.step(m, &[Some(real[i])], gpu);
+                    if i + 1 < range.end { nll[r] += bits(g.logits(0), real[i + 1]); got[r].push(g.logits(0).to_vec()); }
+                }
+                secs[r] += start.elapsed().as_secs_f64();
+                bytes[r] += range.len();
+            }
+        }
+        if k == 0 { want = got.clone(); }
+        let mut line = format!("{name}:");
+        for r in 0..2 {
+            let n = got[r].len();
+            let (mut worst, mut same) = (0.0f64, 0usize);
+            for (x, y) in got[r].iter().zip(&want[r]) {
+                let scale = y.iter().fold(0.0f32, |s, v| s.max(v.abs())) as f64;
+                worst = worst.max(x.iter().zip(y).map(|(p, q)| (p - q).abs() as f64).fold(0.0, f64::max) / scale);
+                same += (top2(x).0 == top2(y).0) as usize;
+            }
+            line += &format!(" {} {}..{}: {:.1} bytes/s, {:.4} bits/byte, largest relative difference {worst:.2e}, same top byte {same}/{n};",
+                ["short", "long"][r], ranges[r].start, ranges[r].end, bytes[r] as f64 / secs[r], nll[r] / n as f64);
+        }
+        println!("{line} F32 products {}; fp16 copies {:.0} MB", g.f32_products(), g.half_bytes() as f64 / 1e6);
+        g.free(m, gpu);
+    }
+    println!("note: the comparison is teacher-forced (every step reads the real byte) and \"same top byte\" is greedy top-1 \
+        agreement. Sampling with a temperature can still diverge: a logit moved by the largest relative difference above can \
+        move a draw across the boundary between two bytes, and from that byte on the two texts differ completely.");
 }

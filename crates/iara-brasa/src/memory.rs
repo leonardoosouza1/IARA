@@ -389,8 +389,7 @@ impl Memory {
     pub(crate) fn ensure_format(&mut self, n: usize, prec: Precision) {
         if n <= self.cap && prec == self.prec { return; }
         let half = prec != Precision::F32;
-        assert!(!half || (self.counts.is_none() && !self.cfg.trust.garimpo()),
-            "the count memory and the garimpo trust need --precision f32");
+        assert!(!half || !self.cfg.trust.garimpo(), "the garimpo trust needs --precision f32");
         let n = n.max(self.cap);
         self.cap = n;
         self.prec = prec;
@@ -587,7 +586,7 @@ impl Memory {
         let mut a = Args::new().ptr(logits.0).ptr(tp(&c.logp).0).ptr(h.0)
             .ptr(tp(c.alpha_w.weight()).0).ptr(tp(c.alpha_b.weight()).0).ptr(tp(&c.alpha).0)
             .ptr(feat.0).ptr(u.0).dim(n).dim(self.d).i32(self.alone as i32);
-        launch(gpu, "bm_alpha_mix", n.div_ceil(4) as u32, 0, &mut a);
+        launch(gpu, self.by_format(["bm_alpha_mix", "bm_alpha_mix_f16", "bm_alpha_mix_bf16"]), n.div_ceil(4) as u32, 0, &mut a);
     }
 
     fn contexts(&self, c: &CountMemory, io: &BatchInput, ctl: GpuPtr, gpu: &mut GpuContext) {
@@ -603,17 +602,27 @@ impl Memory {
 
     /// Add the (context, next byte) pairs of a batch to the counts. Call it
     /// only after the batch was scored.
+    ///
+    /// Two 16-bit cells share one atomic word, so at most 2^15 rows may be added
+    /// between two halvings: a larger batch goes in groups of whole windows, each
+    /// added and halved before the next (as if they were batches of their own).
     pub(crate) fn add_counts(&self, io: &BatchInput, ctl: GpuPtr, gpu: &mut GpuContext) {
         let Some(c) = &self.counts else { return };
         let n = io.batch * io.seq_len;
-        assert!(n <= 1 << 15, "count memory: at most 2^15 rows per batch, got {n}");
+        assert!(io.seq_len <= 1 << 15, "count memory: at most 2^15 bytes per window, got {}", io.seq_len);
+        let group = ((1 << 15) / io.seq_len).min(io.batch);
         let [c0, c1, c2, ids, epoch, claim] = [&c.counts[0], &c.counts[1], &c.counts[2], &c.ids, &c.epoch, &c.claim].map(tp);
-        let mut a = Args::new().ptr(c0.0).ptr(c1.0).ptr(c2.0).ptr(ids.0).ptr(io.target.0).ptr(ctl.0).ptr(epoch.0)
-            .dim(io.batch).dim(io.seq_len).dim(io.stride);
-        launch(gpu, "bm_count_add", grid(n * ORDERS), 0, &mut a);
-        let mut a = Args::new().ptr(c0.0).ptr(c1.0).ptr(c2.0).ptr(ids.0).ptr(io.target.0).ptr(ctl.0).ptr(epoch.0).ptr(claim.0)
-            .dim(io.batch).dim(io.seq_len).dim(io.stride).i32(log2s());
-        launch(gpu, "bm_count_halve", grid(n * ORDERS), 0, &mut a);
+        let at = |p: GpuPtr, bytes: usize| GpuPtr((p.0 as usize + bytes) as *mut c_void);
+        for first in (0..io.batch).step_by(group) {
+            let b = group.min(io.batch - first);
+            let (ids, tgt) = (at(ids, first * io.seq_len * ORDERS * 4), at(io.target, first * io.stride));
+            let mut a = Args::new().ptr(c0.0).ptr(c1.0).ptr(c2.0).ptr(ids.0).ptr(tgt.0).ptr(ctl.0).ptr(epoch.0)
+                .dim(b).dim(io.seq_len).dim(io.stride);
+            launch(gpu, "bm_count_add", grid(b * io.seq_len * ORDERS), 0, &mut a);
+            let mut a = Args::new().ptr(c0.0).ptr(c1.0).ptr(c2.0).ptr(ids.0).ptr(tgt.0).ptr(ctl.0).ptr(epoch.0).ptr(claim.0)
+                .dim(b).dim(io.seq_len).dim(io.stride).i32(log2s());
+            launch(gpu, "bm_count_halve", grid(b * io.seq_len * ORDERS), 0, &mut a);
+        }
         if self.cfg.count_met {
             let mut a = Args::new().ptr(ids.0).ptr(tp(&c.tags).0).ptr(tp(&c.seen).0).dim(n);
             launch(gpu, "bm_count_met", grid(n * ORDERS), 0, &mut a);
@@ -634,10 +643,10 @@ impl Memory {
         let Some(c) = &self.counts else { return };
         let mut a = Args::new().ptr(d_logits.0).ptr(tp(&c.logp).0).ptr(tp(c.alpha_w.weight()).0).ptr(dh.0)
             .ptr(tp(&c.dalpha).0).dim(n).dim(self.d);
-        launch(gpu, "bm_alpha_bwd", n.div_ceil(4) as u32, 0, &mut a);
+        launch(gpu, self.by_format(["bm_alpha_bwd", "bm_alpha_bwd_f16", "bm_alpha_bwd_bf16"]), n.div_ceil(4) as u32, 0, &mut a);
         let mut a = Args::new().ptr(tp(&c.dalpha).0).ptr(h.0).ptr(tp(c.alpha_w.grad()).0).ptr(tp(c.alpha_b.grad()).0)
             .dim(n).dim(self.d).i32(accumulate as i32);
-        launch(gpu, "bm_alpha_grad", (self.d + 1).div_ceil(4) as u32, 0, &mut a);
+        launch(gpu, self.by_format(["bm_alpha_grad", "bm_alpha_grad_f16", "bm_alpha_grad_bf16"]), (self.d + 1).div_ceil(4) as u32, 0, &mut a);
         if let Some(u) = &c.alpha_u {
             let mut a = Args::new().ptr(tp(&c.dalpha).0).ptr(tp(&c.feat).0).ptr(tp(u.grad()).0).dim(n).i32(accumulate as i32);
             launch(gpu, "bm_feat_grad", 1, 0, &mut a);

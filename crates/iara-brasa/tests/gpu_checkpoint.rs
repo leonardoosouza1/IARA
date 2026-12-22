@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use iara_brasa::config::Hippo;
 use iara_brasa::generate::Generator;
-use iara_brasa::{BrasaModel, BrasaTrainConfig, BrasaTrainer};
+use iara_brasa::{BrasaModel, BrasaTrainConfig, BrasaTrainer, LrSchedule};
 use iara_hip::dispatch::GpuContext;
 
 const TEXT: &[u8] = include_bytes!("../../../docs/ARCHITECTURE.md");
@@ -66,6 +66,58 @@ fn a_resumed_run_ends_with_the_same_weights() {
     c.max_steps = Some(6);
     train(&c, &mut gpu).unwrap();
     assert!(saved(&c.ckpt_dir, 6) == whole, "the resumed run differs");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_resumed_wsd_plateau_ends_with_the_same_weights() {
+    let mut gpu = ctx();
+    let (dir, mut c) = folder("wsd-plateau", TEXT);
+    c.schedule = LrSchedule::Wsd { decay_from: None, decay_steps: 0 };
+    c.warmup_steps = 2;
+    c.max_steps = Some(6);
+    train(&c, &mut gpu).unwrap();
+    let whole = saved(&c.ckpt_dir, 6);
+    c.ckpt_dir = dir.join("halves");
+    c.max_steps = Some(3);
+    train(&c, &mut gpu).unwrap();
+    c.resume = Some(c.ckpt_dir.clone());
+    c.max_steps = Some(6);
+    train(&c, &mut gpu).unwrap();
+    assert!(saved(&c.ckpt_dir, 6) == whole, "the resumed plateau differs");
+    // A cosine run cannot continue a WSD state.
+    let mut cos = c.clone();
+    (cos.schedule, cos.max_steps) = (LrSchedule::Cosine, Some(7));
+    assert!(train(&cos, &mut gpu).unwrap_err().contains("schedule"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_decay_branch_from_a_plateau_checkpoint_equals_the_whole_run() {
+    let mut gpu = ctx();
+    let (dir, mut c) = folder("wsd-branch", TEXT);
+    c.warmup_steps = 2;
+    // The whole run: plateau to step 4, then a 3-step decay; it ends by itself at step 7.
+    c.schedule = LrSchedule::Wsd { decay_from: Some(4), decay_steps: 3 };
+    train(&c, &mut gpu).unwrap();
+    let whole = saved(&c.ckpt_dir, 7);
+    assert!(!c.ckpt_dir.join("brasa-step-8.safetensors").exists());
+    // A plateau run stopped at step 4, then the decay as a branch into another folder.
+    let plateau_dir = dir.join("plateau");
+    c.ckpt_dir = plateau_dir.clone();
+    (c.schedule, c.max_steps) = (LrSchedule::Wsd { decay_from: None, decay_steps: 0 }, Some(4));
+    train(&c, &mut gpu).unwrap();
+    assert_ne!(saved(&plateau_dir, 4), whole);
+    let mut b = c.clone();
+    (b.resume, b.ckpt_dir, b.max_steps) = (Some(plateau_dir.clone()), dir.join("branch"), None);
+    b.schedule = LrSchedule::Wsd { decay_from: Some(4), decay_steps: 3 };
+    train(&b, &mut gpu).unwrap();
+    assert!(saved(&b.ckpt_dir, 7) == whole, "the decay branch differs from the whole run");
+    // A decay that would start before the checkpoint step is refused; the plateau folder is untouched.
+    b.ckpt_dir = dir.join("bad");
+    b.schedule = LrSchedule::Wsd { decay_from: Some(3), decay_steps: 3 };
+    assert!(train(&b, &mut gpu).unwrap_err().contains("decay-from-step"));
+    assert!(saved(&plateau_dir, 4) != whole);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

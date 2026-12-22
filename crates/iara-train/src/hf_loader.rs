@@ -124,7 +124,7 @@ impl HfLoader {
 
     /// List all `.safetensors` shard files in the model directory.
     ///
-    /// Finds files matching `model-*.safetensors` or `model.safetensors`
+    /// Finds every `*.safetensors` file of the folder (the index json is not read)
     /// and returns them sorted by name.
     pub fn shard_files(&self) -> Result<Vec<String>, TrainError> {
         let dir = std::fs::read_dir(&self.model_dir)

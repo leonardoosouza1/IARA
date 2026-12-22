@@ -153,6 +153,8 @@ impl SurpriseTable {
         let bad = || format!("{} is not a surprise table", path.display());
         if v.len() < 10 || v[0] != MAGIC || v[1] as usize != v.len() - 9 || !(v.len() - 9).is_power_of_two() { return Err(bad()); }
         if v[9..].iter().fold(0u64, |h, s| mix(h ^ s)) != v[8] { return Err(format!("{} is damaged", path.display())); }
+        // Contract: at least one empty slot, so that every probe sequence ends.
+        if !v[9..].contains(&0) { return Err(format!("{} has no empty slot", path.display())); }
         let f = |k: usize| f32::from_bits(v[k] as u32);
         Ok(Self { open: v[2] as u16, rise: v[3] as u32 as i32, chance: v[4] as u32, rates: [f(5), f(6), f(7)], slots: v[9..].to_vec() })
     }
@@ -175,7 +177,7 @@ mod tests {
         let bits = |x: &[u8]| s.after(x, x.len() - 1) as f64 / UNIT;
         assert!((bits(b" ab") - 1.0).abs() < 0.01 && bits(b"abc") < 0.01);
         assert!((s.rates[0] - s.rates[2]).abs() < 0.02 * s.rates[0], "{:?}", s.rates);
-        let p = std::env::temp_dir().join(format!("brasa-surprise-{}", std::process::id()));
+        let p = crate::test_scratch().join(format!("brasa-surprise-{}", std::process::id()));
         s.save(&p).unwrap();
         let l = SurpriseTable::load(&p).unwrap();
         assert!((l.slots == s.slots) && (l.rise, l.chance, l.open, l.rates) == (s.rise, s.chance, s.open, s.rates));
@@ -185,5 +187,19 @@ mod tests {
         assert!(SurpriseTable::load(&p).unwrap_err().contains("damaged"));
         std::fs::write(&p, b"x").unwrap();
         assert!(SurpriseTable::load(&p).is_err());
+    }
+
+    /// Contract: a lookup ends. A table with no empty slot would make `get`
+    /// probe forever, so `load` must refuse it even with a valid checksum.
+    #[test]
+    fn full_table_is_refused() {
+        let text: Vec<u8> = b"abcx abdy ".iter().copied().cycle().take(20_000).collect();
+        let mut s = SurpriseTable::build(&text, 1024);
+        for (i, x) in s.slots.iter_mut().enumerate() { *x = (key(4, i as u32 + 7)) << 16 | 5; }
+        let p = crate::test_scratch().join(format!("brasa-surprise-full-{}", std::process::id()));
+        s.save(&p).unwrap();
+        let r = SurpriseTable::load(&p);
+        std::fs::remove_file(&p).ok();
+        assert!(r.is_err(), "a table with no empty slot was accepted");
     }
 }

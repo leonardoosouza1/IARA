@@ -48,10 +48,14 @@ pub struct ServeArgs {
     /// Quantise HuggingFace weights to Q4_0 at load (same as `--format q4_0`).
     pub quantize: bool,
     /// Weight encoding for HuggingFace checkpoints on the quantised engine:
-    /// `bf16` (lossless), `q8_0` or `q4_0`. GGUF files keep their own encoding.
+    /// `bf16` (lossless), `q8_0`, `q4_0`, `q5_0` or `q5_k`. GGUF files keep their own encoding.
     pub format: Option<String>,
     /// KV-cache length in tokens of the quantised engine.
     pub context: usize,
+    /// Keep the KV cache between requests and reuse the common prefix.
+    pub prompt_reuse: bool,
+    /// File holding the API key clients must send.
+    pub api_key_file: Option<String>,
 }
 
 /// Benchmark configuration parsed from CLI arguments.
@@ -73,7 +77,7 @@ pub struct BenchArgs {
     pub seq_len: usize,
     /// Quantise HuggingFace weights to Q4_0 at load (same as `--format q4_0`).
     pub quantize: bool,
-    /// Run the quantised engine with this encoding (`bf16`, `q8_0`, `q4_0`).
+    /// Run the quantised engine with this encoding (`bf16`, `q8_0`, `q4_0`, `q5_0`, `q5_k`).
     pub format: Option<String>,
     /// Folder of earlier results: compare with the newest, then add this one.
     pub save: Option<String>,
@@ -107,6 +111,32 @@ pub enum BrasaArgs {
     Probe(BrasaProbeArgs),
     /// Evaluate a checkpoint with byte-addressed memories.
     MemoryEval(BrasaTrainArgs),
+    /// Serve a checkpoint over HTTP (OpenAI-style), several requests at once.
+    Serve(BrasaServeArgs),
+}
+
+/// Arguments for `iara brasa serve`.
+#[derive(Debug)]
+pub struct BrasaServeArgs {
+    /// Model shape (JSON).
+    pub config: String,
+    /// Checkpoint file.
+    pub checkpoint: String,
+    /// Sequences served at once (1 to 8).
+    pub slots: usize,
+    /// Address and port.
+    pub host: String,
+    pub port: u16,
+    /// File holding the API key (else `IARA_API_KEY`).
+    pub api_key_file: Option<String>,
+    /// New prompt bytes read one per step on top of a slot's earlier text (0: never reuse).
+    pub reuse_max: usize,
+    /// Largest `max_tokens` (bytes) a request may get.
+    pub max_bytes_cap: usize,
+    /// Seconds an answer may take.
+    pub request_timeout: u64,
+    /// Name reported for the model.
+    pub name: String,
 }
 
 /// Arguments for `iara brasa probe`.
@@ -159,7 +189,8 @@ pub struct BrasaTrainArgs {
     pub log_every: Option<usize>,
     /// Save checkpoint every N steps (0 = only at end, default: 0).
     pub ckpt_every: Option<usize>,
-    /// Maximum gradient norm for clipping (default: 1.0).
+    /// Maximum gradient norm for clipping (absent: `iara_brasa::trainer::DEFAULT_MAX_GRAD_NORM`,
+    /// 0 = no clipping).
     pub max_grad_norm: Option<f32>,
     /// Print GPU profiling for first 10 steps.
     pub profile: Option<bool>,
@@ -183,6 +214,8 @@ pub struct BrasaTrainArgs {
     pub keep_last: usize,
     /// Continue from the newest checkpoint of this directory.
     pub resume: Option<String>,
+    /// Accept an older checkpoint when the newest one is refused (default: stop with an error).
+    pub resume_allow_older: bool,
     /// Local clock time `HH:MM` at which the run ends with a checkpoint.
     pub stop_at: Option<String>,
     /// File whose appearance ends the run (default: `STOP` in the output directory).
@@ -197,8 +230,16 @@ pub struct BrasaTrainArgs {
     pub total_steps: Option<u64>,
     /// Linear warm-up steps (default: total / 20, between 10 and 200).
     pub warmup_steps: Option<u64>,
+    /// Learning-rate schedule: `cosine` (default) or `wsd`.
+    pub schedule: Option<String>,
+    /// WSD: first step of the linear decay.
+    pub decay_from_step: Option<u64>,
+    /// WSD: length of the decay in steps.
+    pub decay_steps: Option<u64>,
     /// Held-out byte file.
     pub val_data: Option<String>,
+    /// Byte bank container for a copier in `bank` mode.
+    pub bank: Option<String>,
     /// Evaluate held-out loss every N steps (0 = only at the end).
     pub val_every: Option<usize>,
     /// Stress arm: scale | select | random.
@@ -295,10 +336,14 @@ pub struct BrasaTrainArgs {
     pub eval_batch: Option<usize>,
     /// Format of the matrix products: f32 (default), fp16 or bf16.
     pub precision: Option<String>,
+    /// fp16 attention scores (fp16 dot products, F32 sums; head width 64).
+    pub attention_half: bool,
     /// Keep nothing (measurements).
     pub no_save: bool,
     /// Launch every kernel on every step instead of replaying a recorded step.
     pub no_recorded_step: bool,
+    /// Opt-in training kernels (RMSNorm backward in registers, AdamW with 16-byte accesses).
+    pub fast_train_kernels: bool,
 }
 
 /// Block list such as `1,3,5,7` as a bit mask.
@@ -345,6 +390,10 @@ pub struct BrasaGenerateArgs {
     pub temperature: f32,
     /// Sampling seed (default: 1).
     pub seed: u64,
+    /// More sampler settings as a JSON object with the names of the llama.cpp server.
+    pub sampling: Option<String>,
+    /// Stop strings: generation ends before the first one.
+    pub stops: Vec<String>,
 }
 
 /// Arguments for `iara brasa bench`.
@@ -427,9 +476,13 @@ OPTIONS:
                         0.0.0.0 opens it to the network: the server has no login and no
                         encryption, so never do that on a machine with a public address
     --context <N>       Context length of the quantised engine (default: 4096)
-    --format <F>        Encoding for HuggingFace weights: bf16 (lossless), q8_0, q4_0
+    --format <F>        Encoding for HuggingFace weights: bf16 (lossless), q8_0, q4_0, q5_0, q5_k
                         (default: the f32 engine; GGUF files keep their encoding)
     --quantize          Same as --format q4_0
+    --prompt-reuse      Keep the KV cache between requests and compute only what
+                        follows the prefix shared with the previous request
+    --api-key-file <F>  Clients must send this key (Authorization: Bearer); also
+                        read from IARA_API_KEY. Needed for addresses other than 127.0.0.1
     --help              Show this help message
 
 EXAMPLES:
@@ -458,7 +511,7 @@ OPTIONS:
     --batch-size <N>    Batch size (default: 1)
     --seq-len <N>       Sequence length (default: 512)
     --format <F>        Bench the quantised engine on a HuggingFace directory with
-                        this encoding: bf16, q8_0, q4_0
+                        this encoding: bf16, q8_0, q4_0, q5_0, q5_k
     --save <DIR>        HuggingFace directories: write the result to DIR as JSON and
                         compare it with the newest one there (default: nothing is written)
     --quantize          Same as --format q4_0
@@ -518,6 +571,7 @@ USAGE:
 SUBCOMMANDS:
     train        Train a BRASA byte model
     generate     Generate text from a trained checkpoint
+    serve        Serve a checkpoint over HTTP (OpenAI completions and chat, slots)
     bench        Benchmark byte tokenization vs BPE
     info         Show BRASA model configuration and parameter counts
     probe        Experimental: loss of a checkpoint on real and on broken text
@@ -549,7 +603,10 @@ OPTIONS:
     --max-steps <N>     Stop after N steps (cosine horizon unchanged)
     --keep-last <N>     Keep the N newest checkpoints and the first of every hour (default 0 = keep all)
     --resume <DIR>      Continue from the newest checkpoint in DIR (baseline and liquid runs); same flags as
-                        the first run: bit-identical to a run that was never interrupted
+                        the first run: bit-identical to a run that was never interrupted. A refused newest
+                        checkpoint (damaged, incomplete, other shape) stops the run with an error naming it
+    --resume-allow-older  With --resume: continue from the newest checkpoint that IS usable when newer ones
+                        are refused (the refused files and reasons are printed; their steps are trained again)
     --stop-at <HH:MM>   End at this local clock time with a final checkpoint (the schedule keeps its length)
     --stop-file <PATH>  End when this file appears (default: STOP in --output)
     --val-data2 <PATH>  Second held-out file, logged as 'val2 step'
@@ -558,14 +615,29 @@ OPTIONS:
     --sample-bytes <N>  Bytes per continuation (default 200)
     --total-steps <N>   Length of the run: cosine horizon and end (default: all the data)
     --warmup-steps <N>  Linear warm-up (default: total / 20, between 10 and 200)
+    --schedule <S>      cosine (default): warm-up, then cosine to 1 % of --lr at --total-steps.
+                        wsd: warm-up, then constant --lr (plateau); needs --warmup-steps. Stop the plateau
+                        with --max-steps / --stop-at / STOP and continue it later with --resume (the data
+                        file may grow at its end). Close any checkpoint with a short decay branch:
+                        --resume <plateau dir> --output <new dir> --decay-from-step S --decay-steps D
+                        (S >= the checkpoint step; linear to 1 % of --lr; the run ends at step S + D)
+    --decay-from-step <S>  wsd: first step of the linear decay (absent = plateau only)
+    --decay-steps <D>   wsd: length of the decay in steps
     --val-data <PATH>   Held-out byte file (non-overlapping windows, forward only)
+    --bank <PATH>       Byte bank container (.bmem) for a model whose config has copier bank or bank_shifted
     --val-every <N>     Held-out eval every N steps (0 = only at the end)
     --gemm-plan <file>      parts per matrix product: read if it exists, else tuned once and written
     --precision <P>         f32 (default) | fp16 | bf16: format of the matrix products. Weights,
                             AdamW, norms, softmax, loss and sums stay F32. fp16 uses dynamic
                             loss scaling; bf16 is for CDNA3 (slow on RDNA2)
+    --attention-half        with --precision fp16 and head width 64: attention scores from Q, K, V
+                            and dO rounded to fp16, two products per instruction (faster on RDNA2;
+                            weighted sums stay F32; changes the rounding, so off by default)
     --no-recorded-step      launch every kernel on every step (default: record the step once,
                             replay it with one call; same results)
+    --fast-train-kernels    opt-in: RMSNorm backward in registers and AdamW with 16-byte accesses
+                            (same bits as the default kernels on gfx1030 / ROCm 7.2.1; the
+                            equality depends on the compiler, check it on other cards)
 
 EXPERIMENTAL, all off by default. Research arms and their controls: they can change or
 go away, and most do not work with --resume. The model shape of --config can also name
@@ -673,6 +745,10 @@ OPTIONS:
     --max-bytes <N>     Bytes to generate (default: 200)
     --temperature <V>   Sampling temperature (default: 0.8; 0 = most likely byte)
     --seed <N>          Sampling seed (default: 1)
+    --sampling <JSON>   More sampler settings, names as in the llama.cpp server, e.g.
+                        '{\"top_k\":40,\"min_p\":0.05,\"repeat_penalty\":1.1,\"dry_multiplier\":0.8}'
+                        (default: temperature alone, the whole distribution)
+    --stop <TEXT>       End before this text (repeatable)
     --help              Show this help message
 
 EXAMPLES:
@@ -685,7 +761,7 @@ iara brasa bench -- benchmark byte tokenization vs BPE
 USAGE:
     iara brasa bench [OPTIONS]
 
-Compares BRASA's byte tokenization (zero-cost: just memcpy) against
+Compares BRASA's byte tokenization (each byte widened to a u32 id) against
 BPE tokenization from a HuggingFace tokenizer.json. Demonstrates the
 fundamental speed advantage of byte-level vocabulary.
 
@@ -825,6 +901,8 @@ fn parse_serve(args: &[String]) -> Cli {
     let mut quantize = false;
     let mut format = None;
     let mut context = iara_serve::model_server::DEFAULT_CONTEXT;
+    let mut prompt_reuse = false;
+    let mut api_key_file = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -846,8 +924,8 @@ fn parse_serve(args: &[String]) -> Cli {
             "--host" => host = take_val(args, &mut i, "--host"),
             "--format" => {
                 i += 1;
-                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
-                    eprintln!("error: --format requires bf16, q8_0 or q4_0");
+                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0" | "q5_0" | "q5_k") {
+                    eprintln!("error: --format requires bf16, q8_0, q4_0, q5_0 or q5_k");
                     process::exit(1);
                 }
                 format = Some(args[i].clone());
@@ -863,6 +941,8 @@ fn parse_serve(args: &[String]) -> Cli {
             "--quantize" => {
                 quantize = true;
             }
+            "--prompt-reuse" => prompt_reuse = true,
+            "--api-key-file" => api_key_file = Some(take_val(args, &mut i, "--api-key-file")),
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for serve");
                 eprintln!();
@@ -887,7 +967,7 @@ fn parse_serve(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Serve(ServeArgs { model_path, port, host, quantize, format, context })
+    Cli::Serve(ServeArgs { model_path, port, host, quantize, format, context, prompt_reuse, api_key_file })
 }
 
 fn parse_bench(args: &[String]) -> Cli {
@@ -913,8 +993,8 @@ fn parse_bench(args: &[String]) -> Cli {
             "--save" => save = Some(take_val(args, &mut i, "--save")),
             "--format" => {
                 i += 1;
-                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0") {
-                    eprintln!("error: --format requires bf16, q8_0 or q4_0");
+                if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0" | "q5_0" | "q5_k") {
+                    eprintln!("error: --format requires bf16, q8_0, q4_0, q5_0 or q5_k");
                     process::exit(1);
                 }
                 format = Some(args[i].clone());
@@ -1099,6 +1179,7 @@ fn parse_brasa(args: &[String]) -> Cli {
         "bench" => parse_brasa_bench(&args[1..]),
         "info" => parse_brasa_info(&args[1..]),
         "probe" => parse_brasa_probe(&args[1..]),
+        "serve" => parse_brasa_serve(&args[1..]),
         other => {
             eprintln!("error: unknown brasa subcommand '{other}'");
             eprintln!();
@@ -1297,6 +1378,7 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--max-steps" => extra.max_steps = Some(take_val(args, &mut i, "--max-steps")),
             "--keep-last" => extra.keep_last = take_val(args, &mut i, "--keep-last"),
             "--resume" => extra.resume = Some(take_val(args, &mut i, "--resume")),
+            "--resume-allow-older" => extra.resume_allow_older = true,
             "--stop-at" => extra.stop_at = Some(take_val(args, &mut i, "--stop-at")),
             "--stop-file" => extra.stop_file = Some(take_val(args, &mut i, "--stop-file")),
             "--val-data2" => extra.val_data2 = Some(take_val(args, &mut i, "--val-data2")),
@@ -1305,8 +1387,12 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--sample-bytes" => extra.sample_bytes = Some(take_val(args, &mut i, "--sample-bytes")),
             "--total-steps" => extra.total_steps = Some(take_val(args, &mut i, "--total-steps")),
             "--warmup-steps" => extra.warmup_steps = Some(take_val(args, &mut i, "--warmup-steps")),
+            "--schedule" => extra.schedule = Some(take_val(args, &mut i, "--schedule")),
+            "--decay-from-step" => extra.decay_from_step = Some(take_val(args, &mut i, "--decay-from-step")),
+            "--decay-steps" => extra.decay_steps = Some(take_val(args, &mut i, "--decay-steps")),
             "--memory-slots-log2" => extra.memory_slots_log2 = Some(take_val(args, &mut i, "--memory-slots-log2")),
             "--val-data" => extra.val_data = Some(take_val(args, &mut i, "--val-data")),
+            "--bank" => extra.bank = Some(take_val(args, &mut i, "--bank")),
             "--val-every" => extra.val_every = Some(take_val(args, &mut i, "--val-every")),
             "--stress-mode" => {
                 let m: String = take_val(args, &mut i, "--stress-mode");
@@ -1356,7 +1442,9 @@ fn parse_brasa_train(args: &[String]) -> Cli {
             "--gemm-plan" => extra.gemm_plan = Some(take_val(args, &mut i, "--gemm-plan")),
             "--precision" => extra.precision = Some(take_val(args, &mut i, "--precision")),
             "--no-save" => extra.no_save = true,
+            "--attention-half" => extra.attention_half = true,
             "--no-recorded-step" => extra.no_recorded_step = true,
+            "--fast-train-kernels" => extra.fast_train_kernels = true,
             "--stress-threshold" => {
                 i += 1;
                 if i >= args.len() {
@@ -1450,10 +1538,13 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     let mut temperature: f32 = 0.8;
     let mut seed: u64 = 1;
     let (mut liquid_layers, mut liquid_frozen) = (0, false);
+    let (mut sampling, mut stops) = (None, Vec::new());
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--sampling" => sampling = Some(take_val::<String>(args, &mut i, "--sampling")),
+            "--stop" => stops.push(take_val::<String>(args, &mut i, "--stop")),
             "--checkpoint" => {
                 i += 1;
                 if i >= args.len() {
@@ -1531,9 +1622,70 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     });
 
     Cli::Brasa(BrasaArgs::Generate(BrasaGenerateArgs {
-        checkpoint, preset, config, liquid_layers, liquid_frozen, prompt, max_bytes, temperature, seed,
+        checkpoint, preset, config, liquid_layers, liquid_frozen, prompt, max_bytes, temperature, seed, sampling, stops,
     }))
 }
+
+fn parse_brasa_serve(args: &[String]) -> Cli {
+    if has_help(args) {
+        println!("{BRASA_SERVE_HELP}");
+        process::exit(0);
+    }
+    let mut a = BrasaServeArgs {
+        config: String::new(), checkpoint: String::new(), slots: 4, host: "127.0.0.1".into(), port: 8080, api_key_file: None,
+        reuse_max: 0, max_bytes_cap: 4096, request_timeout: 300, name: "brasa".into(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => a.config = take_val(args, &mut i, "--config"),
+            "--checkpoint" => a.checkpoint = take_val(args, &mut i, "--checkpoint"),
+            "--slots" => a.slots = take_val(args, &mut i, "--slots"),
+            "--host" => a.host = take_val(args, &mut i, "--host"),
+            "--port" => a.port = take_val(args, &mut i, "--port"),
+            "--api-key-file" => a.api_key_file = Some(take_val(args, &mut i, "--api-key-file")),
+            "--reuse-max" => a.reuse_max = take_val(args, &mut i, "--reuse-max"),
+            "--max-bytes-cap" => a.max_bytes_cap = take_val(args, &mut i, "--max-bytes-cap"),
+            "--request-timeout" => a.request_timeout = take_val(args, &mut i, "--request-timeout"),
+            "--name" => a.name = take_val(args, &mut i, "--name"),
+            other => {
+                eprintln!("error: unknown option '{other}' for brasa serve");
+                eprintln!();
+                eprintln!("{BRASA_SERVE_HELP}");
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+    if a.config.is_empty() || a.checkpoint.is_empty() || !(1..=8).contains(&a.slots) {
+        eprintln!("error: brasa serve needs --config and --checkpoint, and --slots from 1 to 8");
+        process::exit(1);
+    }
+    Cli::Brasa(BrasaArgs::Serve(a))
+}
+
+const BRASA_SERVE_HELP: &str = "\
+iara brasa serve -- serve a BRASA checkpoint with an OpenAI-style API
+
+USAGE:
+    iara brasa serve --config <cfg.json> --checkpoint <file.safetensors> [OPTIONS]
+
+    POST /v1/completions, POST /v1/chat/completions (stream, stop, max_tokens = bytes,
+    and the sampler settings of the llama.cpp server), GET /v1/models, /health, /metrics.
+    Chat turns are written \"Pergunta: ...\" and \"Resposta: ...\", as in the lessons.
+
+OPTIONS:
+    --slots <N>             Requests served at once, 1 to 8 (default 4)
+    --host <ADDR>           Default 127.0.0.1; any other address needs an API key
+    --port <N>              Default 8080
+    --api-key-file <PATH>   Key clients send as `Authorization: Bearer` (or IARA_API_KEY)
+    --reuse-max <N>         A prompt that extends a slot's text by at most N bytes reads only
+                            those bytes (default 0 = off). Single-user servers only: the
+                            reported cached_tokens and the latency tell a client whether
+                            another client's prompt and answer start its own prompt
+    --max-bytes-cap <N>     Most bytes per answer (default 4096)
+    --request-timeout <S>   Seconds per answer (default 300)
+    --name <NAME>           Model name in answers (default brasa)";
 
 fn parse_brasa_bench(args: &[String]) -> Cli {
     if has_help(args) {
@@ -1694,6 +1846,25 @@ fn parse_brasa_info(args: &[String]) -> Cli {
 mod tests {
     use super::*;
 
+    /// `--max-grad-norm` has one default, `iara_brasa::trainer::DEFAULT_MAX_GRAD_NORM`:
+    /// the help, the doc of the field and the value applied when the flag is
+    /// absent all say the same (the field doc once said 1.0 while 0 was applied).
+    #[test]
+    fn max_grad_norm_default_has_one_source() {
+        let default = iara_brasa::trainer::DEFAULT_MAX_GRAD_NORM;
+        assert_eq!(default, 0.0);
+        let help = BRASA_TRAIN_HELP.lines().find(|l| l.contains("--max-grad-norm")).expect("help line");
+        assert!(help.contains("0 or absent = no clipping"), "{help}");
+        let args_src = include_str!("args.rs");
+        let field = args_src.find("pub max_grad_norm: Option<f32>").expect("field");
+        let doc = &args_src[args_src[..field].rfind("pub ").unwrap_or(0)..field];
+        assert!(doc.contains("DEFAULT_MAX_GRAD_NORM") && !doc.contains("1.0"), "field doc: {doc}");
+        let cli_src = include_str!("commands/brasa.rs");
+        assert!(cli_src.contains("max_grad_norm.unwrap_or(iara_brasa::trainer::DEFAULT_MAX_GRAD_NORM)"),
+            "the CLI applies another default when the flag is absent");
+        assert_eq!(BrasaTrainArgs::default().max_grad_norm, None);
+    }
+
     #[test]
     fn experimental_options_are_labelled_and_off() {
         let at = |t: &str| BRASA_TRAIN_HELP.find(t).unwrap_or_else(|| panic!("{t} is not in the help"));
@@ -1701,8 +1872,30 @@ mod tests {
         for o in ["--stress-mode", "--garimpo ", "--liquid-layers", "--twins", "--memory-keys", "--count-memory", "--fit-mixer"] {
             assert!(at(o) > from, "{o}");
         }
-        for o in ["--output", "--resume", "--precision", "--no-save", "--gemm-plan"] { assert!(at(o) < from, "{o}"); }
+        for o in ["--output", "--resume", "--precision", "--no-save", "--gemm-plan", "--schedule", "--decay-from-step", "--decay-steps"] { assert!(at(o) < from, "{o}"); }
         let a = BrasaTrainArgs::default();
         assert!(a.twins.is_none() && a.memory_keys.is_none() && a.stress_mode.is_none() && a.garimpo.is_none() && a.liquid_layers == 0 && !a.count_memory);
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+
+    /// Prompt reuse is opt-in: by default no slot state is kept for a later
+    /// request (from a review: reuse tells one client what another one asked).
+    #[test]
+    fn brasa_serve_reuse_is_off_by_default() {
+        let args: Vec<String> = ["--config", "c.json", "--checkpoint", "w.safetensors"].iter().map(|s| s.to_string()).collect();
+        match parse_brasa_serve(&args) {
+            Cli::Brasa(BrasaArgs::Serve(a)) => assert_eq!(a.reuse_max, 0),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut on = args.clone();
+        on.extend(["--reuse-max".to_string(), "256".to_string()]);
+        match parse_brasa_serve(&on) {
+            Cli::Brasa(BrasaArgs::Serve(a)) => assert_eq!(a.reuse_max, 256),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

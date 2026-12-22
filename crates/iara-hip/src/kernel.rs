@@ -404,6 +404,17 @@ pub unsafe fn launch_kernel(
     if !args.matches(&kernel.signature) {
         return Err(args.mismatch(kernel));
     }
+    // Rule: an empty grid (n = 0 items) is a no-op: Ok, nothing launched, for
+    // every caller (grids computed as `n.div_ceil(b)` are 0 for n = 0). A kernel
+    // that must write something for n = 0 (a sum of nothing) needs its caller
+    // to write it.
+    if grid_is_empty(grid) && launch_shape_ok((1, 1, 1), block, shared_mem) {
+        EMPTY_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    // Contract: a launch HIP can run (no empty block, at most 1024
+    // threads per block, at most 64 KB of shared memory).
+    iara_contract::contract!(launch_shape_ok(grid, block, shared_mem), "{}: grid {grid:?} block {block:?} shared {shared_mem}", kernel.name);
     let func = kernel.func;
     unsafe {
         LAUNCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -433,11 +444,49 @@ pub unsafe fn launch_kernel(
     }
 }
 
+/// Launches skipped because their grid was empty (n = 0), see [`launch_kernel`].
+static EMPTY_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of launches skipped as empty (grid with a zero dimension) since start.
+pub fn empty_launch_count() -> u64 {
+    EMPTY_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a grid has a zero dimension (no block would run).
+#[inline]
+pub fn grid_is_empty(grid: (u32, u32, u32)) -> bool {
+    grid.0 == 0 || grid.1 == 0 || grid.2 == 0
+}
+
+/// Whether a grid and block shape can be launched: every dimension at least 1,
+/// at most 1024 threads per block, at most 64 KB of shared memory.
+pub fn launch_shape_ok(grid: (u32, u32, u32), block: (u32, u32, u32), shared_mem: u32) -> bool {
+    let threads = block.0 as u128 * block.1 as u128 * block.2 as u128;
+    grid.0 >= 1 && grid.1 >= 1 && grid.2 >= 1 && (1..=1024).contains(&threads) && shared_mem <= 65_536
+}
+
 /// Blocks of a 1-D grid-stride launch over `n` items, capped at
-/// [`max_grid_blocks`].
+/// [`max_grid_blocks`]; 0 for `n = 0` (an empty launch, a no-op in
+/// [`launch_kernel`]).
+///
+/// Contract: `block > 0`, and the `int` index of `GS_LOOP` never wraps. The
+/// loop runs `i < n; i += grid*block`, so its last increment reaches at most
+/// `n - 1 + grid*block`, which must stay `<= i32::MAX`:
+/// `n + grid*block <= i32::MAX + 1` (see [`gs_loop_fits`]).
 #[inline]
 pub fn grid_1d(n: usize, block: u32) -> u32 {
-    n.div_ceil(block as usize).clamp(1, max_grid_blocks() as usize) as u32
+    iara_contract::contract!(block > 0, "1-D launch over {n} items with blocks of {block}");
+    let grid = n.div_ceil(block as usize).min(max_grid_blocks() as usize);
+    iara_contract::contract!(gs_loop_fits(n, grid as u64 * block as u64),
+        "1-D launch over {n} items with {grid} blocks of {block}: the int index of GS_LOOP would wrap");
+    grid as u32
+}
+
+/// Whether a grid-stride loop `for (int i = tid; i < n; i += stride)` over `n`
+/// items with `stride` threads stays inside `int`: `n - 1 + stride <= i32::MAX`.
+#[inline]
+pub fn gs_loop_fits(n: usize, stride: u64) -> bool {
+    n == 0 || (n as u128 - 1 + stride as u128) <= i32::MAX as u128
 }
 
 /// Convenience: 1-D grid-stride launch over `n` items with a fixed block size.
@@ -491,5 +540,64 @@ mod tests {
         // Same start address, different length: a different name.
         assert!(cache.get("module", &names[10][..8]).is_none());
         assert!(cache.get("other", names[0]).is_none());
+    }
+
+    /// Contract of every launch: thousands of random shapes, the check agrees
+    /// with the definition (dims >= 1, 1..=1024 threads, <= 64 KB shared).
+    #[test]
+    fn launch_shapes() {
+        let mut r = iara_contract::TestRng::new(51);
+        let dim = |r: &mut iara_contract::TestRng| [0u32, 1, 2, 7, 32, 64, 256, 1024, 2048, u32::MAX][r.below(10)];
+        for _ in 0..20_000 {
+            let g = (dim(&mut r), dim(&mut r), dim(&mut r));
+            let b = (dim(&mut r), dim(&mut r), dim(&mut r));
+            let sh = [0u32, 1024, 65_536, 65_537, u32::MAX][r.below(5)];
+            let threads = b.0 as u128 * b.1 as u128 * b.2 as u128;
+            let want = g.0 > 0 && g.1 > 0 && g.2 > 0 && threads > 0 && threads <= 1024 && sh <= 65_536;
+            assert_eq!(launch_shape_ok(g, b, sh), want, "{g:?} {b:?} {sh}");
+        }
+    }
+
+    /// Contract: a 1-D launch whose `GS_LOOP` index would wrap is refused; the
+    /// bound is exact (`n + grid*block = i32::MAX + 1` passes, one more fails).
+    #[test]
+    fn grid_1d_refuses_int_overflow() {
+        MAX_GRID_BLOCKS.store(1280, std::sync::atomic::Ordering::Relaxed);
+        let stride = 1280usize * 256;
+        let top = i32::MAX as usize + 1 - stride;
+        assert_eq!(grid_1d(top, 256), 1280);
+        // Simulate the last steps of the loop in 64-bit: the largest index reached stays in int.
+        let last_i = (top - 1) / stride * stride + (top - 1) % stride;
+        assert!(last_i + stride <= i32::MAX as usize);
+        assert!(std::panic::catch_unwind(|| grid_1d(top + 1, 256)).is_err());
+        assert!(std::panic::catch_unwind(|| grid_1d(i32::MAX as usize, 256)).is_err(), "the old bound n <= i32::MAX was too loose");
+        // Uncapped grids: stride >= n, so n is bounded near 2^30.
+        assert!(gs_loop_fits(1 << 30, 1 << 30));
+        assert!(!gs_loop_fits((1 << 30) + 1, 1 << 30));
+        assert!(std::panic::catch_unwind(|| grid_1d(10, 0)).is_err());
+        assert_eq!(grid_1d(0, 256), 0, "n = 0: empty grid");
+        assert_eq!(grid_1d(1, 256), 1);
+    }
+
+    /// Rule: an empty grid (n = 0) returns Ok without launching (no HIP call,
+    /// the launch counter does not move); a bad block is still refused, and an
+    /// argument mismatch is still an error.
+    #[test]
+    fn an_empty_grid_is_a_no_op() {
+        let k = Kernel { module: "m", name: "k", func: ptr::null_mut(), signature: Signature { count: 1, pointers: 0, words: 0b1 } };
+        let before = launch_count();
+        let skipped = empty_launch_count();
+        for grid in [(0, 1, 1), (4, 0, 1), (1, 1, 0)] {
+            unsafe { launch_kernel(&k, grid, (256, 1, 1), 0, ptr::null_mut(), &mut Args::new().i32(0)).unwrap(); }
+        }
+        assert_eq!(launch_count(), before);
+        assert_eq!(empty_launch_count(), skipped + 3);
+        assert!(unsafe { launch_kernel(&k, (0, 1, 1), (256, 1, 1), 0, ptr::null_mut(), &mut Args::new()) }.is_err(), "arguments");
+        assert!(std::panic::catch_unwind(|| unsafe {
+            launch_kernel(&k, (0, 1, 1), (0, 1, 1), 0, ptr::null_mut(), &mut Args::new().i32(0))
+        }).is_err(), "empty block");
+        assert!(std::panic::catch_unwind(|| unsafe {
+            launch_kernel(&k, (0, 1, 1), (2048, 1, 1), 0, ptr::null_mut(), &mut Args::new().i32(0))
+        }).is_err(), "too many threads");
     }
 }

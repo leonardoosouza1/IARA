@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn mmap_round_trip() {
-        let dir = std::env::temp_dir().join("iara_data_mmap_test");
+        let dir = crate::test_scratch().join("iara_data_mmap_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tokens.bin");
 
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn mmap_empty_file_error() {
-        let dir = std::env::temp_dir().join("iara_data_mmap_empty");
+        let dir = crate::test_scratch().join("iara_data_mmap_empty");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("empty.bin");
         File::create(&path).unwrap();
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn mmap_u16_slice() {
-        let dir = std::env::temp_dir().join("iara_data_mmap_u16");
+        let dir = crate::test_scratch().join("iara_data_mmap_u16");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tokens16.bin");
 

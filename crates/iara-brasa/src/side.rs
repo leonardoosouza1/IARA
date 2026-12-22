@@ -50,6 +50,8 @@ pub struct Layout {
     pub t: usize,
     /// Candidates present.
     pub copy: bool,
+    /// Candidates from the byte bank (`bank_mix::BANK_REC` values per position instead of 4).
+    pub bank: bool,
     /// Levels above the bytes (the hippocampus needs the first one).
     pub coarse: usize,
     /// The mark of windows that may not be remembered is present.
@@ -60,10 +62,10 @@ impl Layout {
     /// Layout that `arch` needs for windows of `t` bytes.
     pub fn new(arch: &ArchConfig, t: usize) -> Self {
         let mark = arch.hippo != Hippo::Off;
-        Self { t, copy: arch.copier != Copier::Off, coarse: arch.coarse.max(mark as usize), mark }
+        Self { t, copy: arch.copier != Copier::Off, bank: arch.copier.is_bank(), coarse: arch.coarse.max(mark as usize), mark }
     }
     fn blocks_at(&self) -> usize {
-        if self.copy { CANDIDATES * self.t } else { 0 }
+        if self.bank { crate::bank_mix::BANK_REC * self.t } else if self.copy { CANDIDATES * self.t } else { 0 }
     }
     /// Offsets of `closed` and `end` between level `l` and `l + 1`.
     pub fn level(&self, l: usize) -> (usize, usize) {
@@ -175,6 +177,7 @@ fn blocks(x: &[u8], cut: Cut, table: Option<&SurpriseTable>, lay: &Layout, rec: 
 }
 
 /// Reusable tables of the match finder.
+#[derive(Clone)]
 pub struct Finder { head: Vec<u16>, prev: Vec<u16>, table: Option<Arc<SurpriseTable>>, 
     /// Text of which windows may hold no passage, to be remembered.
     pub held_out: Option<Arc<HeldOut>> }
@@ -250,7 +253,11 @@ pub fn fill(arch: &ArchConfig, bytes: &[u8], stride: usize, b: usize, t: usize, 
     let lay = Layout::new(arch, t);
     for (k, rec) in out[..b * lay.len()].chunks_exact_mut(lay.len()).enumerate() {
         let x = &bytes[k * stride..k * stride + t];
-        if lay.copy { finder.candidates(x, arch.copier == Copier::Shuffled, &mut rec[..CANDIDATES * t]); }
+        if lay.bank {
+            crate::bank_mix::window_records(x, if arch.copier == Copier::BankShifted { arch.bank_lag } else { 0 }, &mut rec[..crate::bank_mix::BANK_REC * t]);
+        } else if lay.copy {
+            finder.candidates(x, arch.copier == Copier::Shuffled, &mut rec[..CANDIDATES * t]);
+        }
         if lay.coarse > 0 { blocks(x, arch.cut, finder.table.as_deref(), &lay, rec); }
         if lay.mark {
             let window = &bytes[k * stride..(k * stride + t + 1).min(bytes.len())];

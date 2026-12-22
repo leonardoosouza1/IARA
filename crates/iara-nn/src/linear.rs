@@ -126,8 +126,9 @@ impl Linear {
 
     /// Set pre-quantized Q4_0 weight bytes already on the GPU.
     ///
-    /// The caller is responsible for quantizing + uploading. This is typically
-    /// called from `TransformerModel::quantize_weights()` in `iara-train`.
+    /// The caller is responsible for quantizing + uploading. Only
+    /// `TransformerModel::quantize_weights()` in `iara-train` calls it, and
+    /// nothing calls that today.
     pub fn set_quant(&mut self, ptr: GpuPtr, byte_count: usize, qtype: QuantType, n_elements: usize) {
         self.quant = Some(QuantWeight {
             ptr,

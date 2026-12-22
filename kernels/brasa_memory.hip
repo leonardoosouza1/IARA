@@ -530,49 +530,54 @@ void bm_feat_grad(const float* __restrict__ dalpha, const float* __restrict__ fe
 
 // ---- alpha[n] = h[n] . w + b;  logits[n] = ms * logits[n] + alpha[n] * logp[n] ----
 // alone != 0: alpha = 1 and ms = 0 (the memory by itself).
-extern "C" __global__ __launch_bounds__(256, 4)
-void bm_alpha_mix(float* __restrict__ logits, const float* __restrict__ logp, const float* __restrict__ h,
-                  const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ alpha,
-                  const float* __restrict__ feat, const float* __restrict__ u, int N, int D, int alone) {
+template <class S>
+BM_INLINE void bm_alpha_mix_t(typename S::T* __restrict__ logits, const float* __restrict__ logp, const typename S::T* __restrict__ h,
+                              const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ alpha,
+                              const float* __restrict__ feat, const float* __restrict__ u, int N, int D, int alone) {
     const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
     const float ms = alone ? 0.f : 1.f;
     for (int n = blockIdx.x * wpb + threadIdx.x / WAVE; n < N; n += gridDim.x * wpb) {
         float a = 0.f;
-        for (int d = lane; d < D; d += WAVE) a += h[(size_t)n * D + d] * w[d];
+        for (int d = lane; d < D; d += WAVE) a += S::load(h + (size_t)n * D + d) * w[d];
         a = alone ? 1.f : wave_sum_f32(a) + b[0];
         if (feat && !alone)
             for (int j = 0; j < BM_FEATS; j++) a += feat[(size_t)n * BM_FEATS + j] * u[j];
         if (lane == 0) alpha[n] = a;
         for (int c = lane; c < BM_V; c += WAVE) {
             const size_t i = (size_t)n * BM_V + c;
-            logits[i] = ms * logits[i] + a * logp[i];
+            S::store(logits + i, ms * S::load(logits + i) + a * logp[i]);
         }
     }
 }
 
 // ---- dalpha[n] = sum_c dlogits[n, c] * logp[n, c];  dh[n] += dalpha[n] * w (dh may be NULL) ----
-extern "C" __global__ __launch_bounds__(256, 4)
-void bm_alpha_bwd(const float* __restrict__ dlogits, const float* __restrict__ logp, const float* __restrict__ w,
-                  float* __restrict__ dh, float* __restrict__ dalpha, int N, int D) {
+// 16-bit modes: dlogits and dh (the gradient of the final norm's output) are in the format of the products;
+// dlogits carries the loss scale, and so do dalpha, dh and the gradients.
+template <class S>
+BM_INLINE void bm_alpha_bwd_t(const typename S::T* __restrict__ dlogits, const float* __restrict__ logp, const float* __restrict__ w,
+                              typename S::T* __restrict__ dh, float* __restrict__ dalpha, int N, int D) {
     const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
     for (int n = blockIdx.x * wpb + threadIdx.x / WAVE; n < N; n += gridDim.x * wpb) {
         float a = 0.f;
-        for (int c = lane; c < BM_V; c += WAVE) a += dlogits[(size_t)n * BM_V + c] * logp[(size_t)n * BM_V + c];
+        for (int c = lane; c < BM_V; c += WAVE) a += S::load(dlogits + (size_t)n * BM_V + c) * logp[(size_t)n * BM_V + c];
         a = wave_sum_f32(a);
         if (lane == 0) dalpha[n] = a;
         if (dh)
-            for (int d = lane; d < D; d += WAVE) dh[(size_t)n * D + d] += a * w[d];
+            for (int d = lane; d < D; d += WAVE) {
+                typename S::T* p = dh + (size_t)n * D + d;
+                S::store(p, S::load(p) + a * w[d]);
+            }
     }
 }
 
 // ---- gw[d] = sum_n dalpha[n] * h[n, d];  gb = sum_n dalpha[n], one wave per output ----
-extern "C" __global__ __launch_bounds__(256, 4)
-void bm_alpha_grad(const float* __restrict__ dalpha, const float* __restrict__ h, float* __restrict__ gw,
-                   float* __restrict__ gb, int N, int D, int acc) {
+template <class S>
+BM_INLINE void bm_alpha_grad_t(const float* __restrict__ dalpha, const typename S::T* __restrict__ h, float* __restrict__ gw,
+                               float* __restrict__ gb, int N, int D, int acc) {
     const int lane = threadIdx.x & (WAVE - 1), wpb = blockDim.x / WAVE;
     for (int d = blockIdx.x * wpb + threadIdx.x / WAVE; d <= D; d += gridDim.x * wpb) {
         float s = 0.f;
-        for (int n = lane; n < N; n += WAVE) s += dalpha[n] * (d < D ? h[(size_t)n * D + d] : 1.f);
+        for (int n = lane; n < N; n += WAVE) s += dalpha[n] * (d < D ? S::load(h + (size_t)n * D + d) : 1.f);
         s = wave_sum_f32(s);
         if (lane == 0) {
             float* o = d < D ? gw + d : gb;
@@ -596,6 +601,18 @@ BM_KERNEL void bm_scatter##X(const S::T* __restrict__ dH, const int* __restrict_
     long long* __restrict__ grad, int* __restrict__ touched, const float* __restrict__ conf,                 \
     const float* __restrict__ ls, int N, int log2r) {                                                        \
     bm_scatter_t<S>(dH, rows, grad, touched, conf, ls, N, log2r);                                            \
+}                                                                                                            \
+BM_KERNEL void bm_alpha_mix##X(S::T* __restrict__ logits, const float* __restrict__ logp,                    \
+    const S::T* __restrict__ h, const float* __restrict__ w, const float* __restrict__ b,                    \
+    float* __restrict__ alpha, const float* __restrict__ feat, const float* __restrict__ u,                  \
+    int N, int D, int alone) { bm_alpha_mix_t<S>(logits, logp, h, w, b, alpha, feat, u, N, D, alone); }      \
+BM_KERNEL void bm_alpha_bwd##X(const S::T* __restrict__ dlogits, const float* __restrict__ logp,             \
+    const float* __restrict__ w, S::T* __restrict__ dh, float* __restrict__ dalpha, int N, int D) {          \
+    bm_alpha_bwd_t<S>(dlogits, logp, w, dh, dalpha, N, D);                                                   \
+}                                                                                                            \
+BM_KERNEL void bm_alpha_grad##X(const float* __restrict__ dalpha, const S::T* __restrict__ h,                \
+    float* __restrict__ gw, float* __restrict__ gb, int N, int D, int acc) {                                 \
+    bm_alpha_grad_t<S>(dalpha, h, gw, gb, N, D, acc);                                                        \
 }
 #define BM_RESIDUAL(X, S)                                                                                    \
 BM_KERNEL void bm_gated_residual##X(float* __restrict__ res, const float* __restrict__ bias,                 \

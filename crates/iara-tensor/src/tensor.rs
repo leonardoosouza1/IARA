@@ -133,8 +133,12 @@ impl Tensor {
 
     /// Allocate a zero-filled tensor on the device.
     pub fn zeros(shape: &[usize], dtype: DType) -> Result<Self, TensorError> {
-        let len = shape.iter().product::<usize>().max(1);
-        let size_bytes = len * dtype.size_of();
+        // Contract: the element and byte counts do not wrap (a wrapped count
+        // would allocate a small buffer that kernels then overrun).
+        let size_bytes = checked_numel(shape)
+            .and_then(|n| n.max(1).checked_mul(dtype.size_of()))
+            .ok_or_else(|| TensorError::Hip(format!("shape {shape:?} of {dtype:?} overflows the address space")))?;
+        let len = size_bytes / dtype.size_of();
         let ptr: *mut u8 = unsafe {
             iara_hip::hip_malloc::<u8>(size_bytes).map_err(hip_err)?
         };
@@ -265,7 +269,7 @@ impl Tensor {
         shape: Vec<usize>,
         dtype: DType,
     ) -> Self {
-        let len = shape.iter().product::<usize>().max(1);
+        let len = checked_numel(&shape).expect("tensor shape overflows").max(1);
         let strides = compute_strides(&shape);
         Self {
             ptr,
@@ -292,7 +296,7 @@ impl Tensor {
         shape: Vec<usize>,
         dtype: DType,
     ) -> Self {
-        let len = shape.iter().product::<usize>().max(1);
+        let len = checked_numel(&shape).expect("tensor shape overflows").max(1);
         let strides = compute_strides(&shape);
         Self {
             ptr,
@@ -410,7 +414,7 @@ impl Tensor {
     /// Returns [`TensorError::ReshapeInvalid`] if the new shape has a
     /// different element count.
     pub fn reshape(&mut self, new_shape: &[usize]) -> Result<(), TensorError> {
-        let new_len: usize = new_shape.iter().product();
+        let new_len = checked_numel(new_shape).unwrap_or(usize::MAX);
         if new_len != self.len {
             return Err(TensorError::ReshapeInvalid {
                 old_len: self.len,
@@ -439,7 +443,7 @@ impl Tensor {
     /// Panics if the range is out of bounds.
     pub fn slice(&self, offset: usize, len: usize) -> TensorView<'_> {
         assert!(
-            offset + len <= self.len,
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
             "slice({offset}, {len}) out of bounds (tensor len={})",
             self.len
         );
@@ -609,6 +613,11 @@ impl std::fmt::Debug for Tensor {
     }
 }
 
+/// Element count of `shape`, `None` when the product overflows.
+pub fn checked_numel(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,5 +698,20 @@ mod tests {
             Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 3], DType::F32)
         };
         assert_eq!(t.backing(), TensorBacking::Owned);
+    }
+
+    /// Contract: sizes that overflow are errors before anything is allocated
+    /// (no GPU is touched by these calls).
+    #[test]
+    fn overflowing_shapes_are_refused() {
+        assert!(Tensor::zeros(&[usize::MAX, 2], DType::F32).is_err());
+        assert!(Tensor::zeros(&[usize::MAX / 2 + 1], DType::F32).is_err());
+        assert_eq!(checked_numel(&[3, 0, usize::MAX]), Some(0));
+        let mut t = unsafe { Tensor::from_raw_parts(std::ptr::null_mut(), vec![2, 3], DType::F32) };
+        assert!(t.reshape(&[usize::MAX, 3]).is_err());
+        let r = std::panic::catch_unwind(|| t.slice(usize::MAX, 2).len());
+        let msg = r.unwrap_err().downcast::<String>().map(|m| *m).unwrap_or_default();
+        assert!(msg.contains("out of bounds"), "{msg}");
+        std::mem::forget(t);
     }
 }

@@ -1,0 +1,15 @@
+# n == capacity gradient hashes of the single-sequence path, recorded with the code BEFORE the short-sequence fix
+# (main c7d71e1) by tests/gpu_short_after_long.rs in record mode: IARA_GOLDEN_RECORD=<file>.
+# Line: <gpu arch>/wave<n> <blocks>/recompute=<b>/scaled=<b> <fnv-1a 64 of the gradient>
+gfx1030/wave32 RmsGqaSwiglu/recompute=false/scaled=false 122fd0449e3edc9c
+gfx1030/wave32 RmsGqaSwiglu/recompute=false/scaled=true 9389a5f884a0edbf
+gfx1030/wave32 RmsGqaSwiglu/recompute=true/scaled=false 122fd0449e3edc9c
+gfx1030/wave32 RmsGqaSwiglu/recompute=true/scaled=true 9389a5f884a0edbf
+gfx1030/wave32 LnMhaStandard/recompute=false/scaled=false aa77a1aa751dfdf6
+gfx1030/wave32 LnMhaStandard/recompute=false/scaled=true 8aeda1cc937f6a79
+gfx1030/wave32 LnMhaStandard/recompute=true/scaled=false aa77a1aa751dfdf6
+gfx1030/wave32 LnMhaStandard/recompute=true/scaled=true 8aeda1cc937f6a79
+gfx1030/wave32 RmsMhaSwiglu/recompute=false/scaled=false 19cc95d6aa25692c
+gfx1030/wave32 RmsMhaSwiglu/recompute=false/scaled=true 7c37919d5b93083c
+gfx1030/wave32 RmsMhaSwiglu/recompute=true/scaled=false 19cc95d6aa25692c
+gfx1030/wave32 RmsMhaSwiglu/recompute=true/scaled=true 7c37919d5b93083c

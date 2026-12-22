@@ -70,12 +70,15 @@ impl GpuPtr {
 /// and a hipBLAS handle. Initialized once per training/inference session.
 ///
 /// **Not `Send` or `Sync`** — GPU state is bound to the creating thread.
-/// All kernel launches go through the default (null) stream.
+/// Kernel launches go through the default (null) stream, except inside
+/// [`record_step`](Self::record_step), which launches on its capture stream.
 pub struct GpuContext {
     /// GPU device ordinal.
     device_id: i32,
     /// hipBLAS handle for GEMM dispatch.
-    blas: BlasHandle,
+    /// Created on first use: kernel-only users (the quantised inference engine) never
+    /// pay for loading hipBLAS/rocBLAS (time and host memory at start-up).
+    blas: std::sync::OnceLock<BlasHandle>,
     /// Loaded HIP code-object modules, keyed by name (e.g. "norm", "activation").
     modules: HashMap<String, Module>,
     /// Cached kernel handles and parameter lists, keyed by name-literal address.
@@ -115,8 +118,6 @@ impl GpuContext {
         crate::device::set_wait_mode(crate::device::WaitMode::from_env())?;
         kernel::set_grid_device(device_id);
 
-        let blas = BlasHandle::new()?;
-
         let mut modules = HashMap::with_capacity(kernel_modules.len());
         for &(name, bytes) in kernel_modules {
             let module = Module::from_bytes_named(name, bytes).map_err(|e| HipError::Hip {
@@ -134,7 +135,7 @@ impl GpuContext {
 
         Ok(Self {
             device_id,
-            blas,
+            blas: std::sync::OnceLock::new(),
             modules,
             func_cache: FuncCache::new(),
             wave_size,
@@ -148,7 +149,7 @@ impl GpuContext {
 
     /// Reference to the hipBLAS handle (for direct BLAS calls).
     pub fn blas(&self) -> &BlasHandle {
-        &self.blas
+        self.blas.get_or_init(|| BlasHandle::new().expect("hipBLAS handle creation failed"))
     }
 
     /// Wave size of the loaded kernels.
@@ -174,17 +175,25 @@ impl GpuContext {
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<(crate::stream::RecordedStep, R)> {
+        // Create the BLAS handle (lazy) before capturing: not inside the recording.
+        let _ = self.blas();
         let out = unsafe {
+            // SAFETY: `stream` is the capture stream that `record` keeps alive for
+            // the whole closure; the handle is put back on the default stream
+            // (null) before the closure returns.
             crate::stream::RecordedStep::record(|stream| {
-                self.blas.set_stream(stream)?;
+                self.blas().set_stream(stream)?;
                 let out = body(self);
-                self.blas.set_stream(ptr::null_mut())?;
+                self.blas().set_stream(ptr::null_mut())?;
                 out
             })
         };
         if out.is_err() {
             // `body` may have left early through the error path.
-            let _ = self.blas.set_stream(ptr::null_mut());
+            if let Some(b) = self.blas.get() {
+                // SAFETY: null is the default stream.
+                let _ = unsafe { b.set_stream(ptr::null_mut()) };
+            }
         }
         out
     }
@@ -330,6 +339,7 @@ impl GpuContext {
     /// Both `src` and `dst` must be valid device allocations of at least
     /// `n_bytes` bytes.
     pub unsafe fn copy_d2d(&self, src: GpuPtr, dst: GpuPtr, n_bytes: usize) -> Result<()> {
+        iara_contract::contract_nonnull!(n_bytes; src, dst);
         unsafe {
             crate::error::hip_check(ffi::hipMemcpy(
                 dst.0,
@@ -390,7 +400,7 @@ impl GpuContext {
 
         unsafe {
             crate::blas::sgemm_strided(
-                &self.blas,
+                self.blas(),
                 trans_a,
                 trans_b,
                 mi,
@@ -452,7 +462,8 @@ impl GpuContext {
     /// - `w`: `[n, k]` weight matrix, row-major.
     /// - `bias`: `[n]` bias vector, or null pointer to skip.
     /// - `y`: `[n]` output vector.
-    /// - `k` must be <= 4096 (LDS constraint: 16 KB).
+    /// - `x` lives in dynamic LDS (`4 * k` bytes): `k` <= 16384 (64 KB on RDNA2
+    ///   and CDNA). Larger `k` is refused before the launch; use `gemv_f32`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemv_shmem_f32(
         &mut self,
@@ -465,7 +476,7 @@ impl GpuContext {
     ) -> Result<()> {
         let warps_per_block = BLOCK as usize / self.wave_size() as usize;
         let grid_x = ((n + warps_per_block - 1) / warps_per_block).min(kernel::max_grid_blocks() as usize) as u32;
-        let shared_bytes = k * std::mem::size_of::<f32>();
+        let shared_bytes = gemv_shmem_lds_bytes(k)?;
         let mut args = Args::new()
             .ptr(x.0 as *const f32)
             .ptr(w.0 as *const f32)
@@ -893,8 +904,7 @@ impl GpuContext {
         n_heads: usize,
         d_head: usize,
     ) -> Result<()> {
-        debug_assert!(d_head % 2 == 0, "rope_fwd: d_head must be even");
-        let total = batch * seq_len * n_heads * (d_head / 2);
+        let total = rope_items(data, cos_cache, sin_cache, batch, seq_len, n_heads, d_head);
         // Kernel signature: (float* data, const float* cos_cache,
         //                     const float* sin_cache,
         //                     int batch, int seq_len, int n_heads, int d_head)
@@ -926,7 +936,7 @@ impl GpuContext {
         n_heads: usize,
         d_head: usize,
     ) -> Result<()> {
-        let total = batch * seq_len * n_heads * (d_head / 2);
+        let total = rope_items(grad, cos_cache, sin_cache, batch, seq_len, n_heads, d_head);
         let mut args = Args::new()
             .ptr_mut(grad.0 as *mut f32)
             .ptr(cos_cache.0 as *const f32)
@@ -2355,6 +2365,26 @@ impl GpuContext {
         unsafe { crate::memory::hip_h2d(device.0 as *mut u8, host) }
     }
 
+    /// Start copying raw bytes from host to device on the default stream and return
+    /// without waiting. From pinned host memory ([`PinnedBuffer`](crate::memory::PinnedBuffer))
+    /// the copy runs while the host works; from pageable memory HIP may stage it and
+    /// return later. Call [`wait_copies`](Self::wait_copies) before reusing `host`.
+    ///
+    /// # Safety
+    /// `device` must point to an allocation large enough for `host.len()` bytes, and
+    /// `host` must stay allocated and unmodified until `wait_copies` (or a full device
+    /// synchronisation) has returned.
+    pub unsafe fn copy_h2d_bytes_async(&self, host: &[u8], device: GpuPtr) -> Result<()> {
+        unsafe { crate::memory::hip_h2d_async(device.0 as *mut u8, host, ptr::null_mut()) }
+    }
+
+    /// Block the host until everything issued on the default stream (the copies of
+    /// [`copy_h2d_bytes_async`](Self::copy_h2d_bytes_async) included) has completed.
+    pub fn wait_copies(&self) -> Result<()> {
+        // SAFETY: null is the default stream.
+        unsafe { crate::stream::stream_synchronize(ptr::null_mut()) }
+    }
+
     /// Copy `host.len()` u16 values from host to device.
     ///
     /// # Safety
@@ -3144,7 +3174,7 @@ impl GpuContext {
         // Row-major -> column-major: A and B swap places, transposes carry over.
         let status = unsafe {
             ffi::hipblasGemmEx(
-                self.blas.as_raw(),
+                self.blas().as_raw(),
                 op(trans_b),
                 op(trans_a),
                 ni,
@@ -3170,5 +3200,46 @@ impl GpuContext {
         } else {
             Err(HipError::Hip { code: status, msg: format!("gemm_f16 [{m} x {n} x {k}]: hipBLAS status {status}") })
         }
+    }
+}
+
+/// Contract of both RoPE launches (the null cache of an earlier bug): data and
+/// both caches non-null, an even non-zero head width, and an item count that
+/// fits the kernel's `int` index. Returns the item count.
+#[allow(clippy::too_many_arguments)]
+fn rope_items(data: GpuPtr, cos: GpuPtr, sin: GpuPtr, batch: usize, seq_len: usize, n_heads: usize, d_head: usize) -> usize {
+    let total = batch.checked_mul(seq_len).and_then(|x| x.checked_mul(n_heads)).and_then(|x| x.checked_mul(d_head / 2));
+    iara_contract::contract!(d_head > 0 && d_head.is_multiple_of(2), "RoPE head width {d_head} must be even");
+    iara_contract::contract!(total.is_some_and(|t| t <= i32::MAX as usize), "RoPE over {batch}x{seq_len}x{n_heads}x{d_head} overflows");
+    let total = total.unwrap_or(0);
+    iara_contract::contract_nonnull!(total; data, cos, sin);
+    total
+}
+
+/// LDS bytes of `gemv_shmem_f32` for an input of `k` floats: refused when the
+/// whole vector does not fit the 64 KB of LDS of RDNA2/CDNA, or `k` is 0.
+pub fn gemv_shmem_lds_bytes(k: usize) -> Result<usize> {
+    const MAX_LDS_BYTES: usize = 65536;
+    match k.checked_mul(std::mem::size_of::<f32>()) {
+        Some(bytes) if k > 0 && bytes <= MAX_LDS_BYTES => Ok(bytes),
+        _ => Err(HipError::Hip {
+            code: -1,
+            msg: format!("gemv_shmem_f32: k={k} needs 1 to {} floats of LDS (limit {MAX_LDS_BYTES} bytes); use gemv_f32", MAX_LDS_BYTES / 4),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod gemv_shmem_size_tests {
+    use super::gemv_shmem_lds_bytes;
+
+    /// The callers use k <= 5120 (20 KB); the limit is the 64 KB of LDS.
+    #[test]
+    fn lds_size_is_checked_before_the_launch() {
+        assert_eq!(gemv_shmem_lds_bytes(5120).unwrap(), 20480);
+        assert_eq!(gemv_shmem_lds_bytes(16384).unwrap(), 65536);
+        assert!(gemv_shmem_lds_bytes(16385).is_err());
+        assert!(gemv_shmem_lds_bytes(0).is_err());
+        assert!(gemv_shmem_lds_bytes(usize::MAX).is_err());
     }
 }

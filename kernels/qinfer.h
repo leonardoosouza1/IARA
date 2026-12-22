@@ -12,7 +12,13 @@
 //   Q8_0 : 1 header quad (8 x f16 scale)                             + 16 byte quads
 //   Q6_K : 1 header quad (16 x i8 scale) + 8 low-nibble quads + 4 high-2-bit quads,
 //          and one f16 `d` per (super-block, row) after the last super-block
+//   Q5_K : the 9 quads of Q4_K + 2 high-bit quads (one 32-bit word per 32 columns)
+//   Q5_0 : the 9 quads of Q4_0 + 2 high-bit quads (one 32-bit word per 32 columns)
 //   BF16 / F16 : 32 quads, no header
+// High-bit word of 32 columns: column `8 g + c` (g = 0..3 the code word, c = 0..7) sits
+// in nibble slot n of word g (see below); its fifth bit is bit `8 (n >> 1) + 2 g + (n & 1)`,
+// so `(H >> (2 g)) & 0x01010101` lines up with the low-nibble bytes of word g and
+// `(H >> (2 g + 1)) & 0x01010101` with the high-nibble bytes.
 // Codes are stored unsigned (zero points are applied through column sums of x).
 // Nibble k of a word holds column 2k, nibble k+4 holds column 2k+1 (k = 0..3).
 //
@@ -33,8 +39,10 @@
 #define QT_Q6K  1
 #define QT_Q4_0 2
 #define QT_Q8_0 3
-#define QT_BF16 4
-#define QT_F16  5
+#define QT_Q5K  4
+#define QT_Q5_0 5
+#define QT_BF16 6
+#define QT_F16  7
 
 #define STEP_WORDS 4  // u32 words per step record, see qi_embed
 #define QMAX_WAVES (1024 / WAVE)
@@ -98,9 +106,23 @@ __device__ __forceinline__ float dot16_q6(unsigned int w0, unsigned int w1, unsi
     return a;
 }
 
+// 16 columns of 5-bit codes: two low-nibble words (code words g0 and g0 + 1) plus the
+// high-bit word H of their 32 columns.
+__device__ __forceinline__ float dot16_q5(float a, unsigned int w0, unsigned int w1, unsigned int H, int g0,
+                                          const vf16& x) {
+    const unsigned int m = 0x0F0F0F0Fu, b = 0x01010101u;
+    const int s = 2 * g0;
+    a = dot8(a, (w0 & m) | (((H >> s) & b) << 4), ((w0 >> 4) & m) | (((H >> (s + 1)) & b) << 4), x, 0);
+    a = dot8(a, (w1 & m) | (((H >> (s + 2)) & b) << 4), ((w1 >> 4) & m) | (((H >> (s + 3)) & b) << 4), x, 8);
+    return a;
+}
+
+// Quads per super-block of each type (compile-time form for templates).
+#define QUADS(T) ((T) == QT_Q6K ? 13 : (T) == QT_Q8_0 ? 17 : (T) >= QT_BF16 ? 32 : ((T) == QT_Q5K || (T) == QT_Q5_0) ? 11 : 9)
+
 // Number of quads per super-block of each type.
 __device__ __forceinline__ int quads_per_sb(int type) {
-    return type == QT_Q6K ? 13 : type == QT_Q8_0 ? 17 : type >= QT_BF16 ? 32 : 9;
+    return QUADS(type);
 }
 
 // One row (= one lane) of a packed group times K input vectors, over super-blocks w, w+W,
@@ -114,17 +136,18 @@ __device__ __forceinline__ void row_dot_t(const uint4* __restrict__ g, const flo
     sfptr s16 = as_scalar(sp);
     const int nsb = (cols + 255) >> 8;
     const int nblk = cols >> 5;
-    const int Q = TYPE == QT_Q6K ? 13 : TYPE == QT_Q8_0 ? 17 : TYPE >= QT_BF16 ? 32 : 9;
+    const int Q = QUADS(TYPE);
     const unsigned short* dtab = (const unsigned short*)(g + (size_t)nsb * Q * WAVE);
     for (int k = 0; k < K; k++) y[k] = 0.f;
     for (int s = w; s < nsb; s += W) {
         const uint4* p = g + (size_t)s * (Q * WAVE) + lane;
 #define XV(k, i) (((svf16ptr)(x + (k) * xs + s * 256))[i])
 #define SX(k, i) ((s16 + (k) * ss + s * 16)[i])
-        if (TYPE == QT_Q4K) {
+        if (TYPE == QT_Q4K || TYPE == QT_Q5K) {
             uint4 h = p[0];
-            uint4 q[8];
+            uint4 q[8], hb[2];
             for (int b = 0; b < 8; b++) q[b] = p[(1 + b) * WAVE];
+            if (TYPE == QT_Q5K) for (int b = 0; b < 2; b++) hb[b] = p[(9 + b) * WAVE];
             const float d = h2f(h.x), dm = h2f(h.x >> 16);
             const unsigned int s0 = h.y & 0x3F3F3F3Fu, m0 = h.z & 0x3F3F3F3Fu;
             const unsigned int s1 = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
@@ -134,10 +157,15 @@ __device__ __forceinline__ void row_dot_t(const uint4* __restrict__ g, const flo
             for (int b = 0; b < 8; b++) {
                 const float sc = ub(b < 4 ? s0 : s1, b & 3), mn = ub(b < 4 ? m0 : m1, b & 3);
                 float a[K];
-                for (int k = 0; k < K; k++) a[k] = dot16_q4(0.f, q[b].x, q[b].y, XV(k, 2 * b));
+                const uint4 hh = TYPE == QT_Q5K ? hb[b >> 2] : make_uint4(0, 0, 0, 0);
+                const unsigned int H = (b & 3) == 0 ? hh.x : (b & 3) == 1 ? hh.y : (b & 3) == 2 ? hh.z : hh.w;
+                for (int k = 0; k < K; k++)
+                    a[k] = TYPE == QT_Q5K ? dot16_q5(0.f, q[b].x, q[b].y, H, 0, XV(k, 2 * b))
+                                          : dot16_q4(0.f, q[b].x, q[b].y, XV(k, 2 * b));
                 if (K > 1) __builtin_amdgcn_sched_barrier(0);
                 for (int k = 0; k < K; k++) {
-                    a[k] = dot16_q4(a[k], q[b].z, q[b].w, XV(k, 2 * b + 1));
+                    a[k] = TYPE == QT_Q5K ? dot16_q5(a[k], q[b].z, q[b].w, H, 2, XV(k, 2 * b + 1))
+                                          : dot16_q4(a[k], q[b].z, q[b].w, XV(k, 2 * b + 1));
                     pos[k] = __builtin_fmaf(a[k], sc, pos[k]);
                     neg[k] = __builtin_fmaf(SX(k, 2 * b) + SX(k, 2 * b + 1), mn, neg[k]);
                 }
@@ -175,23 +203,31 @@ __device__ __forceinline__ void row_dot_t(const uint4* __restrict__ g, const flo
                 const unsigned int hw = b < 2 ? h.x : b < 4 ? h.y : b < 6 ? h.z : h.w;
                 const float sc = h2f(hw >> ((b & 1) * 16));
                 uint4 q4[4];
-                const int nq = TYPE == QT_Q4_0 ? 1 : TYPE == QT_Q8_0 ? 2 : 4;
-                const int first = TYPE == QT_Q4_0 ? 1 + b : TYPE == QT_Q8_0 ? 1 + 2 * b : 4 * b;
+                const int nq = TYPE == QT_Q4_0 || TYPE == QT_Q5_0 ? 1 : TYPE == QT_Q8_0 ? 2 : 4;
+                const int first = TYPE == QT_Q4_0 || TYPE == QT_Q5_0 ? 1 + b : TYPE == QT_Q8_0 ? 1 + 2 * b : 4 * b;
                 for (int i = 0; i < nq; i++) q4[i] = p[(first + i) * WAVE];
+                unsigned int H = 0;
+                if (TYPE == QT_Q5_0) {
+                    const uint4 hh = p[(9 + (b >> 2)) * WAVE];
+                    H = (b & 3) == 0 ? hh.x : (b & 3) == 1 ? hh.y : (b & 3) == 2 ? hh.z : hh.w;
+                }
                 for (int k = 0; k < K; k++) {
                     const vf16 x0 = XV(k, 2 * b), x1 = XV(k, 2 * b + 1);
-                    if (TYPE == QT_Q4_0 || TYPE == QT_Q8_0) {
+                    if (TYPE == QT_Q4_0 || TYPE == QT_Q8_0 || TYPE == QT_Q5_0) {
                         float a;
                         if (TYPE == QT_Q4_0) {
                             a = dot16_q4(0.f, q4[0].x, q4[0].y, x0);
                             a = dot16_q4(a, q4[0].z, q4[0].w, x1);
+                        } else if (TYPE == QT_Q5_0) {
+                            a = dot16_q5(0.f, q4[0].x, q4[0].y, H, 0, x0);
+                            a = dot16_q5(a, q4[0].z, q4[0].w, H, 2, x1);
                         } else {
                             a = dot8(0.f, q4[0].x, q4[0].y, x0, 0);
                             a = dot8(a, q4[0].z, q4[0].w, x0, 8);
                             a = dot8(a, q4[1].x, q4[1].y, x1, 0);
                             a = dot8(a, q4[1].z, q4[1].w, x1, 8);
                         }
-                        const float zero = TYPE == QT_Q4_0 ? -8.f : -128.f;
+                        const float zero = TYPE == QT_Q4_0 ? -8.f : TYPE == QT_Q5_0 ? -16.f : -128.f;
                         a = __builtin_fmaf(zero, SX(k, 2 * b) + SX(k, 2 * b + 1), a);
                         y[k] = __builtin_fmaf(a, sc, y[k]);
                     } else {
@@ -218,7 +254,7 @@ __device__ __forceinline__ void row_dot_t(const uint4* __restrict__ g, const flo
 
 // Runtime type switch (uniform branch) over the encodings in the bit set SET.
 #define QSET(t) (1 << (t))
-#define QSET_ANY 63
+#define QSET_ANY 255
 template <int SET, int K>
 __device__ __forceinline__ void row_dot_k(int type, const uint4* __restrict__ g, const float* x, int xs,
                                           const float* s16, int ss, int cols, int w, int W, int lane, float* y) {
@@ -227,7 +263,7 @@ __device__ __forceinline__ void row_dot_k(int type, const uint4* __restrict__ g,
         row_dot_t<T, K>(g, x, xs, s16, ss, cols, w, W, lane, y);                             \
         return;                                                                              \
     }
-    QCASE(QT_Q4K) QCASE(QT_Q6K) QCASE(QT_Q4_0) QCASE(QT_Q8_0) QCASE(QT_BF16) QCASE(QT_F16)
+    QCASE(QT_Q4K) QCASE(QT_Q6K) QCASE(QT_Q4_0) QCASE(QT_Q8_0) QCASE(QT_Q5K) QCASE(QT_Q5_0) QCASE(QT_BF16) QCASE(QT_F16)
 #undef QCASE
 }
 // One vector, any encoding.
@@ -300,14 +336,19 @@ __device__ __forceinline__ float pack_elem(int type, const uint4* g, int cols, i
     const int stride = 4 * WAVE;  // words between consecutive quads of one row
     const int word = i >> 3, k = i & 7;
     const int nib = (k >> 1) + (k & 1) * 4;
-    if (type == QT_Q4K || type == QT_Q4_0 || type == QT_Q6K) {
+    if (type == QT_Q4K || type == QT_Q4_0 || type == QT_Q6K || type == QT_Q5K || type == QT_Q5_0) {
         const unsigned int v = p[(1 + (word >> 2)) * stride + (word & 3)];
-        const int lo = (v >> (4 * nib)) & 15;
-        if (type == QT_Q4_0) {
+        int lo = (v >> (4 * nib)) & 15;
+        if (type == QT_Q5K || type == QT_Q5_0) {
             const int b = i >> 5;
-            return h2f(p[b >> 1] >> ((b & 1) * 16)) * (float)(lo - 8);
+            const unsigned int H = p[(9 + (b >> 2)) * stride + (b & 3)];
+            lo |= (int)((H >> (8 * (nib >> 1) + 2 * (word & 3) + (nib & 1))) & 1) << 4;
         }
-        if (type == QT_Q4K) {
+        if (type == QT_Q4_0 || type == QT_Q5_0) {
+            const int b = i >> 5;
+            return h2f(p[b >> 1] >> ((b & 1) * 16)) * (float)(lo - (type == QT_Q5_0 ? 16 : 8));
+        }
+        if (type == QT_Q4K || type == QT_Q5K) {
             const int b = i >> 5, j = b & 3;
             unsigned int sc, mn;
             if (b < 4) {

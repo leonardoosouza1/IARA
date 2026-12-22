@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn dataset_basic() {
-        let dir = std::env::temp_dir().join("iara_brasa_data_basic");
+        let dir = crate::test_scratch().join("iara_brasa_data_basic");
         std::fs::create_dir_all(&dir).unwrap();
 
         let data: Vec<u8> = (0..20).collect();
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn dataset_single_byte_seq() {
-        let dir = std::env::temp_dir().join("iara_brasa_data_single");
+        let dir = crate::test_scratch().join("iara_brasa_data_single");
         std::fs::create_dir_all(&dir).unwrap();
 
         let data = b"Hello, world!";
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn loader_iterates_all() {
-        let dir = std::env::temp_dir().join("iara_brasa_data_loader");
+        let dir = crate::test_scratch().join("iara_brasa_data_loader");
         std::fs::create_dir_all(&dir).unwrap();
 
         let data: Vec<u8> = (0..100).collect();
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn dataset_too_short() {
-        let dir = std::env::temp_dir().join("iara_brasa_data_short");
+        let dir = crate::test_scratch().join("iara_brasa_data_short");
         std::fs::create_dir_all(&dir).unwrap();
 
         let data = b"AB"; // 2 bytes
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn utf8_text_as_bytes() {
-        let dir = std::env::temp_dir().join("iara_brasa_data_utf8");
+        let dir = crate::test_scratch().join("iara_brasa_data_utf8");
         std::fs::create_dir_all(&dir).unwrap();
 
         let text = "café";

@@ -28,6 +28,9 @@ pub mod transformer;
 #[cfg(test)]
 pub mod reference;
 
+#[cfg(all(test, feature = "gpu-tests"))]
+mod reference_gpu;
+
 // ── Convenience re-exports ──────────────────────────────────────────────────
 
 pub use param::Param;

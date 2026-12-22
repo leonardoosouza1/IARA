@@ -10,7 +10,7 @@ fn examples_follow_the_chat_template() {
     let dir = Path::new(&dir);
     let tok = iara_finetune::tokenizer::load(dir).unwrap();
     let chat = ChatTemplate::from_dir(dir, &tok).unwrap();
-    let file = std::env::temp_dir().join(format!("iara-finetune-jsonl-{}.jsonl", std::process::id()));
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("iara-finetune-jsonl-{}.jsonl", std::process::id()));
     // The second example tries to inject a control token through its text.
     std::fs::write(&file, concat!(
         "{\"prompt\": \"Oi?\", \"response\": \"Ol\\u00e1!\"}\n\n",

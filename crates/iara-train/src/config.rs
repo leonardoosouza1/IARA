@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     fn toml_file_roundtrip() {
-        let dir = std::env::temp_dir().join("iara_train_config_test");
+        let dir = crate::test_scratch().join("iara_train_config_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test_config.toml");
 
@@ -768,7 +768,7 @@ lr_max = 0.001
 lr_min = 0.0001
 
 [data]
-dataset_path = "/tmp/test.bin"
+dataset_path = "data/test.bin"
 batch_size = 4
 seq_len = 64
 

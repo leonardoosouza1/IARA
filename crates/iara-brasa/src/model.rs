@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
-use iara_tensor::{DType, Tensor};
+use iara_tensor::{DType, Tensor, TensorView};
 use iara_nn::param::Param;
 use iara_nn::linear::Linear;
 use iara_nn::norm::RmsNorm;
@@ -142,9 +142,22 @@ pub struct BrasaScratch {
     pub layer_acts: Option<Vec<LayerActs>>,
 }
 
+/// View of the first `n` rows of a single-sequence scratch tensor: `rows_view` for the 2-D `[capacity, cols]` tensors,
+/// `slice` for the 1-D `[capacity]` ones (norm rstd/mean: a 1-D tensor's `view()` has ONE row, so `rows_view(0, n)`
+/// panics for n >= 2). With n == capacity it is the same pointer and length as `view()`.
+fn rv(t: &Tensor, n: usize) -> TensorView<'_> {
+    if t.ndim() >= 2 { t.rows_view(0, n) } else { t.slice(0, n) }
+}
+
 impl BrasaScratch {
     /// Allocate all scratch tensors for a given config and sequence length.
     pub fn alloc(config: &BrasaConfig, seq_len: usize) -> Self {
+        Self::alloc_with(config, seq_len, &|shape: &[usize]| Tensor::zeros(shape, DType::F32)
+            .unwrap_or_else(|e| panic!("BrasaScratch::alloc {shape:?}: {e}")))
+    }
+
+    /// Build the scratch with `mk` making each tensor (tests build shape-only tensors without a GPU).
+    fn alloc_with(config: &BrasaConfig, seq_len: usize, mk: &dyn Fn(&[usize]) -> Tensor) -> Self {
         let d = config.d_model;
         let d_head = d / config.n_heads;
         let kv_dim = config.n_kv_heads * d_head;
@@ -156,14 +169,8 @@ impl BrasaScratch {
         let batch = 1usize;
         let scores_rows = batch * config.n_heads * seq_len;
 
-        let z = |rows: usize, cols: usize| -> Tensor {
-            Tensor::zeros(&[rows, cols], DType::F32)
-                .unwrap_or_else(|e| panic!("BrasaScratch::alloc [{rows}, {cols}]: {e}"))
-        };
-        let z1 = |len: usize| -> Tensor {
-            Tensor::zeros(&[len], DType::F32)
-                .unwrap_or_else(|e| panic!("BrasaScratch::alloc [{len}]: {e}"))
-        };
+        let z = |rows: usize, cols: usize| -> Tensor { mk(&[rows, cols]) };
+        let z1 = |len: usize| -> Tensor { mk(&[len]) };
 
         let conv_scratches: Vec<Tensor> = (0..n_k)
             .map(|_| z(seq_len, d))
@@ -306,17 +313,16 @@ pub struct LayerActs {
 
 impl LayerActs {
     fn alloc(config: &BrasaConfig, seq_len: usize) -> Self {
+        Self::alloc_with(config, seq_len, &|shape: &[usize]| Tensor::zeros(shape, DType::F32)
+            .unwrap_or_else(|e| panic!("LayerActs::alloc {shape:?}: {e}")))
+    }
+
+    fn alloc_with(config: &BrasaConfig, seq_len: usize, mk: &dyn Fn(&[usize]) -> Tensor) -> Self {
         let d = config.d_model;
         let q_dim = config.n_heads * (d / config.n_heads);
         let ff = config.d_ff;
-        let z = |rows: usize, cols: usize| -> Tensor {
-            Tensor::zeros(&[rows, cols], DType::F32)
-                .unwrap_or_else(|e| panic!("LayerActs::alloc [{rows}, {cols}]: {e}"))
-        };
-        let z1 = |len: usize| -> Tensor {
-            Tensor::zeros(&[len], DType::F32)
-                .unwrap_or_else(|e| panic!("LayerActs::alloc [{len}]: {e}"))
-        };
+        let z = |rows: usize, cols: usize| -> Tensor { mk(&[rows, cols]) };
+        let z1 = |len: usize| -> Tensor { mk(&[len]) };
         Self {
             resid: z(seq_len, d),
             norm1_out: z(seq_len, d),
@@ -464,8 +470,27 @@ pub struct BrasaModel {
     /// Run bf16 attention on the matrix cores where the build has them (default:
     /// yes, unless `IARA_NO_MFMA` is set; same formulas, other rounding).
     pub matrix_cores: bool,
+    /// fp16 runs: attention scores from Q, K, V and dO rounded to fp16 and
+    /// dotted two at a time (`flash_half_*`, head width 64, no matrix cores;
+    /// weighted sums stay F32). Off by default: it changes the rounding.
+    pub half_scores: bool,
+    /// Run the F32 attention column backward in two launches (dV, then dK) where
+    /// that avoids register spills (head width 64, 32-lane waves, shared KV
+    /// heads). Same arithmetic, same bits (GPU test `col_split_matches_joint`).
+    /// Default: yes, unless `IARA_NO_COL_SPLIT` is set.
+    pub col_split: bool,
     /// Parts per matrix product of the whole-batch step (set before `ensure_batch`).
     pub gemm_plan: crate::gemm_plan::GemmPlan,
+    /// Opt-in training kernels (`--fast-train-kernels`): RMSNorm backward with the
+    /// column sums in registers and AdamW with 16-byte accesses. Off by default, so
+    /// the default step launches the same kernels as before they were written. They
+    /// gave the same bits in `gpu_fast_kernels` on gfx1030 / ROCm 7.2.1, but the
+    /// whole-step equality is a property of the toolchain, checked per card.
+    pub fast_train_kernels: bool,
+    /// Counter of weight writes (optimizer steps, loads, initialisation): readers
+    /// that keep derived copies of the weights (the fp16 copies of
+    /// `cache::CachedGenerator`) refresh them when it changes.
+    weights_version: std::sync::atomic::AtomicU64,
     /// Input of the last whole-batch forward (read by its backward).
     pub(crate) last_batch: Option<crate::batched::BatchInput>,
     /// Whether that forward weighted its samples.
@@ -608,14 +633,13 @@ impl BrasaModel {
 
         let mut memory = crate::memory::Memory::new(&config, memory);
         let mut arch = crate::arch::Arch::new(&config);
-        assert!(memory.is_none() || arch.is_none(), "architecture pieces and byte-addressed memories are separate experiments");
 
         // Contiguous parameter storage, in `params()` order.
         let arena = crate::batched::ParamArena::relocate(collect_params_mut(
             &mut embed, &mut conv, &mut blocks, &mut final_norm, &mut head, &mut memory, &mut arch,
         ));
 
-        Self {
+        let model = Self {
             config,
             arena,
             memory,
@@ -625,7 +649,11 @@ impl BrasaModel {
             last_weighted: false,
             precision: Default::default(),
             matrix_cores: std::env::var_os("IARA_NO_MFMA").is_none(),
+            half_scores: false,
+            col_split: std::env::var_os("IARA_NO_COL_SPLIT").is_none(),
             gemm_plan: crate::gemm_plan::GemmPlan::built_in(),
+            fast_train_kernels: false,
+            weights_version: std::sync::atomic::AtomicU64::new(0),
             embed,
             conv,
             blocks,
@@ -653,7 +681,9 @@ impl BrasaModel {
             clip_partial_dev: GpuPtr::null(),
             clip_out_dev: GpuPtr::null(),
             clip_n: 0,
-        }
+        };
+        model.check_arena();
+        model
     }
 
     /// Enable/disable saving of backward activations in the training forward
@@ -713,6 +743,7 @@ impl BrasaModel {
     /// `rope_base` is the RoPE frequency base (10000 for LLaMA-style).
     pub fn init_rope_cache(&mut self, rope_base: f32, gpu: &mut GpuContext) {
         let d_head = self.config.d_model / self.config.n_heads;
+        iara_contract::contract!(d_head.is_multiple_of(2) && d_head > 0, "RoPE needs an even head width, got {d_head}");
         let half_d = d_head / 2;
         let max_seq = self.config.max_seq_len;
         let total = max_seq * half_d;
@@ -839,6 +870,7 @@ impl BrasaModel {
     ///
     /// Uses a simple xoshiro256++ RNG seeded with `seed`.
     pub fn init_weights(&mut self, seed: u64, gpu: &mut GpuContext) {
+        self.weights_changed();
         let mem_cfg = self.memory.as_ref().map(|m| m.cfg);
         let cfg = self.config.clone();
         let mut rng = SimpleRng::new(seed);
@@ -913,7 +945,7 @@ impl BrasaModel {
         let ckpt = iara_ckpt::SafetensorsFile::open(path).map_err(|e| format!("cannot open checkpoint: {e}"))?;
         let dev = |t: &Tensor| GpuPtr(t.ptr() as *mut c_void);
         let mut dst: Vec<(&str, &[usize], GpuPtr, usize)> = self.params().into_iter()
-            .map(|p| (p.name(), p.shape(), dev(p.weight()), p.len())).collect();
+            .map(|p| (p.name(), p.shape(), dev(p.weight()), crate::resume::stored_len(p.shape()))).collect();
         if let Some(m) = &self.memory {
             if let Some(t) = &m.tables {
                 dst.push((crate::memory::TABLE_NAME, t.table.shape(), dev(&t.table), t.table.len()));
@@ -925,11 +957,21 @@ impl BrasaModel {
         for (name, _, ptr, len) in dst {
             let Ok(raw) = ckpt.tensor_data(name) else { continue };
             if raw.len() != len * 4 { return Err(format!("{name}: {} bytes in the file, {} expected", raw.len(), len * 4)); }
+            if raw.is_empty() { continue; } // zero-element parameter: nothing to copy
             // SAFETY: an F32 tensor of `len` elements, checked above.
+            // A load that fails half way has still written: count it before any `?`.
+            self.weights_changed();
             unsafe { gpu.copy_h2d_bytes(raw, ptr).map_err(|e| format!("H2D {name}: {e}"))?; }
         }
         Ok(missing)
     }
+
+    /// Count a write of the weights. Every optimizer step and load of this crate
+    /// calls it; code that writes the weights some other way must call it too.
+    pub fn weights_changed(&self) { self.weights_version.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
+    /// Number of weight writes so far (see [`weights_changed`](Self::weights_changed)).
+    pub fn weights_version(&self) -> u64 { self.weights_version.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// Get (or lazily allocate) the batch loss accumulator on GPU.
     pub fn loss_accum_dev(&mut self, gpu: &mut GpuContext) -> GpuPtr {
@@ -1006,7 +1048,7 @@ impl BrasaModel {
                 ).expect("fused norm1+residual");
             },
             NormLayer::LN(ln) => {
-                ln.forward(gpu, scratch.x.view(), b.norm1.view(), b.mean1.view(), b.rstd1.view());
+                ln.forward(gpu, rv(&scratch.x, n), rv(&b.norm1, n), rv(&b.mean1, n), rv(&b.rstd1, n));
                 unsafe {
                     gpu.copy_d2d(x_ptr, p(b.x_in), n * d * size_of::<f32>())
                         .expect("D2D residual save");
@@ -1015,15 +1057,15 @@ impl BrasaModel {
         }
 
         self.blocks[block_idx].attention.forward(
-            b.norm1.view(),
-            b.q.view(),
-            scratch.k_buf.view(),
-            scratch.v_buf.view(),
-            b.k_exp.view(),
-            b.v_exp.view(),
-            b.attn.view(),
+            rv(&b.norm1, n),
+            rv(&b.q, n),
+            rv(&scratch.k_buf, n),
+            rv(&scratch.v_buf, n),
+            rv(&b.k_exp, n),
+            rv(&b.v_exp, n),
+            rv(&b.attn, n),
             b.scores.view(),
-            scratch.x.view(),
+            rv(&scratch.x, n),
             batch, seq_len,
             self.rope_cos_dev, self.rope_sin_dev,
             gpu,
@@ -1043,7 +1085,7 @@ impl BrasaModel {
                     gpu.add_f32(x_ptr, p(b.x_in), x_ptr, n * d)
                         .expect("residual add post-attn");
                 }
-                ln.forward(gpu, scratch.x.view(), b.norm2.view(), b.mean2.view(), b.rstd2.view());
+                ln.forward(gpu, rv(&scratch.x, n), rv(&b.norm2, n), rv(&b.mean2, n), rv(&b.rstd2, n));
                 unsafe {
                     gpu.copy_d2d(x_ptr, p(b.resid), n * d * size_of::<f32>())
                         .expect("D2D residual save mlp");
@@ -1054,19 +1096,19 @@ impl BrasaModel {
         match &self.blocks[block_idx].mlp {
             MlpBlock::Standard(mlp) => {
                 mlp.forward(
-                    gpu, b.norm2.view(),
-                    b.hidden.view(),
-                    b.gate_pre_act.view(),
-                    scratch.x.view(),
+                    gpu, rv(&b.norm2, n),
+                    rv(&b.hidden, n),
+                    rv(&b.gate_pre_act, n),
+                    rv(&scratch.x, n),
                 );
             }
             MlpBlock::Swiglu(mlp) => {
                 mlp.forward(
-                    gpu, b.norm2.view(),
-                    scratch.mlp_gate.view(), b.up.view(),
-                    b.hidden.view(),
-                    b.gate_pre_act.view(),
-                    scratch.x.view(),
+                    gpu, rv(&b.norm2, n),
+                    rv(&scratch.mlp_gate, n), rv(&b.up, n),
+                    rv(&b.hidden, n),
+                    rv(&b.gate_pre_act, n),
+                    rv(&scratch.x, n),
                 );
             }
         }
@@ -1096,6 +1138,9 @@ impl BrasaModel {
     /// every block's activations.
     fn forward_trunk_dev(&mut self, input_dev: GpuPtr, seq_len: usize, gpu: &mut GpuContext) {
         self.last_seq_len = seq_len;
+        // Every row tensor is viewed with its first n rows: the scratch keeps the capacity of the longest sequence
+        // seen, and a full view would run (and, in backward, back-propagate) stale rows of an earlier longer one.
+        let n = seq_len;
         self.last_input_dev = input_dev;
 
         let need_alloc = match &self.scratch {
@@ -1121,13 +1166,13 @@ impl BrasaModel {
         {
             let scratch = self.scratch.as_ref().unwrap();
             // ── 1. ByteEmbed (fully GPU — uses fused kernel) ────────
-            self.embed.forward_gpu_dev(input_dev, scratch.embed_out.view(), seq_len, gpu);
+            self.embed.forward_gpu_dev(input_dev, rv(&scratch.embed_out, n), seq_len, gpu);
             // ── 2. ConvNgram: embed_out -> x ────────────────────────
             self.conv.forward_gpu(
-                scratch.embed_out.view(),
+                rv(&scratch.embed_out, n),
                 &scratch.conv_scratches,
-                scratch.conv_concat.view(),
-                scratch.x.view(),
+                rv(&scratch.conv_concat, n),
+                rv(&scratch.x, n),
                 seq_len,
                 gpu,
             );
@@ -1141,10 +1186,10 @@ impl BrasaModel {
         // ── 4. Final norm + 5. Output head ──────────────────────────
         let scratch = self.scratch.as_ref().unwrap();
         self.final_norm.forward(
-            gpu, scratch.x.view(), scratch.norm_out.view(),
-            scratch.norm_rstd.view(),
+            gpu, rv(&scratch.x, n), rv(&scratch.norm_out, n),
+            rv(&scratch.norm_rstd, n),
         );
-        self.head.forward(gpu, scratch.norm_out.view(), scratch.logits.view());
+        self.head.forward(gpu, rv(&scratch.norm_out, n), rv(&scratch.logits, n));
     }
 
     /// Cross-entropy (+ d_logits) of the logits in scratch against
@@ -1279,16 +1324,16 @@ impl BrasaModel {
             let scratch = self.scratch.as_ref().unwrap();
             self.head.backward(
                 gpu,
-                scratch.norm_out.view(),
-                scratch.d_logits.view(),
-                Some(scratch.d_norm.view()),
+                rv(&scratch.norm_out, n),
+                rv(&scratch.d_logits, n),
+                Some(rv(&scratch.d_norm, n)),
             );
             self.final_norm.backward(
                 gpu,
-                scratch.d_norm.view(),
-                scratch.x.view(),
-                scratch.norm_rstd.view(),
-                scratch.dx.view(),
+                rv(&scratch.d_norm, n),
+                rv(&scratch.x, n),
+                rv(&scratch.norm_rstd, n),
+                rv(&scratch.dx, n),
             );
         }
 
@@ -1317,26 +1362,26 @@ impl BrasaModel {
                 MlpBlock::Standard(mlp) => {
                     mlp.backward(
                         gpu,
-                        b.norm2.view(),
-                        b.hidden.view(),
-                        b.gate_pre_act.view(),
-                        scratch.d_residual.view(),
-                        scratch.d_norm.view(),
-                        scratch.d_mlp_hidden.view(),
+                        rv(&b.norm2, n),
+                        rv(&b.hidden, n),
+                        rv(&b.gate_pre_act, n),
+                        rv(&scratch.d_residual, n),
+                        rv(&scratch.d_norm, n),
+                        rv(&scratch.d_mlp_hidden, n),
                     );
                 }
                 MlpBlock::Swiglu(mlp) => {
                     mlp.backward(
                         gpu,
-                        b.norm2.view(),
-                        b.gate_pre_act.view(),
-                        b.up.view(),
-                        b.hidden.view(),
-                        scratch.d_residual.view(),
-                        scratch.d_norm.view(),
-                        scratch.d_mlp_gate.view(),
-                        scratch.d_mlp_up.view(),
-                        scratch.d_mlp_hidden.view(),
+                        rv(&b.norm2, n),
+                        rv(&b.gate_pre_act, n),
+                        rv(&b.up, n),
+                        rv(&b.hidden, n),
+                        rv(&scratch.d_residual, n),
+                        rv(&scratch.d_norm, n),
+                        rv(&scratch.d_mlp_gate, n),
+                        rv(&scratch.d_mlp_up, n),
+                        rv(&scratch.d_mlp_hidden, n),
                     );
                 }
             }
@@ -1344,13 +1389,13 @@ impl BrasaModel {
             // norm2 backward: its input is the post-attention hidden state.
             match &mut self.blocks[i].norm2 {
                 NormLayer::RMS(rms) => rms.backward(
-                    gpu, scratch.d_norm.view(), b.resid.view(),
-                    b.rstd2.view(), scratch.d_residual.view(),
+                    gpu, rv(&scratch.d_norm, n), rv(&b.resid, n),
+                    rv(&b.rstd2, n), rv(&scratch.d_residual, n),
                 ),
                 NormLayer::LN(ln) => ln.backward(
-                    gpu, scratch.d_norm.view(), b.resid.view(),
-                    b.mean2.view(), b.rstd2.view(),
-                    scratch.d_residual.view(),
+                    gpu, rv(&scratch.d_norm, n), rv(&b.resid, n),
+                    rv(&b.mean2, n), rv(&b.rstd2, n),
+                    rv(&scratch.d_residual, n),
                 ),
             }
             unsafe {
@@ -1359,21 +1404,21 @@ impl BrasaModel {
             }
 
             self.blocks[i].attention.backward_with_rope(
-                b.norm1.view(),
-                b.q.view(),
-                b.k_exp.view(),
-                b.v_exp.view(),
+                rv(&b.norm1, n),
+                rv(&b.q, n),
+                rv(&b.k_exp, n),
+                rv(&b.v_exp, n),
                 b.scores.view(),
-                b.attn.view(),
-                scratch.d_residual.view(),
-                scratch.d_norm.view(),
-                scratch.d_q.view(),
-                scratch.d_k_exp.view(),
-                scratch.d_v_exp.view(),
-                scratch.d_attn.view(),
+                rv(&b.attn, n),
+                rv(&scratch.d_residual, n),
+                rv(&scratch.d_norm, n),
+                rv(&scratch.d_q, n),
+                rv(&scratch.d_k_exp, n),
+                rv(&scratch.d_v_exp, n),
+                rv(&scratch.d_attn, n),
                 scratch.d_scores.view(),
-                scratch.k_buf.view(),   // scratch for dk_reduced (GQA)
-                scratch.v_buf.view(),   // scratch for dv_reduced (GQA)
+                rv(&scratch.k_buf, n),   // scratch for dk_reduced (GQA)
+                rv(&scratch.v_buf, n),   // scratch for dv_reduced (GQA)
                 batch, seq_len,
                 Some((self.rope_cos_dev, self.rope_sin_dev)),
                 gpu,
@@ -1382,13 +1427,13 @@ impl BrasaModel {
             // norm1 backward: its input is the block input.
             match &mut self.blocks[i].norm1 {
                 NormLayer::RMS(rms) => rms.backward(
-                    gpu, scratch.d_norm.view(), b.x_in.view(),
-                    b.rstd1.view(), scratch.d_residual.view(),
+                    gpu, rv(&scratch.d_norm, n), rv(&b.x_in, n),
+                    rv(&b.rstd1, n), rv(&scratch.d_residual, n),
                 ),
                 NormLayer::LN(ln) => ln.backward(
-                    gpu, scratch.d_norm.view(), b.x_in.view(),
-                    b.mean1.view(), b.rstd1.view(),
-                    scratch.d_residual.view(),
+                    gpu, rv(&scratch.d_norm, n), rv(&b.x_in, n),
+                    rv(&b.mean1, n), rv(&b.rstd1, n),
+                    rv(&scratch.d_residual, n),
                 ),
             }
             unsafe {
@@ -1401,9 +1446,9 @@ impl BrasaModel {
         let scratch = self.scratch.as_ref().unwrap();
         self.conv.gate.backward(
             gpu,
-            scratch.conv_concat.view(),
-            scratch.dx.view(),
-            Some(scratch.d_concat.view()),
+            rv(&scratch.conv_concat, n),
+            rv(&scratch.dx, n),
+            Some(rv(&scratch.d_concat, n)),
         );
 
         // ── 5. Three causal convs (de-interleave fused into the kernels) ─
@@ -1511,6 +1556,7 @@ impl BrasaModel {
     /// Dispatches `adam_tick` + `adam_step` per parameter.
     pub fn adam_step(&mut self, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, gpu: &mut GpuContext) {
         let step_ptr = self.adam_step_dev;
+        self.weights_changed();
 
         // Tick the step counter
         unsafe {
@@ -1548,6 +1594,7 @@ impl BrasaModel {
         gpu: &mut GpuContext,
     ) {
         let step_ptr = self.adam_step_dev;
+        self.weights_changed();
         unsafe {
             gpu.adam_tick(step_ptr).expect("adam_tick");
         }
@@ -1742,7 +1789,7 @@ mod tests {
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(header.as_bytes());
         file.resize(file.len() + at, 0);
-        let path = std::env::temp_dir().join(format!("brasa-{test}-{}.safetensors", std::process::id()));
+        let path = crate::test_scratch().join(format!("brasa-{test}-{}.safetensors", std::process::id()));
         std::fs::write(&path, file).unwrap();
         let ckpt = iara_ckpt::SafetensorsFile::open(&path);
         std::fs::remove_file(&path).unwrap();
@@ -1817,5 +1864,132 @@ mod tests {
         let model = BrasaModel::new(BrasaConfig::tiny());
         assert_eq!(model.head.out_features(), BrasaConfig::VOCAB_SIZE);
         assert_eq!(model.head.out_features(), 256);
+    }
+
+    // ── Single-sequence row views without a GPU (2026-12-22) ──
+    //
+    // The single-sequence path (`forward_block`, `forward_trunk_dev`, `backward_gpu`) views each scratch
+    // tensor with the CURRENT n rows through `rv`. Commit 0935ab1 used `rows_view(0, n)` on every tensor and
+    // panicked on the 1-D norm statistics (`view()` of a 1-D tensor has one row). These tests build the
+    // scratch from shape-only tensors (a non-null, never dereferenced pointer, pool backing so nothing is freed),
+    // read every `rv(&X.F, n)` call out of this file and check each one for n = 1, 2, 33 and capacity.
+
+    /// Shape-only scratch: tensors carry shapes but no device memory.
+    fn shape_scratch(cfg: &BrasaConfig, cap: usize) -> BrasaScratch {
+        let mk = |shape: &[usize]| -> Tensor {
+            // SAFETY: the pointer is never dereferenced (only views are built) and Pooled backing never frees it.
+            unsafe { Tensor::from_pool_ptr(std::ptr::NonNull::<f32>::dangling().as_ptr() as *mut u8, shape.to_vec(), DType::F32) }
+        };
+        let mut s = BrasaScratch::alloc_with(cfg, cap, &mk);
+        s.layer_acts = Some((0..cfg.n_layers).map(|_| LayerActs::alloc_with(cfg, cap, &mk)).collect());
+        s
+    }
+
+    /// Every `rv(&OWNER.FIELD, n)` in this file (OWNER is `scratch` or `b`).
+    fn rv_calls() -> Vec<(String, String)> {
+        let src = include_str!("model.rs");
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (i, _) in src.match_indices("rv(&") {
+            let rest = &src[i + 4..];
+            let Some(end) = rest.find(", n)") else { continue };
+            let expr = &rest[..end];
+            if let Some((owner, field)) = expr.split_once('.') {
+                if owner.chars().all(|c| c.is_ascii_lowercase()) && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    let p = (owner.to_string(), field.to_string());
+                    if !out.contains(&p) { out.push(p); }
+                }
+            }
+        }
+        out
+    }
+
+    fn scratch_field<'a>(s: &'a BrasaScratch, f: &str) -> Option<&'a Tensor> {
+        Some(match f {
+            "x" => &s.x, "residual" => &s.residual, "norm_out" => &s.norm_out, "norm_rstd" => &s.norm_rstd,
+            "norm_mean" => &s.norm_mean, "conv_concat" => &s.conv_concat, "q_buf" => &s.q_buf, "k_buf" => &s.k_buf,
+            "v_buf" => &s.v_buf, "k_exp" => &s.k_exp, "v_exp" => &s.v_exp, "attn_buf" => &s.attn_buf,
+            "mlp_gate" => &s.mlp_gate, "mlp_up" => &s.mlp_up, "mlp_hidden" => &s.mlp_hidden,
+            "mlp_gate_pre_act" => &s.mlp_gate_pre_act, "logits" => &s.logits, "loss_buf" => &s.loss_buf,
+            "d_logits" => &s.d_logits, "d_norm" => &s.d_norm, "d_residual" => &s.d_residual, "dx" => &s.dx,
+            "d_mlp_gate" => &s.d_mlp_gate, "d_mlp_up" => &s.d_mlp_up, "d_mlp_hidden" => &s.d_mlp_hidden,
+            "d_q" => &s.d_q, "d_k_exp" => &s.d_k_exp, "d_v_exp" => &s.d_v_exp, "d_attn" => &s.d_attn,
+            "embed_out" => &s.embed_out, "d_concat" => &s.d_concat, "norm1_out" => &s.norm1_out,
+            "rstd1" => &s.rstd1, "mean1" => &s.mean1, "raw_embed" => &s.raw_embed, "proj_scratch" => &s.proj_scratch,
+            _ => return None,
+        })
+    }
+
+    fn block_field<'a>(b: &BlockBufs<'a>, f: &str) -> Option<&'a Tensor> {
+        Some(match f {
+            "x_in" => b.x_in, "resid" => b.resid, "norm1" => b.norm1, "rstd1" => b.rstd1, "mean1" => b.mean1,
+            "norm2" => b.norm2, "rstd2" => b.rstd2, "mean2" => b.mean2, "q" => b.q, "k_exp" => b.k_exp,
+            "v_exp" => b.v_exp, "attn" => b.attn, "gate_pre_act" => b.gate_pre_act, "up" => b.up, "hidden" => b.hidden,
+            _ => return None,
+        })
+    }
+
+    /// The tensors every `rv` call can see, over all three buffer modes and every layer.
+    fn rv_targets<'a>(s: &'a BrasaScratch, n_layers: usize) -> Vec<(String, &'a Tensor)> {
+        let mut out = Vec::new();
+        for (owner, field) in rv_calls() {
+            match owner.as_str() {
+                "scratch" => out.push((format!("scratch.{field}"),
+                    scratch_field(s, &field).unwrap_or_else(|| panic!("rv(&scratch.{field}, n): add it to scratch_field")))),
+                "b" => for mode in [BufMode::Eval, BufMode::Recompute, BufMode::Stored] {
+                    for i in 0..n_layers {
+                        let bb = s.block_bufs(i, mode);
+                        out.push((format!("b.{field} {mode:?} layer {i}"),
+                            block_field(&bb, &field).unwrap_or_else(|| panic!("rv(&b.{field}, n): add it to block_field"))));
+                    }
+                },
+                o => panic!("rv(&{o}.{field}, n): unknown owner"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn single_sequence_views_for_every_length() {
+        let cfg = BrasaConfig { d_model: 32, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 64, max_seq_len: 64,
+            byte_embed_dim: 8, ..BrasaConfig::tiny() };
+        let cap = cfg.max_seq_len;
+        let s = shape_scratch(&cfg, cap);
+        let calls = rv_calls();
+        assert!(calls.len() >= 30, "found only {} rv calls: the source scan is broken", calls.len());
+        for name in ["norm_rstd", "rstd1", "mean1", "rstd2", "mean2"] {
+            assert!(calls.iter().any(|c| c.1 == name), "{name}: no rv call found (the 1-D case is not covered)");
+        }
+        let targets = rv_targets(&s, cfg.n_layers);
+        let mut one_d = 0;
+        for (name, t) in &targets {
+            assert_eq!(t.shape()[0], cap, "{name}: leading dim {:?} is not the sequence capacity", t.shape());
+            let cols = if t.ndim() >= 2 { t.cols() } else { one_d += 1; 1 };
+            for n in [1, 2, 33, cap] {
+                let v = rv(t, n);
+                assert_eq!(v.len(), n * cols, "{name} n={n}");
+                assert_eq!(v.ptr(), t.ptr(), "{name} n={n}: the view must start at row 0");
+                if t.ndim() >= 2 { assert_eq!((v.rows(), v.cols()), (n, cols), "{name} n={n}"); }
+            }
+            // n == capacity is exactly the old `view()` (same pointer, same length).
+            assert_eq!(rv(t, cap).len(), t.view().len(), "{name}: capacity view differs from view()");
+        }
+        assert!(one_d > 0, "no 1-D tensor reached");
+        // Nothing in the single-sequence path still calls rows_view with the current length directly.
+        let src = include_str!("model.rs");
+        let direct = src.matches(concat!(".rows_view", "(0, n)")).count();
+        assert_eq!(direct, 1, "rows_view(0, n) must appear only inside rv (found {direct})");
+    }
+
+    /// Positive control: the 0935ab1 form (`rows_view(0, n)` on every tensor) panics on the 1-D norm statistics,
+    /// so the test above would have caught it.
+    #[test]
+    fn old_form_panics_on_one_d_norm_stats() {
+        let cfg = BrasaConfig { d_model: 32, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 64, max_seq_len: 64,
+            byte_embed_dim: 8, ..BrasaConfig::tiny() };
+        let s = shape_scratch(&cfg, cfg.max_seq_len);
+        for t in [&s.norm_rstd, &s.norm_mean, &s.rstd1, &s.mean1] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = t.rows_view(0, 2); }));
+            assert!(r.is_err(), "rows_view(0, 2) on a 1-D tensor should panic");
+        }
     }
 }

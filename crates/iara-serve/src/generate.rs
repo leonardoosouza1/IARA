@@ -1,12 +1,13 @@
 // ============================================================================
 // generate.rs — Autoregressive text generation loop
 // ============================================================================
-// Wraps the sampling pipeline into a generation config + loop.
-// Model forward pass is `todo!()` until iara-nn has a full forward.
+// Wraps the sampling pipeline into a generation config + loop, over any engine
+// that implements `ForwardPass` (plain, prompt lookup and speculative loops).
 // ============================================================================
 
 use std::collections::HashMap;
 
+use crate::sampler::{SamplerChain, SamplingParams};
 use crate::sampling::{self, Rng};
 
 /// Configuration for text generation.
@@ -27,6 +28,11 @@ pub struct GenerateConfig {
     /// Prompt lookup for greedy decoding: guess the next tokens from earlier text and
     /// check several per step. Faster on repetitive text, never changes the output.
     pub lookup: bool,
+    /// The llama.cpp sampler chain; `None` keeps the sampler above (temperature,
+    /// top-k, top-p, xorshift). Greedy chains use the same argmax path either way.
+    pub sampling: Option<SamplingParams>,
+    /// Stop strings (applied to the decoded text by `ModelServer`).
+    pub stops: Vec<String>,
 }
 
 impl Default for GenerateConfig {
@@ -39,6 +45,8 @@ impl Default for GenerateConfig {
             seed: 42,
             stop_token: None,
             lookup: true,
+            sampling: None,
+            stops: Vec::new(),
         }
     }
 }
@@ -89,6 +97,12 @@ pub trait ForwardPass {
     /// Longest sequence (prompt + generated) the model can process.
     fn context_len(&self) -> usize {
         usize::MAX
+    }
+
+    /// Tokens whose keys and values are in the cache, if the model can keep them
+    /// between generations and [`rewind_to`](Self::rewind_to) a shorter prefix.
+    fn cached_len(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -290,6 +304,11 @@ pub fn generate_speculative(
     let mut total_drafted: usize = 0;
     let mut total_accepted: usize = 0;
 
+    // A prompt longer than the context has no room: nothing is generated.
+    if sequence.len() > model.context_len() {
+        return SpeculativeResult { tokens: generated, total_drafted, total_accepted };
+    }
+
     // Prefill: run full model on the prompt to populate KV cache.
     // Sample the first token from the prefill logits.
     {
@@ -306,7 +325,9 @@ pub fn generate_speculative(
     }
 
     while generated.len() < config.max_tokens && sequence.len() <= model.context_len() {
-        let draft_count = n_draft.min(config.max_tokens - generated.len() - 1);
+        // The drafts and the validation write positions up to len + draft_count.
+        let room = model.context_len() - sequence.len();
+        let draft_count = n_draft.min(config.max_tokens - generated.len() - 1).min(room);
 
         // Draft with the first layers only, then drop their K/V entries: the full model
         // writes its own.
@@ -355,19 +376,47 @@ pub fn generate_streaming<F>(
     model: &mut dyn ForwardPass,
     prompt_tokens: &[u32],
     config: &GenerateConfig,
-    mut on_token: F,
+    on_token: F,
 ) -> Vec<u32>
 where
     F: FnMut(u32) -> bool, // return false to abort early
 {
     model.reset();
+    generate_streaming_from(model, prompt_tokens, config, on_token)
+}
 
+/// Like [`generate_streaming`], but the model is not reset: whatever prefix of
+/// `prompt_tokens` its cache already holds ([`ForwardPass::cached_len`] after a
+/// [`rewind_to`](ForwardPass::rewind_to)) is not computed again.
+pub fn generate_streaming_from<F>(
+    model: &mut dyn ForwardPass,
+    prompt_tokens: &[u32],
+    config: &GenerateConfig,
+    mut on_token: F,
+) -> Vec<u32>
+where
+    F: FnMut(u32) -> bool,
+{
     let mut rng = Rng::new(config.seed);
     let mut sequence: Vec<u32> = prompt_tokens.to_vec();
     let mut generated: Vec<u32> = Vec::with_capacity(config.max_tokens);
+    let mut chain = match config.sampling.as_ref().map(|p| SamplerChain::new(p, model.vocab_size(), model.context_len().min(1 << 20))) {
+        None => None,
+        Some(Ok(c)) => Some(c),
+        Some(Err(e)) => {
+            eprintln!("[generate] sampler settings refused: {e}");
+            return generated;
+        }
+    };
+    if let Some(c) = chain.as_mut() {
+        // The penalties see the prompt, as in llama.cpp.
+        for &t in &sequence[sequence.len().saturating_sub(model.context_len().min(1 << 20))..] {
+            c.accept(t);
+        }
+    }
 
     // Greedy decoding: use GPU argmax to avoid D2H of full logits.
-    let is_greedy = config.temperature < 0.001;
+    let is_greedy = chain.as_ref().map_or(config.temperature < 0.001, |c| c.is_plain_greedy());
     let width = if is_greedy && config.lookup { model.verify_width() } else { 1 };
     if width > 1 {
         return generate_lookup(model, sequence, config, width, on_token).0;
@@ -379,6 +428,15 @@ where
         }
         let token_id = if is_greedy {
             model.forward_argmax(&sequence)
+        } else if let Some(c) = chain.as_mut() {
+            let logits = model.forward(&sequence);
+            match c.sample(&logits) {
+                Ok(t) => { c.accept(t); t }
+                Err(e) => {
+                    eprintln!("[generate] {e}");
+                    break;
+                }
+            }
         } else {
             let mut logits = model.forward(&sequence);
             sampling::sample_token(
@@ -422,6 +480,7 @@ pub struct SpeculativeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampler::SamplingParams;
 
     /// A trivial "model" that always returns logits where token 3 dominates.
     struct ConstantModel;
@@ -475,6 +534,12 @@ mod tests {
         fn reset(&mut self) {
             self.cache.clear();
         }
+        fn rewind_to(&mut self, len: usize) {
+            self.cache.truncate(len);
+        }
+        fn cached_len(&self) -> Option<usize> {
+            Some(self.cache.len())
+        }
     }
 
     impl SpeculativeForwardPass for CachedModel {
@@ -525,6 +590,112 @@ mod tests {
         }
         fn context_len(&self) -> usize {
             60
+        }
+    }
+
+    /// Panics exactly where `QuantModel::feed` asserts: a sequence longer than
+    /// the context (`len + new tokens > max_seq`).
+    struct FullContextModel {
+        cache: usize,
+        context: usize,
+    }
+
+    impl FullContextModel {
+        fn feed(&mut self, tokens: &[u32]) -> u32 {
+            assert!(tokens.len() <= self.context, "context of {} tokens is full", self.context);
+            self.cache = tokens.len();
+            (tokens.len() % 7) as u32
+        }
+    }
+
+    impl ForwardPass for FullContextModel {
+        fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+            let t = self.feed(tokens);
+            (0..10).map(|i| if i == t { 5.0 } else { 0.0 }).collect()
+        }
+        fn forward_argmax(&mut self, tokens: &[u32]) -> u32 {
+            self.feed(tokens)
+        }
+        fn vocab_size(&self) -> usize {
+            10
+        }
+        fn reset(&mut self) {
+            self.cache = 0;
+        }
+        fn context_len(&self) -> usize {
+            self.context
+        }
+        fn cached_len(&self) -> Option<usize> {
+            Some(self.cache)
+        }
+        fn verify_width(&self) -> usize {
+            4
+        }
+        fn verify_greedy(&mut self, tokens: &[u32]) -> Vec<u32> {
+            assert!(self.cache + tokens.len() <= self.context, "context of {} tokens is full", self.context);
+            (0..tokens.len()).map(|_| { self.cache += 1; (self.cache % 7) as u32 }).collect()
+        }
+        fn rewind_to(&mut self, len: usize) {
+            self.cache = len;
+        }
+    }
+
+    /// Risk "a full context brings the quantised engine down": every generation
+    /// loop stops before feeding past the context, for prompts that leave no room,
+    /// fill the context or pass it, greedy, with prompt lookup and sampled.
+    #[test]
+    fn generation_never_feeds_past_the_context() {
+        let context = 16;
+        for prompt_len in [1usize, 12, 15, 16, 17, 40] {
+            let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| i % 10).collect();
+            for (temperature, lookup) in [(0.0, false), (0.0, true), (0.8, false)] {
+                let config = GenerateConfig { max_tokens: 50, temperature, lookup, ..Default::default() };
+                let out = generate_streaming(&mut FullContextModel { cache: 0, context }, &prompt, &config, |_| true);
+                // No panic is the result; and nothing is generated past the context.
+                assert!(prompt_len + out.len() <= (context + 1).max(prompt_len), "prompt {prompt_len}: {} tokens", out.len());
+            }
+        }
+    }
+
+    impl SpeculativeForwardPass for FullContextModel {
+        fn forward_early_exit(&mut self, tokens: &[u32], _n_layers: usize) -> Vec<f32> {
+            self.forward(tokens)
+        }
+        fn forward_validate(&mut self, tokens: &[u32]) -> Vec<Vec<f32>> {
+            let from = self.cache;
+            self.feed(tokens);
+            (from..tokens.len()).map(|i| (0..10).map(|j| if j == i % 7 { 5.0 } else { 0.0 }).collect()).collect()
+        }
+        fn rewind_cache(&mut self, len: usize) {
+            self.cache = len;
+        }
+        fn cache_len(&self) -> usize {
+            self.cache
+        }
+        fn n_layers(&self) -> usize {
+            4
+        }
+    }
+
+    /// Risk 10 for the f32 engine: the speculative loop drafted `n_draft` tokens
+    /// with no room check and fed a prompt longer than the context, which panics
+    /// the model (`total_len <= cache.max_seq` in `TransformerModel`). It must stop
+    /// at the context like the plain loop, greedy and sampled.
+    #[test]
+    fn speculative_generation_never_feeds_past_the_context() {
+        let context = 16;
+        for prompt_len in [1usize, 9, 12, 15, 16, 17, 40] {
+            let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| i % 10).collect();
+            for temperature in [0.0, 0.8] {
+                for n_draft in [1, 4, 16] {
+                    let config = GenerateConfig { max_tokens: 50, temperature, ..Default::default() };
+                    let out = generate_speculative(&mut FullContextModel { cache: 0, context }, &prompt, &config, n_draft, 1);
+                    assert!(
+                        prompt_len + out.tokens.len() <= (context + 1).max(prompt_len),
+                        "prompt {prompt_len} draft {n_draft}: {} tokens", out.tokens.len()
+                    );
+                }
+            }
         }
     }
 
@@ -806,5 +977,48 @@ mod tests {
         // Zero acceptance because draft and full disagree.
         assert_eq!(result.total_accepted, 0, "should have 0 acceptance");
         assert!(result.total_drafted > 0, "should have drafted tokens");
+    }
+
+    /// The llama.cpp chain at temperature 0 gives the tokens of the old greedy path.
+    #[test]
+    fn the_greedy_chain_matches_the_old_greedy_path() {
+        let prompt = [1, 4, 2];
+        let old = GenerateConfig { max_tokens: 30, temperature: 0.0, lookup: false, ..Default::default() };
+        let new = GenerateConfig { sampling: Some(SamplingParams { temperature: 0.0, ..Default::default() }), ..old.clone() };
+        let a = generate(&mut CachedModel { cache: vec![] }, &prompt, &old);
+        let b = generate(&mut CachedModel { cache: vec![] }, &prompt, &new);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 30);
+    }
+
+    /// A sampled chain is deterministic given its seed, and a seed changes the draw.
+    #[test]
+    fn a_sampled_chain_is_deterministic() {
+        let prompt = [1, 4, 2];
+        let config = |seed| GenerateConfig {
+            max_tokens: 40,
+            sampling: Some(SamplingParams { temperature: 3.0, top_k: 0, top_p: 1.0, min_p: 0.0, seed, ..Default::default() }),
+            ..Default::default()
+        };
+        let a = generate(&mut CachedModel { cache: vec![] }, &prompt, &config(7));
+        assert_eq!(a, generate(&mut CachedModel { cache: vec![] }, &prompt, &config(7)));
+        assert_ne!(a, generate(&mut CachedModel { cache: vec![] }, &prompt, &config(8)));
+    }
+
+    /// Continuing from a kept prefix gives what a fresh run gives, and the model
+    /// is only asked for the tokens after the prefix (its `extend` checks that the
+    /// cached entries match).
+    #[test]
+    fn a_kept_prefix_gives_the_same_tokens() {
+        let config = GenerateConfig { max_tokens: 20, temperature: 0.0, lookup: false, ..Default::default() };
+        let mut model = CachedModel { cache: vec![] };
+        let first = generate(&mut model, &[3, 1, 4], &config);
+        let mut next: Vec<u32> = vec![3, 1, 4];
+        next.extend(&first[..10]);
+        next.push(9);
+        model.rewind_to(13);
+        let reused = generate_streaming_from(&mut model, &next, &config, |_| true);
+        let fresh = generate(&mut CachedModel { cache: vec![] }, &next, &config);
+        assert_eq!(reused, fresh);
     }
 }

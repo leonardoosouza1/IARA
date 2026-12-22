@@ -9,7 +9,7 @@
 
 use crate::hash::{fnv1a_64, write_hash_sidecar};
 use crate::safetensors::SfDType;
-use crate::CkptResult;
+use crate::{CkptError, CkptResult};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -70,6 +70,25 @@ impl CheckpointWriter {
     /// Uses atomic write (temp file + rename) so a crash never leaves a
     /// half-written checkpoint.
     pub fn finish(self) -> CkptResult<()> {
+        // 0. Contract: what is written reads back as written. Each tensor holds
+        // exactly the bytes of its shape and type, and each name appears once
+        // (the reader keeps one entry per name).
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tensors {
+            let want = t.shape.iter().try_fold(t.dtype.element_size(), |acc, &d| acc.checked_mul(d));
+            iara_contract::ensure!(
+                want == Some(t.data.len()),
+                CkptError::InvalidFormat(format!(
+                    "tensor '{}': {} bytes for shape {:?} of {}",
+                    t.name, t.data.len(), t.shape, t.dtype.as_str()
+                ))
+            );
+            iara_contract::ensure!(
+                seen.insert(t.name.as_str()),
+                CkptError::InvalidFormat(format!("tensor '{}' written twice", t.name))
+            );
+        }
+
         // 1. Compute cumulative data offsets (relative to data section start).
         let mut offset = 0usize;
         let mut entries: Vec<(&TensorEntry, usize, usize)> = Vec::new();
@@ -166,7 +185,7 @@ mod tests {
 
     #[test]
     fn write_read_f32_roundtrip() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_writer_f32.safetensors");
 
         let data: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
@@ -199,7 +218,7 @@ mod tests {
 
     #[test]
     fn write_multiple_tensors() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_writer_multi.safetensors");
 
         let d1: Vec<u8> = vec![0x80, 0x3F, 0x80, 0xBF]; // BF16: 1.0, -1.0
@@ -225,7 +244,7 @@ mod tests {
 
     #[test]
     fn write_empty_checkpoint() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_writer_empty.safetensors");
 
         let w = CheckpointWriter::new(&path);

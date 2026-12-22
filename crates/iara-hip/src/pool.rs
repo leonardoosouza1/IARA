@@ -2,8 +2,8 @@
 //!
 //! Allocates one large block from the GPU at boot via a single `hipMalloc` and
 //! hands out 256-byte-aligned slices at zero overhead. Eliminates per-tensor
-//! `hipMalloc` synchronisation during training (each call costs ~1 ms of driver
-//! stall).
+//! `hipMalloc` synchronisation during training (each call stalls the driver;
+//! `CLAUDE.md` puts it at ~100-200 µs plus an implicit sync).
 //!
 //! # Layout
 //!
@@ -31,12 +31,14 @@ type Result<T> = crate::error::Result<T>;
 
 /// Alignment for all pool allocations (bytes).
 /// AMD GPUs require 256-byte alignment for optimal coalesced memory access.
-const ALIGN: usize = 256;
+pub const ALIGN: usize = 256;
 
 /// Round `n` up to the next multiple of [`ALIGN`].
 #[inline]
 const fn align_up(n: usize) -> usize {
-    (n + ALIGN - 1) & !(ALIGN - 1)
+    // Saturates: a size within ALIGN of usize::MAX becomes usize::MAX rounded
+    // down, which no pool can hold (instead of wrapping to a tiny size).
+    n.saturating_add(ALIGN - 1) & !(ALIGN - 1)
 }
 
 // ── PoolSlice ──────────────────────────────────────────────────────────────
@@ -272,7 +274,9 @@ impl VramPool {
             let current = self.pin_top.load(Ordering::Relaxed);
             let temp = self.temp_top.load(Ordering::Relaxed);
 
-            let new_top = current + aligned;
+            // `aligned` can be close to usize::MAX: an unchecked sum wraps
+            // and would hand out a slice past the end of the pool.
+            let new_top = current.checked_add(aligned).unwrap_or(usize::MAX);
             if new_top > temp {
                 return Err(HipError::Hip {
                     code: -1,
@@ -496,5 +500,20 @@ mod tests {
         assert_eq!(pool.pinned(), 256);
         assert_eq!(pool.used(), 256);
         assert_eq!(pool.free(), 4096 - 256);
+    }
+
+    /// A pinned request so large that `pin_top + size` passes usize::MAX is
+    /// refused (the unchecked sum wrapped and handed out a slice past the pool).
+    #[test]
+    fn pinned_alloc_refuses_a_size_that_overflows_the_offset() {
+        let pool = VramPool::new_mock(4096).unwrap();
+        let _ = pool.alloc_pinned::<u8>(256).unwrap();
+        let huge = usize::MAX - 300;
+        assert!(pool.alloc_pinned::<u8>(huge).is_err(), "an overflowing pinned request was granted");
+        assert!(pool.alloc::<u8>(huge).is_err());
+        assert!(pool.alloc_pinned::<u8>(usize::MAX).is_err());
+        assert_eq!(pool.pinned(), 256);
+        // The pool still works.
+        assert!(pool.alloc_pinned::<u8>(256).is_ok());
     }
 }

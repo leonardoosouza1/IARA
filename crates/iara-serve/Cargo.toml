@@ -18,3 +18,6 @@ iara-nn = { path = "../iara-nn" }
 iara-ckpt = { path = "../iara-ckpt" }
 iara-data = { path = "../iara-data" }
 iara-train = { path = "../iara-train" }
+iara-brasa = { path = "../iara-brasa" }
+# O_NOFOLLOW / geteuid for the private pack-cache files (and the tests).
+libc = "0.2"

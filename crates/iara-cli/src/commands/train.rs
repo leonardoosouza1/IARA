@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn latest_checkpoint_skips_incomplete() {
-        let d = std::env::temp_dir().join(format!("iara-latest-ckpt-{}", std::process::id()));
+        let d = crate::test_scratch().join(format!("iara-latest-ckpt-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for f in ["step_000100.safetensors", "step_000100.trainstate", "step_000200.safetensors", "step_000200.trainstate",
                   "step_000300.safetensors", "other.safetensors"] {

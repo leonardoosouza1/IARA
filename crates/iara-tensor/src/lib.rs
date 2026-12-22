@@ -9,8 +9,7 @@
 //! [`DType`] describes the element type, and the [`dtype`] module provides
 //! host-side BF16/F32 conversion utilities.
 //!
-//! All device memory goes through `iara-hip`. Until that crate is fully
-//! implemented, constructors that allocate use `todo!()`.
+//! All device memory goes through `iara-hip`.
 
 pub mod dtype;
 pub mod quantize;

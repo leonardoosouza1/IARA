@@ -1,0 +1,17 @@
+[package]
+name = "iara-contract"
+description = "Contracts for the CPU side of IARA: preconditions and postconditions, written down and checked."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Release builds check the cheap (O(1)) contracts unless this is on.
+cheap-off = []
+# Release builds also check the O(n) contracts (always on in debug and tests).
+full = []
+# Count every contract evaluated (see `checks_run`), to measure the cost per step.
+count = []
+
+[dependencies]

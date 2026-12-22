@@ -340,6 +340,35 @@ fn counts_against_host(met: bool) {
     println!("{checked} distributions checked, {halvings} halvings");
 }
 
+/// A batch of more than 2^15 rows adds its counts in groups of whole windows:
+/// the same counts as the same groups sent as batches of their own. One byte
+/// repeated over 20 windows of 4,096 would carry past 2^16 in a single add.
+#[test]
+fn large_batches_add_counts_in_groups() {
+    let (b, t) = (20, 4096);
+    let mut gpu = ctx();
+    let data = vec![b'a'; b * (t + 1)];
+    let dev = upload(&data, &mut gpu);
+    let counts = |m: &BrasaModel| (0..ORDERS).map(|k| m.memory.as_ref().unwrap().debug_counts(k)).collect::<Vec<_>>();
+    let mut one = model(t, mem(KeyKind::Off, true), &mut gpu);
+    one.ensure_batch(b, t, 1, &mut gpu);
+    one.begin_window(&[StepCtl::default()], None, None, &mut gpu);
+    one.forward_batch(&io(dev, b, t), &StressArgs::OFF, &mut gpu);
+    let mut apart = model(t, mem(KeyKind::Off, true), &mut gpu);
+    apart.ensure_batch(8, t, 3, &mut gpu);
+    apart.begin_window(&[StepCtl::default(); 3], None, None, &mut gpu);
+    for (first, n) in [(0, 8), (8, 8), (16, 4)] {
+        let at = GpuPtr((dev.0 as usize + first * (t + 1)) as *mut c_void);
+        apart.forward_batch(&io(at, n, t), &StressArgs::OFF, &mut gpu);
+    }
+    let (x, y) = (counts(&one), counts(&apart));
+    // 8 x 4,094 = 32,752 per group: no halving, then 65,504 halved to 32,752, then 49,128 halved to 24,564.
+    let top = x[0].iter().copied().max().unwrap();
+    println!("largest order-3 cell {top}");
+    assert_eq!(top, 24_564);
+    for k in 0..ORDERS { assert!(x[k] == y[k], "order {k}: counts differ"); }
+}
+
 /// Checked rows: an address that does not own its row reads zeros and leaves
 /// it alone; owners and votes follow the host simulation of the vote.
 #[test]

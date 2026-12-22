@@ -27,10 +27,12 @@
 //! Configurations without this path are refused by [`unsupported`] with the reason;
 //! they keep `generate::Generator`.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_hip::kernel::Args;
+use iara_hip::RecordedStep;
 use iara_nn::transformer::{MlpBlock, NormLayer};
 use iara_tensor::Tensor;
 
@@ -59,6 +61,80 @@ const MAX_LAGS: usize = SEQ - BYTES;
 /// Positions whose scores fit the group memory of a workgroup.
 const MAX_ROWS: usize = 4096;
 const LEVELS: usize = RATIO.len();
+/// Cached rows per workgroup of the split attention (`BD_PART`).
+const PART: usize = 64;
+
+/// Choices of the cached step. The default is the original step, bit for bit: every
+/// option is off. On the RX 6750 XT (177 M, 2026-12-19) split attention and the recorded
+/// step measured slower (363 and 377 bytes/s against 386); they stay for other cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Matrices of the step read as fp16 copies (sums stay F32): half the weight
+    /// traffic a byte costs. Changes rounding (logits move by about 5e-4 relative
+    /// on the best 177 M model), so a sampled text can take another byte where the greedy one
+    /// does not. The copies are made by `set_options` and again before the next
+    /// step or window pass after any weight write (`BrasaModel::weights_version`).
+    pub half_weights: bool,
+    /// Attention of the new row split into chunks of 64 cached rows, so a step has
+    /// more workgroups. Changes only the order of the sums. Off by default.
+    pub split_attention: bool,
+    /// Record the kernels of a step once and replay them with one call (same
+    /// results bit for bit; off while `IARA_KPROF` times every kernel). Off by default.
+    pub record: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self { Self { half_weights: false, split_attention: false, record: false } }
+}
+
+/// fp16 copies of the matrices of the step, one allocation.
+struct HalfWeights {
+    /// F32 source, fp16 copy, elements.
+    map: Vec<(GpuPtr, GpuPtr, usize)>,
+    /// Owns the copies.
+    _memory: Tensor,
+}
+
+impl HalfWeights {
+    fn of(&self, w: GpuPtr) -> Option<GpuPtr> { self.map.iter().find(|m| m.0 == w).map(|m| m.1) }
+}
+
+/// Every matrix that a step multiplies by, with the elements the product reads: `m x k`
+/// of the call in [`CachedGenerator::kernels`], not the length of the parameter. The joint
+/// products read past their first parameter into the next ones of the arena (Q | K | V,
+/// gate | up), so the copy must cover the whole `m x k` block.
+fn step_matrices(model: &BrasaModel) -> Vec<(GpuPtr, usize)> {
+    let c = &model.config;
+    let (d, dh) = (c.d_model, c.d_model / c.n_heads);
+    let mut out = Vec::new();
+    let mut add = |p: GpuPtr, n: usize| if !out.iter().any(|m: &(GpuPtr, usize)| m.0 == p) { out.push((p, n)) };
+    for (i, blk) in model.blocks.iter().enumerate() {
+        let at = &blk.attention;
+        if c.is_liquid(i) {
+            let s = c.liquid_dim();
+            add(wp(&at.q_proj.weight), 3 * s * d);
+            add(wp(&at.out_proj.weight), d * s);
+        } else {
+            add(wp(&at.q_proj.weight), (c.n_heads + 2 * c.n_kv_heads) * dh * d);
+            add(model.attention_out(Precision::F32, i), d * d);
+            if let Some(q) = model.arch.as_ref().and_then(|a| a.liquid[i].as_ref()) {
+                let s = c.parallel_dim();
+                add(wp(&q.input), 3 * s * d);
+                add(tp(&q.folded_liquid), d * s);
+            }
+        }
+        if let MlpBlock::Swiglu(mlp) = &blk.mlp {
+            add(wp(&mlp.gate_proj.weight), 2 * c.d_ff * d);
+            add(wp(&mlp.down_proj.weight), d * c.d_ff);
+        }
+    }
+    for k in model.arch.iter().flat_map(|a| &a.links) {
+        add(wp(&k.up), d * d);
+        add(wp(&k.down), d * d);
+    }
+    add(wp(&model.head.weight), BrasaConfig::VOCAB_SIZE * d);
+    out
+}
 
 /// Why `model` cannot generate from cached state, `None` if it can.
 pub fn unsupported(model: &BrasaModel) -> Option<String> {
@@ -69,6 +145,7 @@ pub fn unsupported(model: &BrasaModel) -> Option<String> {
     if model.recompute_blocks { return no("activations are not stored (recompute mode)"); }
     if model.memory.is_some() { return no("byte-addressed memories"); }
     if c.arch.hippo != Hippo::Off { return no("hippocampus"); }
+    if c.arch.copier.is_bank() { return no("copier over the byte bank"); }
     if c.arch.cut != Cut::Fixed { return no("boundaries that are not fixed"); }
     if c.max_seq_len > MAX_ROWS || c.max_seq_len < 2 { return Some(format!("windows of {} bytes (2 to {MAX_ROWS})", c.max_seq_len)); }
     if c.conv_kernels.iter().any(|&k| k > MAX_LAGS) { return Some(format!("convolutions wider than {MAX_LAGS}")); }
@@ -80,6 +157,7 @@ pub fn unsupported(model: &BrasaModel) -> Option<String> {
 }
 
 /// Host side of one sequence.
+#[derive(Clone)]
 struct Sequence {
     /// The context: what the slot has read since its last whole-window pass began.
     context: Vec<u8>,
@@ -88,6 +166,19 @@ struct Sequence {
     candidates: [u16; CANDIDATES],
     /// Bytes of the text read so far (the context may be shorter).
     read: usize,
+}
+
+/// A saved reading state of a one-sequence [`CachedGenerator`] (see [`CachedGenerator::snapshot`]).
+pub struct Snapshot {
+    memory: Tensor,
+    sequence: Sequence,
+    logits: Vec<f32>,
+    generation: u64,
+}
+
+impl Snapshot {
+    /// Device bytes held.
+    pub fn bytes(&self) -> usize { self.memory.len() * 4 }
 }
 
 /// What the last byte of a sequence closed.
@@ -150,6 +241,9 @@ pub struct CachedGenerator {
     out: GpuPtr,
     losses: GpuPtr,
     ctl: GpuPtr,
+    /// Softmax pieces of the split attention `[slots, heads, chunks, d_head + 4]`,
+    /// allocated when that option is first turned on.
+    parts: Option<Tensor>,
     /// Device copy of the window of a whole-window pass, and its padded host copy.
     input: GpuPtr,
     window: Vec<u8>,
@@ -160,6 +254,23 @@ pub struct CachedGenerator {
     /// Batch buffers that the folded matrices belong to.
     generation: u64,
     rebuilds: u64,
+    options: DecodeOptions,
+    half: Option<HalfWeights>,
+    /// Products of the last step that found no fp16 copy and read F32 weights.
+    f32_products: Cell<usize>,
+    /// `BrasaModel::weights_version` when the fp16 copies were last made, and when
+    /// they were last made after a window pass (which recomputes the folded matrices).
+    half_version: u64,
+    pass_version: u64,
+    /// `BrasaModel::batch_generation` when the copy map was made: the folded matrices of
+    /// parallel liquid blocks live in the batch buffers, so a new generation moves them.
+    half_generation: u64,
+    /// Recorded steps, one per pattern of levels with a new row.
+    recorded: [Option<RecordedStep>; 1 << LEVELS],
+    /// `f32_products` of each recorded step (a replay does not count).
+    recorded_f32: [usize; 1 << LEVELS],
+    /// A step ran eagerly since the recordings were last dropped.
+    warm: bool,
 }
 
 fn at(p: GpuPtr, floats: usize) -> GpuPtr { GpuPtr((p.0 as usize + floats * 4) as *mut c_void) }
@@ -211,7 +322,7 @@ impl CachedGenerator {
             used, slots, width: d, kept,
             by_byte: place[by_byte], by_row: by_row.map_or(GpuPtr::null(), |k| place[k]),
             x: levels.map(|l| place[l[0]]), sum: levels.map(|l| place[l[1]]), down: levels.map(|l| place[l[2]]),
-            n, tmp, joint, mixed, hidden, out, losses, ctl, input, memory,
+            n, tmp, joint, mixed, hidden, out, losses, ctl, input, parts: None, memory,
             window: vec![b' '; t],
             record: [0; MAX_SLOTS * SEQ],
             on: [false; LEVELS],
@@ -222,8 +333,118 @@ impl CachedGenerator {
             logits: vec![0.0; slots * BrasaConfig::VOCAB_SIZE],
             generation: 0,
             rebuilds: 0,
+            options: DecodeOptions::default(),
+            half: None,
+            f32_products: Cell::new(0),
+            half_version: 0,
+            pass_version: 0,
+            half_generation: 0,
+            recorded: std::array::from_fn(|_| None),
+            recorded_f32: [0; 1 << LEVELS],
+            warm: false,
         })
     }
+
+    /// Save everything a one-sequence generator has read: a device copy of its caches,
+    /// the host side of the sequence and its logits. Restoring it with
+    /// [`restore`](Self::restore) puts the generator back exactly where it was.
+    pub fn snapshot(&self, gpu: &mut GpuContext) -> Snapshot {
+        assert_eq!(self.used, 1, "snapshots are of one-sequence generators");
+        let memory = zeros(self.memory.len());
+        // SAFETY: both buffers hold `memory.len()` floats.
+        unsafe { gpu.copy_d2d(tp(&self.memory), tp(&memory), self.memory.len() * 4).expect("snapshot"); }
+        Snapshot { memory, sequence: self.sequences[0].clone(), logits: self.logits.clone(), generation: self.generation }
+    }
+
+    /// Go back to a state saved by [`snapshot`](Self::snapshot) of this generator.
+    pub fn restore(&mut self, s: &Snapshot, gpu: &mut GpuContext) {
+        assert_eq!(s.memory.len(), self.memory.len(), "snapshot of another generator");
+        // SAFETY: both buffers hold `memory.len()` floats.
+        unsafe { gpu.copy_d2d(tp(&s.memory), tp(&self.memory), self.memory.len() * 4).expect("restore"); }
+        self.sequences[0] = s.sequence.clone();
+        self.logits.copy_from_slice(&s.logits);
+        self.generation = s.generation;
+    }
+
+    /// The options of the step.
+    pub fn options(&self) -> DecodeOptions { self.options }
+
+    /// Change the options of the step. Turning `half_weights` on allocates the
+    /// fp16 copies (once) and fills them from the current weights; they are made
+    /// again whenever `model.weights_version()` changes (optimizer step, load).
+    /// Turning `split_attention` on allocates its buffer (once).
+    pub fn set_options(&mut self, model: &BrasaModel, options: DecodeOptions, gpu: &mut GpuContext) {
+        if options.split_attention && self.parts.is_none() {
+            let c = &model.config;
+            let (t, dh) = (c.max_seq_len, c.d_model / c.n_heads);
+            self.parts = Some(zeros(self.slots * c.n_heads * t.div_ceil(PART) * (dh + 4)));
+        }
+        if options.half_weights && self.half.is_none() { self.map_half(model); }
+        self.options = options;
+        if options.half_weights { self.refresh_half(model, false, gpu); }
+        self.recorded = std::array::from_fn(|_| None);
+        self.warm = false;
+    }
+
+    /// Bytes of the fp16 weight copies (0 without them).
+    pub fn half_bytes(&self) -> usize { self.half.as_ref().map_or(0, |h| h.map.iter().map(|m| m.2.next_multiple_of(8) * 2).sum()) }
+
+    /// Products of the last step that read F32 weights while `half_weights` is on
+    /// (inner size not a multiple of 8, or a matrix without a copy).
+    pub fn f32_products(&self) -> usize { self.f32_products.get() }
+
+    /// Allocate the fp16 copies of the matrices the step multiplies by now.
+    fn map_half(&mut self, model: &BrasaModel) {
+        let matrices = step_matrices(model);
+        // 8 halves (16 bytes) per piece boundary: rows of a multiple of 8 stay aligned.
+        let halves: usize = matrices.iter().map(|m| m.1.next_multiple_of(8)).sum();
+        let memory = zeros(halves.div_ceil(2));
+        let mut o = 0usize;
+        let map = matrices.iter().map(|&(w, n)| {
+            let h = GpuPtr((tp(&memory).0 as usize + o * 2) as *mut c_void);
+            o += n.next_multiple_of(8);
+            (w, h, n)
+        }).collect();
+        self.half = Some(HalfWeights { map, _memory: memory });
+        self.half_generation = model.batch_generation();
+    }
+
+    /// Whether the copies must be made again before a step (`pass`: before the step of
+    /// a window pass, which has just recomputed the folded matrices).
+    fn half_stale(&self, model: &BrasaModel, pass: bool) -> bool {
+        self.options.half_weights && self.half.is_some()
+            && (if pass { self.pass_version } else { self.half_version } != model.weights_version()
+                || self.half_generation != model.batch_generation())
+    }
+
+    /// fp16 copies from the current weights. `pass`: the folded matrices were just
+    /// recomputed from them (a window pass). After a new batch generation the folded
+    /// matrices have moved: the sources are looked up again (same sizes, same copies),
+    /// or the copies are laid out again if the list changed.
+    fn refresh_half(&mut self, model: &BrasaModel, pass: bool, gpu: &mut GpuContext) {
+        if self.half.is_some() && self.half_generation != model.batch_generation() {
+            let now = step_matrices(model);
+            let h = self.half.as_mut().expect("checked");
+            if now.len() == h.map.len() && now.iter().zip(&h.map).all(|(a, b)| a.1 == b.2) {
+                for (m, a) in h.map.iter_mut().zip(&now) { m.0 = a.0; }
+                self.half_generation = model.batch_generation();
+            } else {
+                // New copy buffers: recordings that read the old ones are dropped.
+                self.map_half(model);
+                (self.recorded, self.warm) = (std::array::from_fn(|_| None), false);
+            }
+        }
+        let Some(h) = &self.half else { return };
+        for &(w, c, n) in &h.map {
+            let mut a = Args::new().ptr(w.0).ptr(c.0).dim(n);
+            run("bd_to_half", grid(n, 1), 0, &mut a, gpu);
+        }
+        self.half_version = model.weights_version();
+        if pass { self.pass_version = self.half_version; }
+    }
+
+    /// Device bytes of the split-attention buffer (0 until that option is turned on).
+    pub fn split_bytes(&self) -> usize { self.parts.as_ref().map_or(0, |p| p.len() * 4) }
 
     /// Device bytes of the caches.
     pub fn bytes(&self) -> usize { self.memory.len() * 4 }
@@ -265,8 +486,12 @@ impl CachedGenerator {
         unsafe { gpu.copy_d2d(at(model.logits_dev(), (len - 1) * v), at(self.out, slot * v), v * 4).expect("keep logits"); }
         if tables || self.generation != model.batch_generation() {
             model.front_tables(self.by_byte, self.by_row, self.input, t, gpu);
+            if self.generation != model.batch_generation() { (self.recorded, self.warm) = (std::array::from_fn(|_| None), false); }
             self.generation = model.batch_generation();
         }
+        // The weights changed since the copies were made after a pass: forward_eval above
+        // has also recomputed the folded matrices from them, so copy everything again.
+        if self.half_stale(model, true) { self.refresh_half(model, true, gpu); }
 
         let c = &model.config;
         let seq = &mut self.sequences[slot];
@@ -374,9 +599,42 @@ impl CachedGenerator {
     }
 
     /// The new row of every slot through the model: `ctl` to `out`.
-    fn row(&self, model: &BrasaModel, gpu: &mut GpuContext) {
+    fn row(&mut self, model: &BrasaModel, gpu: &mut GpuContext) {
         // SAFETY: `ctl` holds one record per slot.
         unsafe { gpu.copy_h2d_i32(&self.record[..self.slots * SEQ], self.ctl).expect("H2D step record"); }
+        // Weights written since the copies were made (a step without a new text).
+        if self.half_stale(model, false) { self.refresh_half(model, false, gpu); }
+        if !self.options.record || iara_hip::kprof::enabled() { return self.kernels(model, gpu); }
+        let key = self.on.iter().enumerate().fold(0, |k, (l, &on)| k | (on as usize) << l);
+        if self.recorded[key].is_none() && !self.warm {
+            // The first step runs eagerly: kernels are looked up and loaded outside a recording.
+            self.warm = true;
+            return self.kernels(model, gpu);
+        }
+        if self.recorded[key].is_none() {
+            // Every pattern of levels this model can see at once, so that later steps
+            // neither record nor allocate. The kernels read which slots run from `ctl`.
+            let levels = 1 + model.config.arch.coarse.min(LEVELS - 1);
+            let now = self.on;
+            for upper in 0..1usize << (levels - 1) {
+                let k = 1 | upper << 1;
+                self.on = std::array::from_fn(|l| k >> l & 1 == 1);
+                // SAFETY: every pointer of the step belongs to `self` or to the model's
+                // weights and batch buffers; a new batch generation drops the recordings.
+                let (step, ()) = unsafe { gpu.record_step(|g| { self.kernels(model, g); Ok(()) }) }.expect("record the cached step");
+                self.recorded[k] = Some(step);
+                self.recorded_f32[k] = self.f32_products.get();
+            }
+            self.on = now;
+        }
+        self.f32_products.set(self.recorded_f32[key]);
+        // SAFETY: as above.
+        unsafe { self.recorded[key].as_ref().expect("recorded").replay() }.expect("replay the cached step");
+    }
+
+    /// The kernels of one step, `ctl` already on the device.
+    fn kernels(&self, model: &BrasaModel, gpu: &mut GpuContext) {
+        self.f32_products.set(0);
         let c = &model.config;
         let (nb, d, dh) = (self.slots, c.d_model, c.d_model / c.n_heads);
         let (n, tmp) = (self.n, self.tmp);
@@ -420,10 +678,21 @@ impl CachedGenerator {
                     let (h, kv) = (c.n_heads, c.n_kv_heads);
                     let rows = level_rows(c.max_seq_len, l);
                     self.gemv(l, n, wp(&at.q_proj.weight), self.joint, (h + 2 * kv) * dh, d, false, gpu);
-                    let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(self.joint.0).ptr(keys.0).ptr(values.0).ptr(self.mixed.0)
-                        .ptr(model.rope_cos_dev.0).ptr(model.rope_sin_dev.0)
-                        .dim(nb).dim(h).dim(kv).dim(dh).dim(rows).f32(1.0 / (dh as f32).sqrt());
-                    run("bd_attn", (nb * h) as u32, rows * 4, &mut a, gpu);
+                    let scale = 1.0 / (dh as f32).sqrt();
+                    if let (true, Some(parts)) = (self.options.split_attention, self.parts.as_ref().map(tp)) {
+                        let chunks = rows.div_ceil(PART);
+                        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(self.joint.0).ptr(keys.0).ptr(values.0).ptr(parts.0)
+                            .ptr(model.rope_cos_dev.0).ptr(model.rope_sin_dev.0)
+                            .dim(nb).dim(h).dim(kv).dim(dh).dim(rows).dim(chunks).f32(scale);
+                        run_threads("bd_attn_part", (nb * h * chunks) as u32, PART, 0, &mut a, gpu);
+                        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(parts.0).ptr(self.mixed.0).dim(nb).dim(h).dim(dh).dim(chunks);
+                        run("bd_attn_join", grid(nb * h * dh, 1), 0, &mut a, gpu);
+                    } else {
+                        let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(self.joint.0).ptr(keys.0).ptr(values.0).ptr(self.mixed.0)
+                            .ptr(model.rope_cos_dev.0).ptr(model.rope_sin_dev.0)
+                            .dim(nb).dim(h).dim(kv).dim(dh).dim(rows).f32(scale);
+                        run("bd_attn", (nb * h) as u32, rows * 4, &mut a, gpu);
+                    }
                     self.gemv(l, self.mixed, model.attention_out(Precision::F32, i), tmp, d, d, false, gpu);
                     if let Some(state) = parallel {
                         let q = model.arch.as_ref().and_then(|a| a.liquid[i].as_ref()).expect("parallel liquid");
@@ -436,7 +705,7 @@ impl CachedGenerator {
             }
             self.norm(l, tmp, rms(&blk.norm2), c.norm_eps, false, false, gpu);
             let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("cached step needs SwiGLU") };
-            self.product(GLU, l, n, wp(&mlp.gate_proj.weight), self.hidden, c.d_ff, d, false, gpu);
+            self.product(true, l, n, wp(&mlp.gate_proj.weight), self.hidden, c.d_ff, d, false, gpu);
             self.gemv(l, self.hidden, wp(&mlp.down_proj.weight), tmp, d, c.d_ff, false, gpu);
             add = tmp;
         }
@@ -465,13 +734,28 @@ impl CachedGenerator {
     /// `y = W x` (`add`: `y += W x`) for every slot with a new row on level `l`, `W [m, k]`.
     #[allow(clippy::too_many_arguments)]
     fn gemv(&self, l: usize, x: GpuPtr, w: GpuPtr, y: GpuPtr, m: usize, k: usize, add: bool, gpu: &mut GpuContext) {
-        self.product(GEMV, l, x, w, y, m, k, add, gpu);
+        self.product(false, l, x, w, y, m, k, add, gpu);
     }
 
-    /// Kernel of `names` for the number of slots.
+    /// Product (`glu`: SwiGLU of the two halves of `w`) for the number of slots,
+    /// from the fp16 copy of `w` when there is one.
     #[allow(clippy::too_many_arguments)]
-    fn product(&self, names: [&'static str; 3], l: usize, x: GpuPtr, w: GpuPtr, y: GpuPtr, m: usize, k: usize, add: bool, gpu: &mut GpuContext) {
-        let name = names[match self.slots { 1 => 0, 4 => 1, _ => 2 }];
+    fn product(&self, glu: bool, l: usize, x: GpuPtr, w: GpuPtr, y: GpuPtr, m: usize, k: usize, add: bool, gpu: &mut GpuContext) {
+        let s = match self.slots { 1 => 0, 4 => 1, _ => 2 };
+        let half = match &self.half {
+            Some(h) if self.options.half_weights => {
+                let c = if k.is_multiple_of(8) { h.of(w) } else { None };
+                if c.is_none() { self.f32_products.set(self.f32_products.get() + 1); }
+                c
+            }
+            _ => None,
+        };
+        let (name, w) = match (half, glu) {
+            (Some(c), false) => (HGEMV[s], c),
+            (Some(c), true) => (HGLU[s], c),
+            (None, false) => (GEMV[s], w),
+            (None, true) => (GLU[s], w),
+        };
         let mut a = Args::new().ptr(self.ctl.0).dim(l).ptr(x.0).ptr(w.0).ptr(y.0).dim(m).dim(k).i32(add as i32);
         run(name, m.div_ceil(BLOCK / gpu.wave_size() as usize) as u32, 0, &mut a, gpu);
     }
@@ -492,10 +776,17 @@ impl CachedGenerator {
 
 const GEMV: [&str; 3] = ["bd_gemv_1", "bd_gemv_4", "bd_gemv_8"];
 const GLU: [&str; 3] = ["bd_glu_1", "bd_glu_4", "bd_glu_8"];
+const HGEMV: [&str; 3] = ["bd_hgemv_1", "bd_hgemv_4", "bd_hgemv_8"];
+const HGLU: [&str; 3] = ["bd_hglu_1", "bd_hglu_4", "bd_hglu_8"];
 
 /// Launch a kernel of `brasa_decode.hip`: blocks of 256 threads, `lds` bytes of dynamic LDS.
 fn run(name: &'static str, blocks: u32, lds: usize, a: &mut Args, gpu: &mut GpuContext) {
+    run_threads(name, blocks, BLOCK, lds, a, gpu);
+}
+
+/// Launch a kernel of `brasa_decode.hip` with workgroups of `threads`.
+fn run_threads(name: &'static str, blocks: u32, threads: usize, lds: usize, a: &mut Args, gpu: &mut GpuContext) {
     // SAFETY: the callers pass the kernel's signature (checked by the loader against
     // the compiled one) and buffers sized in `CachedGenerator::new`.
-    unsafe { gpu.launch_module_kernel(DECODE, name, blocks, BLOCK as u32, lds as u32, a) }.unwrap_or_else(|e| panic!("{name}: {e}"));
+    unsafe { gpu.launch_module_kernel(DECODE, name, blocks, threads as u32, lds as u32, a) }.unwrap_or_else(|e| panic!("{name}: {e}"));
 }

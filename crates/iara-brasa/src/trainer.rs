@@ -31,6 +31,140 @@ pub struct TwinConfig {
     pub margin: f32,
 }
 
+/// Learning-rate schedule of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LrSchedule {
+    /// Linear warm-up from `lr_min` to `lr`, then cosine to `lr_min` at `total_steps` (default).
+    #[default]
+    Cosine,
+    /// Warmup-stable-decay: the same linear warm-up, then constant `lr` (plateau). With
+    /// `decay_from = Some(S)`, linear decay from `lr` at step `S` to `lr_min` at step
+    /// `S + decay_steps`, where the run ends. A decay can be started as a short branch
+    /// (`--resume`) from any plateau checkpoint at or before `S`; the plateau run itself
+    /// can be continued (and its data file grown at the end) without changing its past.
+    Wsd {
+        /// First step of the decay (`None` = plateau only).
+        decay_from: Option<u64>,
+        /// Length of the decay in steps.
+        decay_steps: u64,
+    },
+}
+
+impl LrSchedule {
+    /// Name stored in the checkpoint state (`cosine` / `wsd`).
+    pub fn name(&self) -> &'static str {
+        match self { LrSchedule::Cosine => "cosine", LrSchedule::Wsd { .. } => "wsd" }
+    }
+
+    /// Step at which the run ends because the decay is over (`None` = no such end).
+    pub fn decay_end(&self) -> Option<u64> {
+        match *self { LrSchedule::Wsd { decay_from: Some(s), decay_steps } => Some(s + decay_steps), _ => None }
+    }
+}
+
+/// Learning rate of step index `step`. `total_steps` is the cosine horizon
+/// (ignored by WSD). The cosine branch is the arithmetic the trainer always used.
+pub fn lr_value(schedule: LrSchedule, lr: f32, lr_min: f32, warmup_steps: u64, total_steps: u64, step: u64) -> f32 {
+    let step_u = step;
+    let step = step as f32;
+    let warmup = warmup_steps as f32;
+
+    if step < warmup {
+        // Linear warmup.
+        let t = step / warmup;
+        return lr_min + t * (lr - lr_min);
+    }
+    match schedule {
+        LrSchedule::Cosine => {
+            // Cosine decay over the remaining steps after warmup.
+            // total_steps is set at the start of train() from the actual
+            // dataset size. Fall back to warmup * 100 if not yet known.
+            let decay_steps = if total_steps > warmup_steps {
+                (total_steps - warmup_steps) as f32
+            } else {
+                warmup * 100.0
+            };
+            let t = ((step - warmup) / decay_steps).min(1.0);
+            let cos_decay = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            lr_min + cos_decay * (lr - lr_min)
+        }
+        LrSchedule::Wsd { decay_from, decay_steps } => match decay_from {
+            Some(s) if step_u >= s => {
+                if decay_steps == 0 || step_u - s >= decay_steps { return lr_min; }
+                let t = (step_u - s) as f64 / decay_steps as f64;
+                (lr_min as f64 + (1.0 - t) * (lr as f64 - lr_min as f64)) as f32
+            }
+            _ => lr,
+        },
+    }
+}
+
+/// Decay of a saved WSD state: `(decay_from, decay_steps)` read from its header keys
+/// `decay_from` (`none` or a step) and `decay_steps`. `Ok(None)` = plateau (or no WSD entry).
+pub fn saved_decay(header: &crate::resume::Header) -> Result<Option<(u64, u64)>, String> {
+    match header.get("decay_from") {
+        Err(_) | Ok("none") => Ok(None),
+        Ok(_) => Ok(Some((header.num("decay_from")?, header.num("decay_steps")?))),
+    }
+}
+
+/// Write the schedule into a state header (keys read back by [`saved_decay`] and
+/// [`resume_schedule`]). Cosine writes nothing, as before the WSD schedule existed.
+pub fn schedule_into_header(schedule: LrSchedule, h: &mut crate::resume::Header) {
+    if let LrSchedule::Wsd { decay_from, decay_steps } = schedule {
+        h.set("schedule", "wsd");
+        h.set("decay_from", decay_from.map_or("none".into(), |s| s.to_string()));
+        h.set("decay_steps", decay_steps);
+    }
+}
+
+fn describe_decay(d: Option<(u64, u64)>) -> String {
+    d.map_or("plateau (no decay)".into(), |(s, n)| format!("decay from step {s} for {n} steps"))
+}
+
+/// Whether a run with `schedule` (from the flags), now at `data_len` bytes, may continue a
+/// saved state: `saved_schedule` / `saved_decay` / `saved_data_len` / `saved_step` come from
+/// its header (a state without a schedule entry is `cosine`, see [`saved_decay`]).
+/// The saved schedule is the source of truth:
+/// - a state saved with a decay (`saved_decay = Some`) continues only with the same
+///   `--decay-from-step` / `--decay-steps`, at any step (also inside the decay), so the
+///   resumed rate equals the uninterrupted run's; other flags are an error naming both;
+/// - a plateau state may start a decay branch at or after its saved step (the steps before
+///   ran on the plateau), or continue the plateau.
+/// WSD runs may grow their data file (one epoch: the windows already read stay the same).
+/// Returns a note to print.
+pub fn check_schedule_resume(schedule: LrSchedule, epochs: usize, data_len: usize, saved_schedule: Option<&str>,
+                             saved_decay: Option<(u64, u64)>, saved_data_len: usize, saved_step: u64)
+                             -> Result<Option<String>, String> {
+    let saved = saved_schedule.unwrap_or("cosine");
+    if saved != schedule.name() {
+        return Err(format!("--resume: schedule was '{saved}', now '{}'", schedule.name()));
+    }
+    let mut note = None;
+    if data_len != saved_data_len {
+        let grown = matches!(schedule, LrSchedule::Wsd { .. }) && epochs == 1 && data_len > saved_data_len;
+        if !grown { return Err(format!("--resume: data_bytes was '{saved_data_len}', now '{data_len}'")); }
+        note = Some(format!("data file grew from {saved_data_len} to {data_len} bytes: the plateau continues on the new end"));
+    }
+    if let LrSchedule::Wsd { decay_from, decay_steps } = schedule {
+        let now = decay_from.map(|s| (s, decay_steps));
+        match saved_decay {
+            Some(_) if now != saved_decay => {
+                return Err(format!("--resume: the state (step {saved_step}) was saved with {}, the flags say {}: \
+                    resume with the saved --decay-from-step/--decay-steps (the state's schedule is kept)",
+                    describe_decay(saved_decay), describe_decay(now)));
+            }
+            Some(_) => {}
+            None => if let Some((s, _)) = now {
+                if s < saved_step {
+                    return Err(format!("--decay-from-step {s} is before the saved step {saved_step} (those steps ran on the plateau)"));
+                }
+            },
+        }
+    }
+    Ok(note)
+}
+
 /// Configuration for a BRASA training run.
 #[derive(Clone, Debug)]
 pub struct BrasaTrainConfig {
@@ -48,6 +182,8 @@ pub struct BrasaTrainConfig {
     pub lr_min: f32,
     /// Number of linear warmup steps.
     pub warmup_steps: u64,
+    /// Learning-rate schedule after the warm-up (default: cosine).
+    pub schedule: LrSchedule,
     /// Weight decay for AdamW.
     pub weight_decay: f32,
     /// Log metrics every N steps.
@@ -62,6 +198,8 @@ pub struct BrasaTrainConfig {
     pub keep_last: usize,
     /// Continue from the newest checkpoint of this directory.
     pub resume: Option<PathBuf>,
+    /// Accept an older checkpoint when newer ones are refused (default false: error).
+    pub resume_allow_older: bool,
     /// End early, with a final checkpoint, at a time or when a file appears.
     pub stop: crate::resume::StopRule,
     /// Second held-out file, evaluated with the first one, and how many of its bytes to use.
@@ -72,7 +210,8 @@ pub struct BrasaTrainConfig {
     pub sample_every: usize,
     /// Bytes per continuation.
     pub sample_bytes: usize,
-    /// Maximum gradient norm for clipping.
+    /// Maximum gradient norm for clipping (`<= 0` = no clipping; default
+    /// [`DEFAULT_MAX_GRAD_NORM`]).
     pub max_grad_norm: f32,
     /// Gradient accumulation steps.
     pub grad_accum_steps: usize,
@@ -83,9 +222,13 @@ pub struct BrasaTrainConfig {
     pub gemm_plan: Option<PathBuf>,
     /// Format of the matrix products (see `precision.rs`).
     pub precision: crate::precision::Precision,
+    /// fp16 attention scores (see [`BrasaModel::half_scores`]); needs `Fp16`.
+    pub half_scores: bool,
     /// Record the launches of a step once and replay them with one call per
     /// step (same results; `false` = launch every kernel on every step).
     pub recorded_step: bool,
+    /// Opt-in training kernels (see `BrasaModel::fast_train_kernels`); off by default.
+    pub fast_train_kernels: bool,
     /// Seed for weight init and every PRNG of the run (default 42).
     pub seed: u64,
     /// Stop after this many optimizer steps (None = full epochs). The cosine
@@ -152,6 +295,10 @@ pub struct BrasaTrainConfig {
     pub fit_mixer: bool,
 }
 
+/// Gradient clipping when `--max-grad-norm` is absent: 0 = no clipping. The one
+/// source of this default (CLI, help text and test configs follow it).
+pub const DEFAULT_MAX_GRAD_NORM: f32 = 0.0;
+
 impl BrasaTrainConfig {
     /// A minimal config for quick testing.
     pub fn tiny_test(data_path: impl Into<PathBuf>) -> Self {
@@ -163,24 +310,29 @@ impl BrasaTrainConfig {
             lr: 3e-4,
             lr_min: 1e-5,
             warmup_steps: 10,
+            schedule: LrSchedule::Cosine,
             weight_decay: 0.01,
             log_every: 10,
             ckpt_every: 0,
-            ckpt_dir: std::env::temp_dir().join("iara-brasa-test"),
+            // Next to the test binary: never the system temp dir. Tests that save set their own.
+            ckpt_dir: std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("iara-brasa-test"))).unwrap_or_default(),
             save_final: false,
             keep_last: 0,
             resume: None,
+            resume_allow_older: false,
             stop: Default::default(),
             val2_path: None,
             val2_bytes: None,
             sample_every: 0,
             sample_bytes: 200,
-            max_grad_norm: 0.0,
+            max_grad_norm: DEFAULT_MAX_GRAD_NORM,
             grad_accum_steps: 1,
             profile: false,
             gemm_plan: None,
             precision: Default::default(),
+            half_scores: false,
             recorded_step: true,
+            fast_train_kernels: false,
             seed: 42,
             max_steps: None,
             total_steps: None,
@@ -694,7 +846,7 @@ impl BrasaTrainer {
     fn run_settings(&self, data_len: usize) -> [Vec<(&'static str, String)>; 2] {
         let c = &self.config;
         [vec![
-            ("model", format!("{:?}", c.model)), ("precision", c.precision.name().into()), ("data_bytes", data_len.to_string()),
+            ("model", format!("{:?}", c.model)), ("precision", format!("{}{}", c.precision.name(), if c.half_scores { "+half-scores" } else { "" })), ("data_bytes", data_len.to_string()),
             ("batch", c.batch_size.to_string()), ("seed", c.seed.to_string()),
         ], vec![
             ("total_steps", self.total_steps.to_string()), ("lr", c.lr.to_string()), ("lr_min", c.lr_min.to_string()),
@@ -707,6 +859,7 @@ impl BrasaTrainer {
     fn state_header(&self, data_len: usize) -> crate::resume::Header {
         let mut h = crate::resume::Header::default();
         for (k, v) in self.run_settings(data_len).into_iter().flatten() { h.set(k, v); }
+        schedule_into_header(self.config.schedule, &mut h);
         h.set("recompute", self.model.recompute_blocks);
         h.set("gemm_plan", self.model.gemm_plan.to_text());
         h.set("accum_count", self.accum_count);
@@ -721,7 +874,16 @@ impl BrasaTrainer {
     /// Take over the host side of a saved state.
     fn apply_header(&mut self, l: &crate::resume::Loaded, data_len: usize) -> Result<(), String> {
         let [must, may] = self.run_settings(data_len);
+        let saved_len: usize = l.header.num("data_bytes")?;
+        if let Some(note) = check_schedule_resume(self.config.schedule, self.config.epochs, data_len,
+            l.header.get("schedule").ok(), saved_decay(&l.header)?, saved_len, l.step)? {
+            println!("  resume: {note}");
+        }
+        if let LrSchedule::Wsd { decay_from: Some(s), decay_steps } = self.config.schedule {
+            println!("  resume: decay branch, linear from step {s} for {decay_steps} steps (state at step {})", l.step);
+        }
         for (k, v) in must {
+            if k == "data_bytes" { continue; } // checked above
             let old = l.header.get(k)?;
             if old != v { return Err(format!("--resume: {k} was '{old}', now '{v}'")); }
         }
@@ -1006,28 +1168,10 @@ impl BrasaTrainer {
         self.lr_at(self.global_step)
     }
 
-    /// Learning rate of step index `step` (warmup + cosine).
+    /// Learning rate of step index `step` (see [`lr_value`]).
     fn lr_at(&self, step: u64) -> f32 {
-        let step = step as f32;
-        let warmup = self.config.warmup_steps as f32;
-
-        if step < warmup {
-            // Linear warmup.
-            let t = step / warmup;
-            self.config.lr_min + t * (self.config.lr - self.config.lr_min)
-        } else {
-            // Cosine decay over the remaining steps after warmup.
-            // total_steps is set at the start of train() from the actual
-            // dataset size. Fall back to warmup * 100 if not yet known.
-            let decay_steps = if self.total_steps > self.config.warmup_steps {
-                (self.total_steps - self.config.warmup_steps) as f32
-            } else {
-                warmup * 100.0
-            };
-            let t = ((step - warmup) / decay_steps).min(1.0);
-            let cos_decay = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-            self.config.lr_min + cos_decay * (self.config.lr - self.config.lr_min)
-        }
+        let c = &self.config;
+        lr_value(c.schedule, c.lr, c.lr_min, c.warmup_steps, self.total_steps, step)
     }
 
     /// Run the full training loop.
@@ -1048,6 +1192,15 @@ impl BrasaTrainer {
             return Err("--garimpo needs --precision f32 (it reads unscaled gradients from memory)".into());
         }
         self.model.precision = prec;
+        if self.config.half_scores {
+            let c = &self.config.model;
+            if prec != Precision::Fp16 || c.d_model / c.n_heads != 64 || c.liquid_layers != 0 {
+                return Err("--attention-half needs --precision fp16, head width 64 and no --liquid-layers".into());
+            }
+        }
+        self.model.half_scores = self.config.half_scores;
+        self.model.fast_train_kernels = self.config.fast_train_kernels;
+        if self.config.fast_train_kernels { println!("training kernels: RMSNorm backward in registers, AdamW with 16-byte accesses (opt-in)"); }
         self.ensure_gpu_init(gpu);
         if self.config.save_final || self.config.ckpt_every > 0 { crate::resume::check_writable(&self.config.ckpt_dir)?; }
         self.prepare_run(gpu)?;
@@ -1079,9 +1232,9 @@ impl BrasaTrainer {
                 ByteDataset::from_bytes(bytes)
             }
         };
-        if self.model.arch.is_some() && (self.config.twins.is_some() || self.config.garimpo_enabled
-            || self.config.stress_mode != crate::stress::StressMode::Off || self.model.memory.is_some()) {
-            return Err("the architecture pieces are not tested together with twins, garimpo, stress arms or tables".into());
+        // Stress arms and memories run with the pieces (tests/gpu_arch.rs, together cases); twins and garimpo were never checked with them.
+        if self.model.arch.is_some() && (self.config.twins.is_some() || self.config.garimpo_enabled) {
+            return Err("the architecture pieces are not tested together with twins or garimpo".into());
         }
         // Physical windows per real window.
         let copies = bsz / self.config.batch_size.max(1);
@@ -1103,7 +1256,12 @@ impl BrasaTrainer {
         if self.total_steps == 0 {
             return Err(format!("nothing to train on: {} bytes and {} epoch(s), one window takes {stride} bytes", dataset.len(), self.config.epochs));
         }
-        println!("  total_steps={} (cosine decay horizon)", self.total_steps);
+        match self.config.schedule {
+            LrSchedule::Cosine => println!("  total_steps={} (cosine decay horizon)", self.total_steps),
+            LrSchedule::Wsd { decay_from, decay_steps } => println!("  total_steps={} | schedule wsd: warm-up {}, plateau lr {}, decay {}",
+                self.total_steps, self.config.warmup_steps, self.config.lr,
+                decay_from.map_or("none (plateau only)".into(), |s| format!("linear from step {s} to lr_min {} at step {}", self.config.lr_min, s + decay_steps))),
+        }
 
         // Resume: weights and moments now, the small device blocks after the buffers exist.
         let data_len = dataset.len();
@@ -1112,7 +1270,7 @@ impl BrasaTrainer {
             Some(dir) => {
                 if !self.resumable() { return Err("--resume works for baseline and liquid runs only (no tables, garimpo, stress or twins)".into()); }
                 let t = Instant::now();
-                let l = crate::resume::Loaded::newest(&dir, &self.model)?;
+                let l = crate::resume::Loaded::newest(&dir, &self.model, self.config.resume_allow_older)?;
                 l.upload_buffers(&self.model, gpu)?;
                 println!("  resume: step {} of {} from {} ({:.1} s)", l.step, self.total_steps, dir.display(), t.elapsed().as_secs_f64());
                 Some(l)
@@ -1214,7 +1372,8 @@ impl BrasaTrainer {
             input: Vec::new(), target: Vec::new(), seq_len, batch_size: bsz,
         };
 
-        let max_steps = self.config.max_steps.unwrap_or(u64::MAX).min(self.total_steps);
+        let max_steps = self.config.max_steps.unwrap_or(u64::MAX).min(self.total_steps)
+            .min(self.config.schedule.decay_end().unwrap_or(u64::MAX));
         // Copy and block tables of the coming steps, prepared on other threads.
         let side = (self.model.side_len(seq_len) > 0).then(|| {
             let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1464,6 +1623,8 @@ impl BrasaTrainer {
             }
         }
         let (_, step) = rec.recorded.as_ref().expect("recorded above");
+        // The replay runs the optimizer without passing through the model's methods.
+        self.model.weights_changed();
         // SAFETY: the key matches, so every recorded pointer is still valid.
         unsafe { step.replay().map_err(|e| format!("replay of the recorded step: {e}")) }
     }
@@ -1710,9 +1871,11 @@ impl BrasaTrainer {
         for p in &params {
             let data = p.weight().to_host_raw()
                 .map_err(|e| format!("D2H failed for {}: {e}", p.name()))?;
+            // A zero-element parameter stores 0 bytes (its 1-float device slot is padding).
+            let stored = crate::resume::stored_len(p.weight().shape()) * 4;
             writer.write_tensor(
                 p.name(),
-                &data,
+                &data[..stored],
                 &crate::resume::stored_shape(p.name(), p.weight().shape()),
                 iara_ckpt::SfDType::F32,
             );
@@ -1732,19 +1895,21 @@ impl BrasaTrainer {
 
         // 2. Save optimizer state (Adam m and v moments).
         let opt_path = path.with_extension("optstate");
+        // Contract: the file holds the moments that are on the device; a failed
+        // read is an error, never moments silently replaced by zeros.
         let opt_params: Vec<iara_ckpt::OptimizerParam> = params
             .iter()
             .map(|p| {
-                let m = p.m().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
-                let v = p.v().to_host_f32().unwrap_or_else(|_| vec![0.0; p.len()]);
-                iara_ckpt::OptimizerParam {
+                let m = p.m().to_host_f32().map_err(|e| format!("D2H failed for the m of {}: {e}", p.name()))?;
+                let v = p.v().to_host_f32().map_err(|e| format!("D2H failed for the v of {}: {e}", p.name()))?;
+                Ok(iara_ckpt::OptimizerParam {
                     name: p.name().to_string(),
                     step: self.global_step,
                     m,
                     v,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         iara_ckpt::save_optimizer_state(&opt_path, &opt_params)
             .map_err(|e| format!("optimizer state save failed: {e}"))?;
 
@@ -1760,6 +1925,13 @@ impl BrasaTrainer {
     /// (backward compatible).
     ///
     /// Returns the restored global step (0 if no optimizer state was found).
+    ///
+    /// Every check (dtype and size of each weight, names and lengths of the
+    /// moments, see [`check_checkpoint_fit`]) runs on the host before the first
+    /// copy to the device, so a refused file leaves the model untouched. Only a
+    /// failing host-to-device copy in the middle can still leave the weights
+    /// half-loaded; that error is returned and the trainer must not be used
+    /// for training afterwards (reload or rebuild it).
     pub fn load_checkpoint(
         &mut self,
         path: &std::path::Path,
@@ -1769,78 +1941,105 @@ impl BrasaTrainer {
 
         let ckpt = iara_ckpt::SafetensorsFile::open(path)
             .map_err(|e| format!("cannot open checkpoint: {e}"))?;
+        let opt_path = path.with_extension("optstate");
+        let opt_states = if opt_path.exists() {
+            Some(iara_ckpt::load_optimizer_state(&opt_path)
+                .map_err(|e| format!("cannot load optimizer state {}: {e}", opt_path.display()))?)
+        } else {
+            None
+        };
 
-        // 1. Load model weights.
+        // 1. All checks, before anything reaches the device.
+        let shapes: Vec<(String, usize, usize)> = self.model.params().iter()
+            .map(|p| (p.name().to_string(), crate::resume::stored_len(p.shape()), p.len())).collect();
+        check_checkpoint_fit(&shapes, |name| {
+            let info = ckpt.tensor_info(name).ok()?;
+            Some((info.dtype == iara_ckpt::SfDType::F32, info.dtype.as_str().to_string(), ckpt.tensor_data(name).ok()?.len()))
+        }, opt_states.as_deref())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+
+        // 2. Weights. Counted as a write first: fp16 copies of a generator made
+        // from the old weights must be refreshed, even if the load fails half way.
+        self.model.weights_changed();
         let mut loaded = 0usize;
         for p in self.model.params_mut() {
             let name = p.name().to_string();
             if let Ok(raw_bytes) = ckpt.tensor_data(&name) {
-                let n_floats = raw_bytes.len() / 4;
-                let data: Vec<f32> = (0..n_floats)
-                    .map(|i| {
-                        let b = [
-                            raw_bytes[i * 4],
-                            raw_bytes[i * 4 + 1],
-                            raw_bytes[i * 4 + 2],
-                            raw_bytes[i * 4 + 3],
-                        ];
-                        f32::from_le_bytes(b)
-                    })
+                let data: Vec<f32> = raw_bytes.chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect();
+                if data.is_empty() { loaded += 1; continue; } // zero-element parameter
                 unsafe {
-                    gpu.copy_h2d(
-                        &data,
-                        GpuPtr(p.weight().ptr() as *mut c_void),
-                    )
-                    .map_err(|e| format!("H2D weight '{}': {e}", name))?;
+                    gpu.copy_h2d(&data, GpuPtr(p.weight().ptr() as *mut c_void))
+                        .map_err(|e| format!("H2D weight '{name}' (weights now half-loaded): {e}"))?;
                 }
                 loaded += 1;
             }
         }
         println!("  loaded {loaded} weight tensors from checkpoint");
 
-        // 2. Load optimizer state if the companion file exists.
-        let opt_path = path.with_extension("optstate");
+        // 3. Optimizer state (names and lengths already checked).
         let mut restored_step = 0u64;
-        if opt_path.exists() {
-            let opt_states = iara_ckpt::load_optimizer_state(&opt_path)
-                .map_err(|e| format!("cannot load optimizer state: {e}"))?;
-            if !opt_states.is_empty() {
-                restored_step = opt_states[0].step;
-                let params = self.model.params_mut();
-                for (os, p) in opt_states.iter().zip(params.into_iter()) {
-                    if os.m.len() == p.len() {
-                        unsafe {
-                            gpu.copy_h2d(
-                                &os.m,
-                                GpuPtr(p.m().ptr() as *mut c_void),
-                            )
-                            .map_err(|e| format!("H2D m '{}': {e}", os.name))?;
-                        }
-                    }
-                    if os.v.len() == p.len() {
-                        unsafe {
-                            gpu.copy_h2d(
-                                &os.v,
-                                GpuPtr(p.v().ptr() as *mut c_void),
-                            )
-                            .map_err(|e| format!("H2D v '{}': {e}", os.name))?;
-                        }
+        match &opt_states {
+            Some(states) if !states.is_empty() => {
+                restored_step = states[0].step;
+                for (os, p) in states.iter().zip(self.model.params_mut()) {
+                    unsafe {
+                        gpu.copy_h2d(&os.m, GpuPtr(p.m().ptr() as *mut c_void))
+                            .map_err(|e| format!("H2D m '{}' (state now half-loaded): {e}", os.name))?;
+                        gpu.copy_h2d(&os.v, GpuPtr(p.v().ptr() as *mut c_void))
+                            .map_err(|e| format!("H2D v '{}' (state now half-loaded): {e}", os.name))?;
                     }
                 }
-                println!(
-                    "  optimizer state loaded: {} params, resuming from step {}",
-                    opt_states.len(),
-                    restored_step,
-                );
+                println!("  optimizer state loaded: {} params, resuming from step {}", states.len(), restored_step);
             }
-        } else {
-            println!("  no optimizer state found (old checkpoint), m/v stay zero");
+            Some(_) => {}
+            None => println!("  no optimizer state found (old checkpoint), m/v stay zero"),
         }
 
         self.global_step = restored_step;
         Ok(restored_step)
     }
+}
+
+/// Checks of [`BrasaTrainer::load_checkpoint`], all on the host before any copy.
+///
+/// `params`: (name, stored elements, device slot length) of the model's
+/// parameters in order; the two lengths differ only for a zero-element
+/// parameter (0 stored, a 1-float slot whose moments are still saved).
+/// `tensor(name)`: `None` when the file has no such tensor (the parameter keeps
+/// its value), else (is F32, dtype name, data bytes).
+/// `moments`: the optimizer state file, when there is one.
+///
+/// Contracts: a weight in the file is F32 and exactly the parameter's size (a
+/// larger one would be copied past its slot into the neighbours in the arena);
+/// the moments list this model's parameters by name in order, and each `m` and
+/// `v` has exactly the parameter's length (a different length is an error, never
+/// a silent skip).
+pub(crate) fn check_checkpoint_fit(
+    params: &[(String, usize, usize)],
+    tensor: impl Fn(&str) -> Option<(bool, String, usize)>,
+    moments: Option<&[iara_ckpt::OptimizerParam]>,
+) -> Result<(), String> {
+    for (name, len, _) in params {
+        if let Some((is_f32, dtype, bytes)) = tensor(name) {
+            if !is_f32 || bytes != len * 4 {
+                return Err(format!("'{name}': {bytes} bytes of {dtype} in the checkpoint, {len} F32 values expected"));
+            }
+        }
+    }
+    let Some(states) = moments else { return Ok(()) };
+    if states.is_empty() { return Ok(()); }
+    // Contract: moments go to the parameter of the same name, never by position alone.
+    if states.len() != params.len() || states.iter().zip(params).any(|(os, p)| os.name != p.0) {
+        return Err("the optimizer state does not list this model's parameters in order".into());
+    }
+    for (os, (name, _, len)) in states.iter().zip(params) {
+        if os.m.len() != *len || os.v.len() != *len {
+            return Err(format!("optimizer state of '{name}': m has {} and v {} values, the parameter {len}", os.m.len(), os.v.len()));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for BrasaTrainer {
@@ -1884,6 +2083,132 @@ mod tests {
         let loss = 2.0 * std::f64::consts::LN_2;
         let bpb = loss / std::f64::consts::LN_2;
         assert!((bpb - 2.0).abs() < 1e-10);
+    }
+
+    /// The trainer's learning rate before the schedule option existed (reference copy).
+    fn old_lr_at(lr: f32, lr_min: f32, warmup_steps: u64, total_steps: u64, step: u64) -> f32 {
+        let step = step as f32;
+        let warmup = warmup_steps as f32;
+        if step < warmup {
+            let t = step / warmup;
+            lr_min + t * (lr - lr_min)
+        } else {
+            let decay_steps = if total_steps > warmup_steps { (total_steps - warmup_steps) as f32 } else { warmup * 100.0 };
+            let t = ((step - warmup) / decay_steps).min(1.0);
+            let cos_decay = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            lr_min + cos_decay * (lr - lr_min)
+        }
+    }
+
+    #[test]
+    fn cosine_is_bit_identical_to_the_old_schedule() {
+        for &(lr, warm, total) in &[(1e-3f32, 10u64, 1000u64), (2.4e-3, 200, 253_864), (3e-4, 10, 5), (1e-3, 0, 0), (6e-4, 2000, 16_000)] {
+            let lr_min = lr * 0.01;
+            let last = total.max(warm) + 50;
+            let mut steps: Vec<u64> = (0..last.min(20_000)).collect();
+            steps.extend([216_000, 253_863, 253_864, 300_000]);
+            for s in steps {
+                assert_eq!(lr_value(LrSchedule::Cosine, lr, lr_min, warm, total, s).to_bits(), old_lr_at(lr, lr_min, warm, total, s).to_bits(), "step {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn wsd_values_at_the_boundaries() {
+        let (lr, lr_min, warm) = (1e-3f32, 1e-5f32, 100u64);
+        let plateau = LrSchedule::Wsd { decay_from: None, decay_steps: 0 };
+        // Warm-up equals the cosine warm-up.
+        for s in [0, 1, 50, 99] {
+            assert_eq!(lr_value(plateau, lr, lr_min, warm, 1000, s).to_bits(), lr_value(LrSchedule::Cosine, lr, lr_min, warm, 1000, s).to_bits());
+        }
+        assert_eq!(lr_value(plateau, lr, lr_min, warm, 1000, 0), lr_min);
+        // Plateau: exactly lr from the end of the warm-up, forever, whatever the horizon.
+        for s in [100, 101, 999, 1000, 10_000_000] { assert_eq!(lr_value(plateau, lr, lr_min, warm, 1000, s), lr); }
+        let d = LrSchedule::Wsd { decay_from: Some(1000), decay_steps: 200 };
+        assert_eq!(lr_value(d, lr, lr_min, warm, 5, 999), lr, "plateau before the decay");
+        assert_eq!(lr_value(d, lr, lr_min, warm, 5, 1000), lr, "decay starts at lr");
+        let mid = lr_value(d, lr, lr_min, warm, 5, 1100);
+        assert!((mid - (lr + lr_min) / 2.0).abs() < 1e-9, "{mid}");
+        let last = lr_value(d, lr, lr_min, warm, 5, 1199);
+        assert!((last - (lr_min + (lr - lr_min) / 200.0)).abs() < 1e-9, "{last}");
+        assert_eq!(lr_value(d, lr, lr_min, warm, 5, 1200), lr_min);
+        assert_eq!(lr_value(d, lr, lr_min, warm, 5, 99_999), lr_min);
+        // Monotone non-increasing after the warm-up.
+        let mut prev = f32::INFINITY;
+        for s in 100..1300 { let v = lr_value(d, lr, lr_min, warm, 5, s); assert!(v <= prev); prev = v; }
+        assert_eq!(d.decay_end(), Some(1200));
+        assert_eq!(plateau.decay_end(), None);
+        assert_eq!(LrSchedule::Cosine.decay_end(), None);
+        // A branch of the same plateau: identical values up to its decay start.
+        let branch = LrSchedule::Wsd { decay_from: Some(1100), decay_steps: 10 };
+        for s in 0..1100 { assert_eq!(lr_value(branch, lr, lr_min, warm, 0, s).to_bits(), lr_value(plateau, lr, lr_min, warm, 0, s).to_bits()); }
+    }
+
+    #[test]
+    fn which_resumes_are_accepted() {
+        let plateau = LrSchedule::Wsd { decay_from: None, decay_steps: 0 };
+        let branch = LrSchedule::Wsd { decay_from: Some(4000), decay_steps: 500 };
+        let c = |f, sch, dec, step| check_schedule_resume(f, 1, 100, sch, dec, 100, step);
+        // Old states have no schedule entry: they are cosine.
+        assert_eq!(c(LrSchedule::Cosine, None, None, 7), Ok(None));
+        assert!(c(plateau, None, None, 7).is_err(), "wsd cannot continue a cosine state");
+        assert!(c(LrSchedule::Cosine, Some("wsd"), None, 7).is_err());
+        assert_eq!(c(plateau, Some("wsd"), None, 3000), Ok(None));
+        // A decay branch from a plateau checkpoint at or before its start.
+        assert_eq!(c(branch, Some("wsd"), None, 4000), Ok(None));
+        assert_eq!(c(branch, Some("wsd"), None, 3000), Ok(None));
+        assert!(c(branch, Some("wsd"), None, 4001).is_err());
+        // A state saved inside (or before) the decay continues with its own flags only.
+        for step in [3500, 4000, 4001, 4100, 4499] {
+            assert_eq!(c(branch, Some("wsd"), Some((4000, 500)), step), Ok(None), "step {step}");
+        }
+        let shifted = LrSchedule::Wsd { decay_from: Some(4100), decay_steps: 400 };
+        let e = c(shifted, Some("wsd"), Some((4000, 500)), 4100).unwrap_err();
+        assert!(e.contains("decay from step 4000 for 500 steps") && e.contains("decay from step 4100 for 400 steps"), "{e}");
+        let e = c(plateau, Some("wsd"), Some((4000, 500)), 4100).unwrap_err();
+        assert!(e.contains("decay from step 4000 for 500 steps") && e.contains("plateau"), "{e}");
+        assert!(c(LrSchedule::Wsd { decay_from: Some(4000), decay_steps: 600 }, Some("wsd"), Some((4000, 500)), 4100).is_err());
+        // Data: cosine never changes length; wsd may grow (one epoch), never shrink.
+        assert!(check_schedule_resume(LrSchedule::Cosine, 1, 200, None, None, 100, 7).is_err());
+        assert!(check_schedule_resume(plateau, 1, 200, Some("wsd"), None, 100, 7).unwrap().is_some());
+        assert!(check_schedule_resume(plateau, 1, 50, Some("wsd"), None, 100, 7).is_err());
+        assert!(check_schedule_resume(plateau, 2, 200, Some("wsd"), None, 100, 7).is_err());
+    }
+
+    /// Learning rate of every step of a whole run against the same run stopped at a step,
+    /// its header written and parsed back as the state file does, checked and resumed with
+    /// the same flags: bit-identical at every step, also when stopped inside the decay.
+    #[test]
+    fn a_resumed_run_has_the_rate_of_the_uninterrupted_run() {
+        let (lr, lr_min, warm) = (3e-3f32, 3e-4f32, 50u64);
+        let plateau = LrSchedule::Wsd { decay_from: None, decay_steps: 0 };
+        let branch = LrSchedule::Wsd { decay_from: Some(4000), decay_steps: 500 };
+        let end = branch.decay_end().unwrap();
+        let whole: Vec<u32> = (0..end).map(|s| lr_value(branch, lr, lr_min, warm, 0, s).to_bits()).collect();
+        // Saves of the plateau run (the branch then starts from them) and of the branch itself.
+        let stops = [(plateau, 30u64), (plateau, 1000), (plateau, 4000), (branch, 3500), (branch, 4000),
+                     (branch, 4001), (branch, 4137), (branch, 4250), (branch, 4499)];
+        for (saved_with, stop) in stops {
+            let mut h = crate::resume::Header::default();
+            schedule_into_header(saved_with, &mut h);
+            let h = crate::resume::Header::parse(&h.text());
+            let note = check_schedule_resume(branch, 1, 100, h.get("schedule").ok(), saved_decay(&h).unwrap(), 100, stop);
+            assert_eq!(note, Ok(None), "stop {stop}");
+            let mut resumed: Vec<u32> = (0..stop).map(|s| lr_value(saved_with, lr, lr_min, warm, 0, s).to_bits()).collect();
+            resumed.extend((stop..branch.decay_end().unwrap()).map(|s| lr_value(branch, lr, lr_min, warm, 0, s).to_bits()));
+            assert_eq!(resumed.len(), whole.len());
+            for (s, (a, b)) in resumed.iter().zip(&whole).enumerate() { assert_eq!(a, b, "stop {stop}, step {s}"); }
+            // A shifted decay (what the old code accepted inside the decay) is refused.
+            if stop > 4000 {
+                let shifted = LrSchedule::Wsd { decay_from: Some(stop), decay_steps: end - stop };
+                assert!(check_schedule_resume(shifted, 1, 100, h.get("schedule").ok(), saved_decay(&h).unwrap(), 100, stop).is_err());
+            }
+        }
+        // Cosine states keep writing no schedule keys (old states are cosine).
+        let mut h = crate::resume::Header::default();
+        schedule_into_header(LrSchedule::Cosine, &mut h);
+        assert!(h.0.is_empty());
+        assert_eq!(saved_decay(&h), Ok(None));
     }
 
     #[test]
@@ -1931,6 +2256,32 @@ mod tests {
         let summary = trainer.model().summary();
         assert!(summary.contains("BRASA F0"));
     }
+    #[test]
+    fn checkpoint_fit_is_checked_before_any_copy() {
+        let params = vec![("a".to_string(), 4usize, 4usize), ("b".to_string(), 2, 2)];
+        let os = |name: &str, m: usize, v: usize| iara_ckpt::OptimizerParam { name: name.into(), step: 9, m: vec![0.0; m], v: vec![0.0; v] };
+        let file_ok = |n: &str| Some((true, "F32".to_string(), if n == "a" { 16 } else { 8 }));
+        assert_eq!(check_checkpoint_fit(&params, file_ok, None), Ok(()));
+        assert_eq!(check_checkpoint_fit(&params, |_| None, None), Ok(()), "absent tensors keep their values");
+        // Weights: wrong size or dtype.
+        assert!(check_checkpoint_fit(&params, |n: &str| Some((true, "F32".into(), if n == "a" { 20 } else { 8 })), None).is_err());
+        assert!(check_checkpoint_fit(&params, |_: &str| Some((false, "F16".into(), 8)), None).is_err());
+        // Moments: right ones pass; the same names with another length are an error (no silent skip).
+        let good = [os("a", 4, 4), os("b", 2, 2)];
+        assert_eq!(check_checkpoint_fit(&params, file_ok, Some(&good)), Ok(()));
+        for bad in [[os("a", 4, 4), os("b", 3, 2)], [os("a", 4, 5), os("b", 2, 2)], [os("a", 0, 0), os("b", 2, 2)]] {
+            let e = check_checkpoint_fit(&params, file_ok, Some(&bad)).unwrap_err();
+            assert!(e.contains("optimizer state of"), "{e}");
+        }
+        assert!(check_checkpoint_fit(&params, file_ok, Some(&[os("b", 2, 2), os("a", 4, 4)])).is_err(), "order");
+        assert!(check_checkpoint_fit(&params, file_ok, Some(&[os("a", 4, 4)])).is_err(), "count");
+        assert_eq!(check_checkpoint_fit(&params, file_ok, Some(&[])), Ok(()), "empty file = no moments");
+        // A zero-element parameter: 0 bytes stored, moments of its 1-float slot.
+        let zp = vec![("z".to_string(), 0usize, 1usize)];
+        assert_eq!(check_checkpoint_fit(&zp, |_: &str| Some((true, "F32".into(), 0)), Some(&[os("z", 1, 1)])), Ok(()));
+        assert!(check_checkpoint_fit(&zp, |_: &str| Some((true, "F32".into(), 4)), None).is_err());
+    }
+
 }
 
 /// Windows far inside large files, on the real device.
@@ -1992,4 +2343,5 @@ mod large_file_tests {
         // The file stays sparse (a few blocks on disk); it is emptied here.
         std::fs::File::create(&path).unwrap();
     }
+
 }

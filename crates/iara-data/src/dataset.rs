@@ -165,6 +165,10 @@ impl Dataset for TokenDataset {
     }
 
     fn num_batches(&self, batch_size: usize, seq_len: usize) -> usize {
+        // Contract: no batches of zero samples (and no division by zero).
+        if batch_size == 0 {
+            return 0;
+        }
         let window = seq_len + 1;
         let total_samples = self.num_tokens / window;
         (total_samples + batch_size - 1) / batch_size
@@ -186,7 +190,7 @@ mod tests {
 
     #[test]
     fn dataset_basic() {
-        let dir = std::env::temp_dir().join("iara_data_dataset_basic");
+        let dir = crate::test_scratch().join("iara_data_dataset_basic");
         std::fs::create_dir_all(&dir).unwrap();
 
         // 20 tokens: 0,1,2,...,19
@@ -214,7 +218,7 @@ mod tests {
 
     #[test]
     fn dataset_last_batch_partial() {
-        let dir = std::env::temp_dir().join("iara_data_dataset_partial");
+        let dir = crate::test_scratch().join("iara_data_dataset_partial");
         std::fs::create_dir_all(&dir).unwrap();
 
         // 11 tokens, seq_len=4 -> window=5 -> 2 samples -> 1 full batch of 2
@@ -234,7 +238,7 @@ mod tests {
 
     #[test]
     fn dataset_u16() {
-        let dir = std::env::temp_dir().join("iara_data_dataset_u16");
+        let dir = crate::test_scratch().join("iara_data_dataset_u16");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tok16.bin");
 

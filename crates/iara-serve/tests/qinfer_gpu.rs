@@ -8,6 +8,7 @@
 use iara_ckpt::{GgufFile, dequantize_to_f32};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_hip::kernel::Args;
+use iara_serve::qmodel::norm_buffer_floats;
 use iara_serve::qpack::{QType, pack_matrix, quantize_rows};
 
 const WAVE: usize = iara_kernels::WAVE_SIZE as usize;
@@ -42,19 +43,22 @@ fn synthetic(q: QType, rows: usize, cols: usize) -> Case {
     Case { name: format!("synthetic {q:?}"), q, raw, rows, cols }
 }
 
-/// Random but valid K-quant blocks (every field takes arbitrary codes).
+/// Random but valid blocks (every code field random, f16 scales finite).
 fn random_blocks(q: QType, rows: usize, cols: usize) -> Case {
     let g = q.ggml();
     let size = g.type_size();
-    let n = rows * cols / 256;
+    let n = rows * cols / g.block_size();
     let mut raw: Vec<u8> = noise(n * size, 99).iter().map(|v| (v * 8192.0) as i32 as u8).collect();
+    let d = iara_ckpt::f32_to_f16(0.0013).to_le_bytes();
+    let m = iara_ckpt::f32_to_f16(0.011).to_le_bytes();
     for b in raw.chunks_exact_mut(size) {
-        let half = iara_ckpt::f32_to_f16(0.0013).to_le_bytes();
-        if q == QType::Q4K {
-            b[0..2].copy_from_slice(&half);
-            b[2..4].copy_from_slice(&iara_ckpt::f32_to_f16(0.011).to_le_bytes());
-        } else {
-            b[208..210].copy_from_slice(&half);
+        match q {
+            QType::Q4K | QType::Q5K => {
+                b[0..2].copy_from_slice(&d);
+                b[2..4].copy_from_slice(&m);
+            }
+            QType::Q6K => b[208..210].copy_from_slice(&d),
+            _ => b[0..2].copy_from_slice(&m),
         }
     }
     Case { name: format!("random blocks {q:?}"), q, raw, rows, cols }
@@ -82,7 +86,9 @@ fn rel_err(got: f32, want: f64, scale: f64) -> f64 {
     (got as f64 - want).abs() / scale
 }
 
-fn check(gpu: &mut GpuContext, c: &Case) {
+/// Every path for one matrix. Returns whether the single-token path ran: it writes
+/// the norm buffer, whose layout needs `rows % 16 == 0`, and other sizes are refused.
+fn check(gpu: &mut GpuContext, c: &Case) -> bool {
     let (rows, cols) = (c.rows, c.cols);
     let w = dequantize_to_f32(&c.raw, c.q.ggml(), rows * cols).unwrap();
     let packed = pack_matrix(c.q, &c.raw, rows, cols, WAVE, 4);
@@ -113,8 +119,11 @@ fn check(gpu: &mut GpuContext, c: &Case) {
     let xd = upload(gpu, &x[..cols]);
     let sd = upload(gpu, &sums16(&x[..cols]));
     let ones = upload(gpu, &vec![1.0f32; rows]);
-    let nb = upload(gpu, &vec![0.0f32; rows + rows / 16 + rows.div_ceil(WAVE) + 1]);
-    for waves in [1usize, 2, 5, 8] {
+    let nb_floats = norm_buffer_floats(rows, WAVE);
+    if let Err(e) = &nb_floats { println!("{:40} {rows}x{cols} single path refused: {e}", c.name); }
+    let single = nb_floats.is_ok();
+    let nb = upload(gpu, &vec![0.0f32; nb_floats.as_ref().map_or(1, |n| n + 1)]);
+    for waves in [1usize, 2, 5, 8].into_iter().filter(|_| single) {
         let y = upload(gpu, &vec![0.0f32; rows]);
         unsafe {
             gpu.qinfer_launch("qi_proj_residual", rows.div_ceil(WAVE) as u32, (waves * WAVE) as u32, &mut Args::new()
@@ -149,6 +158,8 @@ fn check(gpu: &mut GpuContext, c: &Case) {
         QType::Q6K => "qb_mul_q6k",
         QType::Q4_0 => "qb_mul_q4_0",
         QType::Q8_0 => "qb_mul_q8_0",
+        QType::Q5K => "qb_mul_q5k",
+        QType::Q5_0 => "qb_mul_q5_0",
         QType::BF16 => "qb_mul_bf16",
         QType::F16 => "qb_mul_f16",
     };
@@ -186,6 +197,7 @@ fn check(gpu: &mut GpuContext, c: &Case) {
     for p in [wd, xd, sd, ones, nb, xa, xb, xs, yb, kd, ed] {
         unsafe { gpu.free(p).unwrap() };
     }
+    single
 }
 
 #[test]
@@ -200,6 +212,13 @@ fn kernels_match_scalar_reference() {
         synthetic(QType::F16, 64, 800),
         random_blocks(QType::Q4K, 128, 2560),
         random_blocks(QType::Q6K, 128, 2560),
+        random_blocks(QType::Q5K, 128, 2560),
+        random_blocks(QType::Q5K, 48, 1536),
+        // 40 rows: a partial wave group on the batched path and row lookup; the
+        // single-token path must refuse it (norm buffer needs rows % 16 == 0).
+        random_blocks(QType::Q5K, 40, 1536),
+        random_blocks(QType::Q5_0, 128, 896),
+        random_blocks(QType::Q5_0, 64, 4864),
     ];
     if let Ok(path) = std::env::var("IARA_GGUF") {
         let f = GgufFile::open(std::path::Path::new(&path)).unwrap();
@@ -209,7 +228,12 @@ fn kernels_match_scalar_reference() {
     } else {
         eprintln!("IARA_GGUF not set: real tensors skipped");
     }
+    let mut refused = 0;
     for c in &cases {
-        check(&mut gpu, c);
+        let single = check(&mut gpu, c);
+        assert_eq!(single, c.rows % 16 == 0, "{} {}x{}: single path ran {single}", c.name, c.rows, c.cols);
+        refused += !single as usize;
     }
+    assert_eq!(refused, 1, "exactly the 40-row case is refused on the single path");
+    println!("all {} cases checked, {refused} single path refused as expected", cases.len());
 }

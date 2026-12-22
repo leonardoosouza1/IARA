@@ -95,7 +95,8 @@ extern "C" __global__ void gemv_f32(
 // When many warps process the same x, loading x once into LDS saves
 // bandwidth. 256 threads = 8 warps (wave32), each reads one row of W.
 // x is cooperatively loaded into shared memory first.
-// For K <= 4096 (typical), x fits in 16 KB of LDS.
+// x lives in dynamic LDS (4*K bytes): K <= 16384 fits the 64 KB a block may
+// use; the host wrapper `gemv_shmem_f32` refuses a larger K before the launch.
 extern "C" __global__ void gemv_shmem_f32(
     const float* __restrict__ x,
     const float* __restrict__ W,

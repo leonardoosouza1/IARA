@@ -310,6 +310,64 @@ BB_INLINE void bb_rmsnorm_bwd(const typename S::T* __restrict__ dy, const float*
     }
 }
 
+// ---- Same results as bb_rmsnorm_bwd, bit for bit, without LDS ----
+// Lane l owns the columns d = (l + i * WAVE) * BB_NORM_VEC, i < BB_REG_N, exactly the
+// columns it reads and updates in bb_rmsnorm_bwd, so the running column sums live
+// in its registers, and a row is read once. Every sum keeps its order. The LDS of
+// bb_rmsnorm_bwd (8 KB per wave at D = 1024) capped a CU at 8 of these waves.
+// Needs D <= BB_REG_N * WAVE * BB_NORM_VEC = 32 * WAVE. Launch with no dynamic LDS.
+#define BB_REG_N (32 / BB_NORM_VEC)
+template <class S>
+BB_INLINE void bb_rmsnorm_bwd_reg(const typename S::T* __restrict__ dy, const float* __restrict__ x,
+                                  const float* __restrict__ g, const float* __restrict__ rstd,
+                                  float* __restrict__ dx, float* __restrict__ part, float* __restrict__ part_dx,
+                                  typename S::T* __restrict__ dxh, int rows, int D, int chunk, int acc) {
+    const int lane = threadIdx.x;
+    BbVec sg[BB_REG_N], sd[BB_REG_N];
+#pragma unroll
+    for (int i = 0; i < BB_REG_N; i++) { sg[i] = BbVec(0.f); sd[i] = BbVec(0.f); }
+    const int r0 = blockIdx.x * chunk, r1 = min(r0 + chunk, rows);
+    for (int r = r0; r < r1; r++) {
+        const float* xr = x + (size_t)r * D;
+        const typename S::T* dyr = dy + (size_t)r * D;
+        const float rs = rstd[r];
+        BbVec dyv[BB_REG_N], xv[BB_REG_N];
+        float s2 = 0.f;
+#pragma unroll
+        for (int i = 0; i < BB_REG_N; i++) {
+            const int d = (lane + i * WAVE) * BB_NORM_VEC;
+            if (d < D) {
+                dyv[i] = bb_load<S>(dyr + d);
+                xv[i] = bb_load<StoreF32>(xr + d);
+                const BbVec p = dyv[i] * (xv[i] * rs);
+                sg[i] = sg[i] + p;
+                s2 += bb_hsum(p * bb_load<StoreF32>(g + d));
+            }
+        }
+        float m2 = wave_sum_f32(s2) / (float)D;
+        float* dxr = dx + (size_t)r * D;
+#pragma unroll
+        for (int i = 0; i < BB_REG_N; i++) {
+            const int d = (lane + i * WAVE) * BB_NORM_VEC;
+            if (d < D) {
+                BbVec v = rs * (dyv[i] * bb_load<StoreF32>(g + d) - (xv[i] * rs) * m2);
+                if (acc) v += bb_load<StoreF32>(dxr + d);
+                bb_store<StoreF32>(dxr + d, v);
+                if (dxh) bb_store<S>(dxh + (size_t)r * D + d, v);
+                if (part_dx) sd[i] = sd[i] + v;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < BB_REG_N; i++) {
+        const int d = (lane + i * WAVE) * BB_NORM_VEC;
+        if (d < D) {
+            bb_store<StoreF32>(part + (size_t)blockIdx.x * D + d, sg[i]);
+            if (part_dx) bb_store<StoreF32>(part_dx + (size_t)blockIdx.x * D + d, sd[i]);
+        }
+    }
+}
+
 // ---- Add up the partial column sums of every segment in one launch ----
 // dst[s][c] (acc ? += : =) sum_{k < nb} part[s, k, c]; the last segment is
 // always written (scratch, not a parameter gradient). One wave per (s, c).
@@ -361,6 +419,23 @@ BB_INLINE void bb_ce(const typename S::T* __restrict__ logits, const unsigned ch
             }
         }
     }
+}
+
+// ---- Weighted loss per sample (evaluation: scored continuations) ----------
+//   out[b] = sum_t w[b * T + t] * loss_rows[b * T + t]        one block per sample
+// Fixed summation order (deterministic). Used to score answer bytes only.
+extern "C" __global__ void bb_weighted_sum_f32(
+    const float* __restrict__ loss_rows, const float* __restrict__ w, float* __restrict__ out, int B, int T
+) {
+    __shared__ float sh[32];
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const float* l = loss_rows + (size_t)b * T;
+    const float* m = w + (size_t)b * T;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < T; i += blockDim.x) s += m[i] * l[i];
+    const float t = block_sum_f32(s, sh);
+    if (threadIdx.x == 0) out[b] = t;
 }
 
 // ---- Per-sample losses + batched stress weights, one block of 256 threads ----
@@ -702,6 +777,69 @@ void bb_flat_adamw(float* __restrict__ p, const float* __restrict__ g,
     }
 }
 
+// ---- One AdamW element for the opt-in kernels (bb_flat_adamw4, bb_flat_adamw1) ----
+// The arithmetic of bb_flat_adamw with every rounding spelled out and contraction off,
+// so the two opt-in kernels compute the same bits by construction on any compiler:
+//   m' = fma(b1, m, (1 - b1) * gi),  v' = fma(b2, v, gi * ((1 - b2) * gi)),
+//   p' = fma(decay, p, -(step_size * m' / (sqrt(v') / sbc2 + eps)))  (IEEE division and sqrt).
+// bb_flat_adamw (the default) is left as origin/main wrote it, contraction to the
+// compiler. Whether it equals this helper depends on the compiler: on gfx1030 with
+// ROCm 7.2.1 its ISA computes exactly these roundings (the code differs only by an
+// exact negation); on gfx942 with ROCm 7.2.1 it does not fuse the v and p updates,
+// so there the opt-in kernels differ from the default in the last bit.
+BB_INLINE void bb_adamw_one(float& p, float g, float& m, float& v, float factor, float clip, float b1, float b2,
+                            float step_size, float sbc2, float decay, float eps) {
+#pragma clang fp contract(off)
+    const float gi = (g * factor) * clip;
+    const float mi = __builtin_fmaf(b1, m, (1.f - b1) * gi);
+    const float vi = __builtin_fmaf(b2, v, gi * ((1.f - b2) * gi));
+    m = mi;
+    v = vi;
+    p = __builtin_fmaf(decay, p, -((step_size * mi) / (sqrtf(vi) / sbc2 + eps)));
+}
+
+// ---- Opt-in scalar AdamW (see bb_adamw_one): segments that do not start on a
+// multiple of 4 when the opt-in kernels are on, so one step never mixes roundings ----
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_flat_adamw1(float* __restrict__ p, const float* __restrict__ g,
+                    float* __restrict__ m, float* __restrict__ v,
+                    const float* __restrict__ opt, int n, float b1, float b2, float eps) {
+    if (opt[6] == 0.f) return;
+    const float clip = opt[1], factor = opt[2], step_size = opt[3], sbc2 = opt[4], decay = opt[5];
+    GS_LOOP(i, n) {
+        bb_adamw_one(p[i], g[i], m[i], v[i], factor, clip, b1, b2, step_size, sbc2, decay, eps);
+    }
+}
+
+// ---- bb_flat_adamw with 16-byte accesses: the same helper per element ----
+// One element at a time the step reads p, g, m, v and writes p, m, v with 4-byte
+// accesses (about 240 GB/s on an RX 6750 XT at 177 M parameters); here four
+// neighbours go together. p, g, m, v must be 16-byte aligned; the last n % 4
+// elements take the helper one at a time. Opt-in (BrasaModel::fast_train_kernels).
+extern "C" __global__ __launch_bounds__(256, 4)
+void bb_flat_adamw4(float* __restrict__ p, const float* __restrict__ g,
+                    float* __restrict__ m, float* __restrict__ v,
+                    const float* __restrict__ opt, int n, float b1, float b2, float eps) {
+    if (opt[6] == 0.f) return;
+    const float clip = opt[1], factor = opt[2], step_size = opt[3], sbc2 = opt[4], decay = opt[5];
+    const int n4 = n / 4;
+    GS_LOOP(i, n4) {
+        float4 pp = load_float4(p + (size_t)i * 4), gg = load_float4(g + (size_t)i * 4);
+        float4 mm = load_float4(m + (size_t)i * 4), vv = load_float4(v + (size_t)i * 4);
+        bb_adamw_one(pp.x, gg.x, mm.x, vv.x, factor, clip, b1, b2, step_size, sbc2, decay, eps);
+        bb_adamw_one(pp.y, gg.y, mm.y, vv.y, factor, clip, b1, b2, step_size, sbc2, decay, eps);
+        bb_adamw_one(pp.z, gg.z, mm.z, vv.z, factor, clip, b1, b2, step_size, sbc2, decay, eps);
+        bb_adamw_one(pp.w, gg.w, mm.w, vv.w, factor, clip, b1, b2, step_size, sbc2, decay, eps);
+        store_float4(m + (size_t)i * 4, mm);
+        store_float4(v + (size_t)i * 4, vv);
+        store_float4(p + (size_t)i * 4, pp);
+    }
+    GS_LOOP(j, n - n4 * 4) {
+        const int i = n4 * 4 + j;
+        bb_adamw_one(p[i], g[i], m[i], v[i], factor, clip, b1, b2, step_size, sbc2, decay, eps);
+    }
+}
+
 // ---- Add up the partial weight gradients of the concurrent GEMM parts ----
 // Every product with p > 1 parts wrote p partial matrices one after another.
 // tab[blk] = one chunk of one product: out[i] (acc ? += : =) sum_{q<p} src[q * stride + i],
@@ -756,6 +894,13 @@ void bb_rmsnorm_bwd_##X(const S::T* __restrict__ dy, const float* __restrict__ x
         float* __restrict__ part, float* __restrict__ part_dx, S::T* __restrict__ dxh,             \
         int rows, int D, int chunk, int acc) {                                                     \
     bb_rmsnorm_bwd<S>(dy, x, g, rstd, dx, part, part_dx, dxh, rows, D, chunk, acc);                \
+}                                                                                                  \
+extern "C" __global__ __launch_bounds__(WAVE)                                                      \
+void bb_rmsnorm_bwd_reg_##X(const S::T* __restrict__ dy, const float* __restrict__ x,              \
+        const float* __restrict__ g, const float* __restrict__ rstd, float* __restrict__ dx,       \
+        float* __restrict__ part, float* __restrict__ part_dx, S::T* __restrict__ dxh,             \
+        int rows, int D, int chunk, int acc) {                                                     \
+    bb_rmsnorm_bwd_reg<S>(dy, x, g, rstd, dx, part, part_dx, dxh, rows, D, chunk, acc);            \
 }                                                                                                  \
 BB_KERNEL void bb_ce_##X(const S::T* __restrict__ logits, const unsigned char* __restrict__ tgt,   \
         const int* __restrict__ ctl, float* __restrict__ loss_rows, S::T* __restrict__ dlogits,    \

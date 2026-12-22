@@ -115,6 +115,9 @@ pub struct Arch {
     // Tables of the training window: `window * B` records.
     train: GpuPtr,
     train_cap: usize,
+    /// Records uploaded for each step of the current training window (`upload_side`),
+    /// 0 = none; reset by `begin_window` and by a reallocation of `train`.
+    train_rows: Vec<usize>,
     sets: Vec<SideSet>,
     host: Vec<u16>,
     finder: Option<Finder>,
@@ -188,7 +191,7 @@ impl Arch {
             channels: s,
             record: zeros(1), copy_part: zeros(1),
             liquid_bufs: Vec::new(), d_out: zeros(1), d_zga: zeros(1), d_in: zeros(1), d_bias: zeros(1),
-            train: GpuPtr::null(), train_cap: 0, sets: Vec::new(), host: Vec::new(), finder: None, held_out: None,
+            train: GpuPtr::null(), train_cap: 0, train_rows: Vec::new(), sets: Vec::new(), host: Vec::new(), finder: None, held_out: None,
         })
     }
 
@@ -266,8 +269,13 @@ impl Arch {
             if !self.train.is_null() { unsafe { gpu.free(self.train).expect("free side tables"); } }
             self.train = gpu.alloc_bytes(need).expect("alloc side tables");
             self.train_cap = need;
+            // The new buffer holds whatever the device left there: no step has tables.
+            self.train_rows.clear();
         }
     }
+
+    /// A training window of `steps` steps begins: none has tables yet.
+    pub(crate) fn begin_window(&mut self, steps: usize) { self.train_rows = vec![0; steps]; }
 
     /// Device bytes of [`ensure`](Self::ensure).
     pub(crate) fn bytes(&self, d: usize, b: usize, t: usize, window: usize, recompute: bool, prec: Precision) -> usize {
@@ -287,7 +295,12 @@ impl Arch {
     pub(crate) fn side_of(&self, io: &BatchInput, training: bool) -> GpuPtr {
         let len = self.layout(io.seq_len).len();
         if len == 0 { return GpuPtr::null(); }
-        if training { return self.train; }
+        if training {
+            // Contract: the kernels index rows with these u16 tables; tables never
+            // uploaded are stale or uninitialised device memory (out-of-bounds access).
+            if let Err(e) = check_train_tables(&self.train_rows, io.batch * len, self.train_cap) { panic!("{e}"); }
+            return self.train;
+        }
         let at = io.input.0 as usize;
         for s in &self.sets {
             if s.stride != io.stride || s.t != io.seq_len || at < s.bytes || (at - s.bytes) % s.stride != 0 { continue; }
@@ -296,6 +309,27 @@ impl Arch {
         }
         panic!("no block and copy tables for this batch: put its bytes on the device with upload_windows");
     }
+}
+
+/// Whether every step of the training window has its block and copy tables:
+/// `rows[i]` records uploaded for step `i` (0 = none), `need` records per step
+/// (`batch * Layout::len`), all within `cap` bytes of the device buffer.
+pub(crate) fn check_train_tables(rows: &[usize], need: usize, cap: usize) -> Result<(), String> {
+    if rows.is_empty() {
+        return Err("training step of a model with block or copy tables: no window (begin_window, then upload_side for every step)".into());
+    }
+    if rows.len() * need * 2 > cap {
+        return Err(format!("training window of {} steps x {need} records exceeds the {cap} bytes of side tables (ensure_batch with this batch and window)", rows.len()));
+    }
+    for (i, &r) in rows.iter().enumerate() {
+        if r == 0 {
+            return Err(format!("training step {i} of the window has no block and copy tables: upload_side({i}, ..) after begin_window"));
+        }
+        if r != need {
+            return Err(format!("training step {i}: {r} table records uploaded, the batch needs {need}"));
+        }
+    }
+    Ok(())
 }
 
 impl BrasaModel {
@@ -347,10 +381,15 @@ impl BrasaModel {
 
     /// Upload the tables of step `slot` of the window (`batch` records).
     pub fn upload_side(&mut self, slot: usize, records: &[u16], gpu: &mut GpuContext) -> Result<(), String> {
-        let a = self.arch.as_ref().ok_or("no architecture pieces in this model")?;
+        let a = self.arch.as_mut().ok_or("no architecture pieces in this model")?;
+        if slot >= a.train_rows.len() {
+            return Err(format!("upload_side: step {slot} is outside the window of {} steps (begin_window first)", a.train_rows.len()));
+        }
         let at = slot * records.len() * 2;
         assert!(at + records.len() * 2 <= a.train_cap, "side tables of step {slot} exceed the window");
-        upload(records, GpuPtr((a.train.0 as usize + at) as *mut c_void), gpu)
+        upload(records, GpuPtr((a.train.0 as usize + at) as *mut c_void), gpu)?;
+        a.train_rows[slot] = records.len();
+        Ok(())
     }
 
     /// Output distribution and loss of the copier, in place of `bb_ce`.
@@ -362,7 +401,16 @@ impl BrasaModel {
         let mut args = Args::new()
             .ptr(logits.0).ptr(io.target.0).ptr(ctl.0).ptr(side.0).ptr(wp(gate).0).ptr(loss_rows.0).ptr(d_logits.0)
             .ptr(tp(&a.record).0).ptr(ls.0).dim(io.batch).dim(t).dim(io.stride).dim(a.layout(t).len()).f32(1.0 / t as f32);
-        launch(by_format(prec, ["cp_mix_f32", "cp_mix_f16", "cp_mix_bf16"]), n.div_ceil(BLOCK / wave) as u32, BLOCK, &mut args, gpu);
+        if a.cfg.copier.is_residual() {
+            let mut args = Args::new()
+                .ptr(logits.0).ptr(io.target.0).ptr(ctl.0).ptr(side.0).ptr(loss_rows.0).ptr(d_logits.0)
+                .ptr(tp(&a.record).0).ptr(ls.0).dim(io.batch).dim(t).dim(io.stride).dim(a.layout(t).len())
+                .f32(1.0 / t as f32).f32(a.cfg.bank_alpha_milli as f32 / 1000.0);
+            launch(by_format(prec, ["bk_res_f32", "bk_res_f16", "bk_res_bf16"]), n.div_ceil(BLOCK / wave) as u32, BLOCK, &mut args, gpu);
+            return;
+        }
+        let names = if a.cfg.copier.is_bank() { ["bk_mix_f32", "bk_mix_f16", "bk_mix_bf16"] } else { ["cp_mix_f32", "cp_mix_f16", "cp_mix_bf16"] };
+        launch(by_format(prec, names), n.div_ceil(BLOCK / wave) as u32, BLOCK, &mut args, gpu);
     }
 
     /// Gradient of the copier's gate from the records of the last forward.
@@ -467,7 +515,11 @@ impl BrasaModel {
 
     /// Index of product `j` of the pieces among the step's weight gradients:
     /// up and down of every level, then input and output of every parallel liquid layer.
-    fn piece_product(&self, j: usize) -> usize { 4 * self.blocks.len() + 3 + j }
+    fn piece_product(&self, j: usize) -> usize {
+        // After the head, the blocks, the front, the byte gradient and the table projection of the memories.
+        let table = self.memory.as_ref().is_some_and(|m| m.tables.is_some()) as usize;
+        4 * self.blocks.len() + 3 + table + j
+    }
 
     /// `(role, gradient, level)` of every product of the pieces, in `piece_product` order.
     pub(crate) fn piece_products(&self) -> Vec<(usize, GpuPtr, usize)> {
@@ -600,5 +652,30 @@ fn upload(x: &[u16], dev: GpuPtr, gpu: &mut GpuContext) -> Result<(), String> {
     unsafe {
         let bytes = std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x));
         gpu.copy_h2d_bytes(bytes, dev).map_err(|e| format!("H2D side tables: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ArchConfig, Copier};
+    use crate::side::Layout;
+
+    /// The contract that stopped a GPU page fault (tests trained without their tables): a training
+    /// step of a model with tables runs only when every step of its window has them,
+    /// in the size of its batch, inside the device buffer.
+    #[test]
+    fn training_steps_need_their_tables() {
+        let need = 2 * Layout::new(&ArchConfig { coarse: 1, copier: Copier::On, ..ArchConfig::default() }, 256).len();
+        assert!(need > 0);
+        let cap = 3 * need * 2;
+        assert!(check_train_tables(&[need, need, need], need, cap).is_ok());
+        assert!(check_train_tables(&[], need, cap).unwrap_err().contains("begin_window"));
+        let e = check_train_tables(&[need, 0, need], need, cap).unwrap_err();
+        assert!(e.contains("step 1") && e.contains("upload_side(1"), "{e}");
+        assert!(check_train_tables(&[need, need / 2, need], need, cap).unwrap_err().contains("needs"));
+        assert!(check_train_tables(&[need; 4], need, cap).unwrap_err().contains("exceeds"));
+        // Models without tables never get here (`side_of` returns null for len 0).
+        assert!(Layout::new(&ArchConfig { liquid_parallel: 0b111, ..ArchConfig::default() }, 256).is_empty());
     }
 }

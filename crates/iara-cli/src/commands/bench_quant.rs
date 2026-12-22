@@ -59,6 +59,17 @@ fn lookup_speed(model: &mut iara_serve::QuantModel, ids: &[u32], args: &BenchArg
     ))
 }
 
+/// The decode steps whose single launch was cancelled (its workgroups were not
+/// all resident within the handshake) and redone with separate kernels: their
+/// time is inside the decode tok/s above, so it is shown next to it.
+fn cancelled_line(cancelled: u64, steps: u64, step_groups: usize) -> String {
+    if step_groups == 0 {
+        return "single-launch step       off (separate kernels)".to_string();
+    }
+    let pct = cancelled as f64 / steps.max(1) as f64 * 100.0;
+    format!("single-launch cancelled  {cancelled:9} of {steps} decode steps ({pct:.1} %, redone with separate kernels)")
+}
+
 /// Run the benchmark and print a short report.
 pub fn run(args: &BenchArgs) -> Result<(), String> {
     let format = args.format.as_deref().or(args.quantize.then_some("q4_0"));
@@ -81,6 +92,7 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
 
     let (mut pp, mut tg, mut cpu) = (Vec::new(), Vec::new(), Vec::new());
     let mut launches = 0;
+    let (mut cancelled, mut decode_steps) = (0u64, 0u64);
     for step in 0..args.warmup_steps + args.bench_steps {
         let measured = step >= args.warmup_steps;
         model.reset()?;
@@ -91,6 +103,7 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
         model.reset()?;
         let (c0, t) = (cpu_seconds(), Instant::now());
         iara_hip::reset_launch_count();
+        let cancelled_before = model.cancelled_steps;
         let mut tok = text_ids.first().copied().unwrap_or(0);
         for _ in 0..args.n_tokens {
             tok = model.feed(&[tok]);
@@ -98,6 +111,8 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
         let s = t.elapsed().as_secs_f64();
         launches = iara_hip::launch_count() / args.n_tokens as u64;
         if measured {
+            cancelled += model.cancelled_steps - cancelled_before;
+            decode_steps += args.n_tokens as u64;
             pp.push(p);
             tg.push(args.n_tokens as f64 / s);
             cpu.push((cpu_seconds() - c0) / s * 100.0);
@@ -117,6 +132,7 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
         println!("{line}");
     }
     println!("kernel launches/token    {launches:9}");
+    println!("{}", cancelled_line(cancelled, decode_steps, model.step_groups));
     println!("weight bytes/token       {:9.3} GB -> {:.0} GB/s", w as f64 / 1e9, w as f64 / 1e9 * mean_sd(&tg).0);
     println!(
         "VRAM                     model {:.2} GB + context {context} {:.2} GB; card in use {:.2} of {:.2} GB ({:.0} %)",
@@ -124,4 +140,18 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
         (total - free) as f64 / total as f64 * 100.0,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cancelled_line;
+
+    /// The cancelled single-launch steps are printed with the decode timing.
+    #[test]
+    fn cancelled_steps_are_shown_in_the_timing_report() {
+        let line = cancelled_line(3, 1280, 88);
+        assert!(line.contains("cancelled") && line.contains(" 3 of 1280") && line.contains("0.2 %"), "{line}");
+        assert!(cancelled_line(0, 1280, 88).contains(" 0 of 1280"));
+        assert!(cancelled_line(0, 0, 0).contains("off"));
+    }
 }

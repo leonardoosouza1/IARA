@@ -1,17 +1,85 @@
 # Changelog
 
 What changed in IARA and in BRASA, newest first. No version has been released yet: `main` is 0.1.0 in development.
-Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Speeds are explained in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Work that is only on working branches is listed
+under "Research" with its measured state; everything else in an entry is in `main`.
 
-## Unreleased: on work branches, not in `main` yet
+## 2026-12-22
 
-- **Byte bank for BRASA** (`exp/byte-memory`). Suffix array over raw bytes in a block container, GPU and CPU search (identical on 4,304 of 4,304 questions), pins, cached reading state, and five ways to use it. Only navigating from the question beat its control: never-taught facts 26.5 % → 31.3 % (control 25.0 %). Reading a passage in front, sentences shaped like answers, a byte-level second voice, and fine-tuning on retrieved passages all gave no gain over their controls.
+### Engine
+- Faster loading of GGUF models: matrices repacked word by word, packing overlapped with the upload (two pinned
+  buffers), only the needed kernel modules loaded, hipBLAS opened lazily. Qwen3-4B Q4_K_M on the RX 6750 XT loads in
+  0.83 to 1.0 s (was 2.4 to 2.9 s) with 557 MB of host memory (was 1,674 MB). llama.cpp still loads it in 0.62 s.
+- Opt-in disk cache of repacked matrices, keyed on the file identity, sampled tensor data and the packer version, in a
+  private folder.
+- Opt-in int8 activations for the prompt products (1.16x to 1.19x faster reading of a 512-token prompt than the default path; same greedy
+  tokens, logits not bit-identical) and a per-position decode table (`iara-versus tune-groups`; logits identical).
+- Grouped prompt attention by KV head (opt-in), with its launch geometry checked in one function before the launch.
+- The single-launch decode step can be cancelled by the card; an optional relaunch (`step_retries`, default 0) redoes
+  it, and `iara bench` shows how many steps were cancelled.
+- `iara-versus`: head-to-head runs against llama.cpp (speed, greedy ids, teacher-forced logits, load phases).
+- Host-side size checks before launches: `gemv_shmem_f32` checks its LDS size, `alloc_pinned` refuses a size that
+  overflows the pool.
+- Measured on the RX 6750 XT against llama.cpp build 8746 in the same job (the card runs at a reduced clock): Qwen3-4B
+  generates 132.6 against 85.0 tokens/s (1.56x), Qwen2.5-1.5B 276.0 against 155.2, Qwen2.5-0.5B 605.6 against 275.1.
+
+### Server
+- `iara serve` with the f32 engine: a prompt, or prompt plus answer, longer than the KV cache used to hit an assert and
+  end the whole process (a 2,100-token prompt against 2,048 positions did it). The engine and the speculative loop now
+  stop at the context and answer with finish reason `length`.
+- A request that panics answers HTTP 500 and the server keeps serving.
+- A server without a GPU engine refuses to start (before, a silent host pass looked up wrong weight names and answered
+  zeros). `iara bench` times a Qwen3 Hugging Face folder on the quantised engine, not the f32 one.
+- Pool-backed inference buffers survive a prompt longer than they hold; a full forward after an early exit recomputes
+  the positions it left partial (it differed from a clean cache by 4.4e-2 before).
+
+### BRASA model code
+- Fixed: on the single-sequence path (forward, trunk and backward), a sequence shorter than the longest one seen
+  before re-propagated the stale rows of the longer one in the backward pass (relative gradient error 0.99 in a gate
+  test). Every row view now uses the current number of rows. The normal trainer fills every window; a golden test pins
+  that case to the hashes of the code before the fix, so no published training number is affected.
+
+### Tests and correctness
+- Whole-model CPU oracle of BRASA in f64 with its own reverse pass, and GPU tests of the whole engine against it: logits,
+  cached generation with window rebuilds, gradients and AdamW steps in 10 configurations. On the real 177 M model the
+  f32 logits are within 2.9e-6 of the oracle (probabilistic tolerance 1.25e-4) and the top-1 byte agrees at 256 of 256
+  positions in f32, fp16 and bf16. Planted mistakes in the real model are caught at 12x to 3,408x the tolerance in f32;
+  in fp16 and bf16 only the large ones (an MLP skipped, the liquid branch dropped) are visible. A hand-computed
+  two-byte case anchors the oracle itself. Derivation of the tolerances: [docs/BRASA-ORACLE.md](docs/BRASA-ORACLE.md).
+- GPU layers and kernels of `iara-nn` against its f64 reference module.
+- Short-after-long test: a short sequence after a long one equals the short one alone, bit for bit, on three
+  architectures, on the single-sequence and batched paths.
+- No test writes to the system temporary folder.
+
+### Research results (working branches; details in the README)
+- Published byte-level designs at 9.4 M, same text and held-out line: BRASA two scales 1.532 ± 0.002 bits per byte
+  (3 seeds) is not beaten by our reimplementations of SpaceByte (1.577) or MegaByte (1.615); both train faster.
+  The liquid layer helps both (1.541 and 1.605).
+- The gains of BRASA's block norms started random around zero instead of at 1 (an initialiser rule by name). Starting
+  them at 1 lowers the error of the plain 9.4 M model from 1.578 to 1.512 bits per byte (1 seed); the size of the gains
+  matters, not their sign. All BRASA models so far carry the defect; the default has not changed yet.
+- BRASA generation with a fused step and the byte picked on the GPU: 177 M 591.7 → 746.6 bytes/s, 9.4 M 2,362 → 4,788,
+  same bytes as the default path.
+- Batched decoding for many clients is correct but slower than one at a time (16 clients: 104.8 tokens/s against
+  1,132.8 for llama.cpp); per-row attention takes 99.9 of 116.7 ms per step. A one-launch attention for all rows is
+  written and reviewed, not yet measured.
+- Notebook of validated facts, selection instead of generation, a bridge to a frozen Qwen, word hooks, time scales and
+  the training laws: state in the README, no final result yet.
+
+## 2026-12-18 to 21: merged into `main`
+
+
+- **Generation and serving like llama.cpp.** Its sampler chain, in its order and with its maths: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature, Mirostat and logit bias, with the same random draws for a seed. Stop strings, and streamed text that never cuts a character in half. `iara brasa serve` answers OpenAI completions and chat for up to 8 people at once and reuses a conversation already read. `iara serve` gets the same sampler, stop strings, request limits, and an opt-in `--prompt-reuse`. Study and gap table in [docs/LLAMACPP-GENERATION-STUDY.md](docs/LLAMACPP-GENERATION-STUDY.md). Note: `brasa generate` with a temperature above 0 draws different bytes for the same seed than before (new random generator); greedy output is unchanged.
+  - After review: `iara brasa serve --reuse-max` is now 0 (off) by default, because the reported `cached_tokens` and the latency tell a client whether another client's text starts its prompt; turn it on only for a single user. Both servers draw a fresh random seed when a request names none or a negative one (llama.cpp's `-1`); before, `iara brasa serve` used 0 and `iara serve` used 42, so equal prompts gave every client the same sampled answer. `iara serve` sampled answers with a given seed also differ from `main` (new sampler); greedy answers do not. `--api-key-file` is refused when the group or other users can read or write it (`chmod 600`).
+- **Merged together:** generation and serving, faster RDNA2 attention, faster cached generation, GGUF loading with Q5_K/Q5_0, byte-bank contracts and `iara-versus`. Fixes on the merged code: the `bank_shifted` control's lag is now a saved config value (`bank_lag`, default 256; it was `min(T/2, 256)`, so generation and training disagreed on windows shorter than 512 bytes); trainer checkpoint loads and resume uploads count as weight writes (fp16 copies of a generator refresh); `IARA_NO_COL_SPLIT` turns the default column split off; `iara-hip` `stream_synchronize` and `set_stream` are `unsafe` with safety contracts; an explicit seed always wins (`brasa generate --seed N --sampling '{…}'` had become random). A training step of a model with block or copy tables now refuses to launch unless `upload_side` gave every step of the window its tables (two GPU tests had trained without them and read uninitialised device memory: a page fault). New GPU tests: split column backward bit-identical to the joint kernel, fp16-score kernels against F32 and without look-ahead, and `gpu_golden` (default training on a generated text, trained twice, hashed against golden values recorded by the previous public version; no lines = failure). Status table: [docs/ENGINE-STATUS.md](docs/ENGINE-STATUS.md).
+- **Byte bank for BRASA.** Suffix array over raw bytes in a block container, GPU and CPU search (identical on 4,304 of 4,304 questions), pins, cached reading state, and five ways to use it. Only navigating from the question beat its control: never-taught facts 26.5 % → 31.3 % (control 25.0 %). Reading a passage in front, sentences shaped like answers, a byte-level second voice, and fine-tuning on retrieved passages all gave no gain over their controls.
 - **Strict judge for conversations.** Qwen2.5-7B grades against the reference answer, with separate marks for topic and facts and automatic failure for looping answers. The earlier lenient judge gave the closed V2 82 %; the strict one gives 27.3 %.
-- **Closing run of the V2.** 55,000 steps on clean Brazilian text with 5 % lessons and a falling learning rate: held-out error 1.071 → 0.982, taught facts 72.5 %, stops by itself 100 %.
+- **Closing runs of the V2.** 55,000 steps on clean Brazilian text with 5 % lessons and a learning rate falling to 1 % of its peak: held-out error 1.071 → 0.982, taught facts 72.5 %, stops by itself 100 %. A second closing run after the long V2 read on to step 202,000 (16,000 steps, 10 % lessons and conversation) gave the best BRASA so far: strict judge 30.7 %, taught facts 75.5 %, never-taught 27.5 %, reading 94.8 %.
 
-- **Many users at once.** Batched decoding and a new server. Still well behind llama.cpp and vLLM on the MI300X.
+- **Model files.** The GGUF reader treats every file as hostile: no panic and bounded memory on truncated or corrupted headers (fuzzed on 24,000 damaged copies and on llama.cpp's vocabulary files), checks every tensor range when the file opens, and refuses what llama.cpp refuses. Q5_K and Q5_0 now run on the GPU (Q4_K_S, Q5_K_M files; Qwen2.5-0.5B Q4_K_M), and Q5_0/Q5_1/Q5_K/Q2_K/Q3_K/IQ4_NL dequantize on the host bit for bit like ggml. Loading packs and uploads in 32 MB pieces and drops the file pages of each tensor once it is on the GPU. Fixed: converting to f16 flushed small values to zero, which zeroed Q8_0 blocks of small weights when quantizing at load. New: GGUF writer, `--format q5_0 | q5_k`, `docs/LLAMACPP-LOADING-STUDY.md`.
+- **Many users at once** (still on a working branch). Batched decoding and a new server. Still well behind llama.cpp and vLLM on the MI300X, and slower than one user at a time at home (see 2026-12-22).
 
-## Unreleased: in this version
+## 2026-12-17 and 18: the previous public version
 
 - **Faster training on the MI300X.** Attention runs on the matrix cores. The 9.4 M model went from 1.06 to 2.49 million bytes per second at batch 64.
 - **BRASA writes 10 times faster.** Keys, values and layer states are cached, so a new byte no longer recomputes the whole window. The 171 M model went from 39 to 385 bytes per second on an RX 6750 XT, with the same text.
@@ -98,7 +166,7 @@ Window of 4,096 + liquid layer, 177 M parameters, on the same text as the first 
 ## 2026-12-15
 
 - First correct text from a model on the GPU (Qwen2.5-0.5B), then a key/value cache.
-- First BRASA training on the GPU, at 1,632 bytes per second.
+- First BRASA training on the GPU, at 1,632 bytes per second (steps 5 to 10 of a short run; longer runs that day logged 892 to 960).
 - First GGUF loader, streaming server and benchmark suite.
 
 ## 2026-12-14

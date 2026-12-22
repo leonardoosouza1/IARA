@@ -31,15 +31,31 @@ pub fn run(args: &ServeArgs) {
     };
 
     println!(
-        "  loaded: {} ({} params, vocab {})",
+        "  loaded: {} ({} params, vocab {}), engine: {}",
         model.model_type(),
         model.layout().n_params(),
         model.vocab_size(),
+        model.engine_name(),
     );
 
+    let api_key = match super::brasa::api_key(args.api_key_file.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let loopback = args.host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+    if !loopback && api_key.is_none() {
+        eprintln!("error: listening on {} needs an API key (--api-key-file or IARA_API_KEY)", args.host);
+        std::process::exit(1);
+    }
+    model.set_prompt_reuse(args.prompt_reuse);
     let config = iara_serve::ServerConfig {
         host: args.host.clone(),
         port: args.port,
+        api_key,
+        ..Default::default()
     };
 
     if let Err(e) = iara_serve::serve(&config, Some(&mut model)) {

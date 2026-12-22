@@ -15,7 +15,7 @@ use iara_brasa::generate::Generator;
 use iara_brasa::model::SimpleRng;
 use iara_brasa::precision::Precision;
 use iara_brasa::side::{fill, Finder, Layout, NO_BLOCK};
-use iara_brasa::{BrasaConfig, BrasaModel};
+use iara_brasa::{BrasaConfig, BrasaModel, KeyKind, MemoryConfig};
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 
 fn ctx() -> GpuContext {
@@ -34,7 +34,7 @@ fn base() -> BrasaConfig {
 fn table() -> String {
     static FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("brasa-arch-test-{}.bin", std::process::id()));
+        let p = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("brasa-arch-test-{}.bin", std::process::id()));
         iara_brasa::surprise::SurpriseTable::build(&text(1 << 18, 77), 192).save(&p).unwrap();
         p.to_str().unwrap().to_string()
     }).clone()
@@ -66,11 +66,65 @@ fn cases() -> Vec<(&'static str, BrasaConfig)> {
         ("hippocampus, copier, adaptive scales", arch(ArchConfig { copier: Copier::On, cut: Cut::Adaptive, ..hippo(two) }, 3)),
         ("two scales, copier, liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b1111, ..two }, 4)),
         ("three scales, copier, some liquid", arch(ArchConfig { copier: Copier::On, liquid_parallel: 0b10101, ..three }, 5)),
+    ].into_iter().chain(bank_cases()).collect()
+}
+
+/// Without `BANK`: say that the bank cases were skipped, and fail when
+/// `IARA_REQUIRE_BANK=1` (a suite that must test the bank cannot pass without it).
+fn no_bank<T>() -> Vec<T> {
+    assert!(std::env::var("IARA_REQUIRE_BANK").map_or(true, |v| v != "1"), "IARA_REQUIRE_BANK=1 but BANK is not set");
+    println!("SKIP bank cases: BANK is not set");
+    Vec::new()
+}
+
+/// Copier over the byte bank, when `BANK` names a container (`byte_memory build`).
+fn bank_cases() -> Vec<(&'static str, BrasaConfig)> {
+    let Ok(path) = std::env::var("BANK") else { return no_bank() };
+    iara_brasa::bank_mix::set_bank(std::path::Path::new(&path), 4).expect("bank");
+    let none = ArchConfig::default();
+    vec![
+        ("bank residual", arch(ArchConfig { copier: Copier::Bank, bank_alpha_milli: 1000, ..none }, 2)),
+        ("bank residual, alpha 0.3, lagged control", arch(ArchConfig { copier: Copier::BankShifted, bank_alpha_milli: 300, bank_lag: 64, ..none }, 2)),
+        ("bank residual, liquid", arch(ArchConfig { copier: Copier::Bank, bank_alpha_milli: 1000, liquid_parallel: 0b11, ..none }, 2)),
+        ("bank mix", arch(ArchConfig { copier: Copier::BankMix, ..none }, 2)),
     ]
 }
 
 /// A small hippocampus that writes every new passage.
 fn hippo(a: ArchConfig) -> ArchConfig { ArchConfig { hippo: Hippo::Stress, hippo_entries: 4096, hippo_stress: -100_000, ..a } }
+
+/// Address tables by words between pins and the count memory. Full trust: with trust by evidence a row
+/// is read only after its address was met, and every pass changes that (tests/gpu_memory.rs covers it).
+fn memories() -> MemoryConfig {
+    MemoryConfig { keys: KeyKind::Words, counts: true,
+        table_lr_mult: 10.0, gate_init: 0.7, alpha_init: 0.3, ..Default::default() }
+}
+
+/// The pieces together with the memories of `memory.rs`, as in the recipes of the joint battery.
+fn together() -> Vec<(&'static str, BrasaConfig, Option<MemoryConfig>)> {
+    let none = ArchConfig::default();
+    let two = ArchConfig { coarse: 1, in_blocks: 1, out_blocks: 1, byte_window: 64, no_positions: true, ..none };
+    let joint = ArchConfig { cut: Cut::Adaptive, liquid_parallel: 0b111, ..two };
+    let mut v = vec![
+        ("memories, liquid", arch(ArchConfig { liquid_parallel: 0b11, no_positions: true, ..none }, 2), Some(memories())),
+        ("two scales, adaptive, liquid, memories", arch(joint, 3), Some(memories())),
+        ("two scales, adaptive, liquid, hippocampus, memories", arch(hippo(joint), 3), Some(memories())),
+    ];
+    // The bank copier with every other piece it may run with (the WSD + bank recipe used at larger sizes).
+    if let Ok(path) = std::env::var("BANK") {
+        iara_brasa::bank_mix::set_bank(std::path::Path::new(&path), 4).expect("bank");
+        v.push(("bank residual, two scales, adaptive, liquid, memories",
+            arch(ArchConfig { copier: Copier::Bank, bank_alpha_milli: 1000, ..joint }, 3), Some(memories())));
+    } else {
+        no_bank::<()>();
+    }
+    v
+}
+
+/// Every case of [`cases`] and of [`together`].
+fn all_cases() -> Vec<(&'static str, BrasaConfig, Option<MemoryConfig>)> {
+    cases().into_iter().map(|(n, c)| (n, c, None)).chain(together()).collect()
+}
 
 /// Entries of the very text that is read afterwards, and of another one.
 fn fill_from(m: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, b: usize, t: usize, gpu: &mut GpuContext) {
@@ -99,8 +153,29 @@ fn io(dev: GpuPtr, b: usize, t: usize) -> BatchInput {
 }
 
 /// A model whose new weights are away from their special initial values.
-fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel {
-    let mut m = BrasaModel::new(cfg.clone());
+fn model(cfg: &BrasaConfig, gpu: &mut GpuContext) -> BrasaModel { model_with(cfg, None, gpu) }
+
+/// The same with memories: random table rows and coefficient, counts of another text, frozen.
+fn model_with(cfg: &BrasaConfig, memory: Option<MemoryConfig>, gpu: &mut GpuContext) -> BrasaModel {
+    let mut m = model_plain(cfg, memory, gpu);
+    if memory.is_none() { return m; }
+    let mut rng = SimpleRng::new(41);
+    let tab = m.memory.as_ref().unwrap().tables.as_ref().unwrap().table.ptr();
+    let n = (iara_brasa::memory::KEYS << iara_brasa::memory::LOG2_ROWS) * iara_brasa::memory::ROW_DIM;
+    let w: Vec<f32> = (0..n).map(|_| uniform(&mut rng, -0.5, 0.5)).collect();
+    unsafe { gpu.copy_h2d(&w, GpuPtr(tab as *mut c_void)).unwrap(); }
+    let alpha = m.memory.as_ref().unwrap().counts.as_ref().unwrap().alpha_w.weight().ptr();
+    let w: Vec<f32> = (0..32).map(|_| uniform(&mut rng, -0.1, 0.1)).collect();
+    unsafe { gpu.copy_h2d(&w, GpuPtr(alpha as *mut c_void)).unwrap(); }
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("brasa-arch-counts-{}.bin", std::process::id()));
+    std::fs::write(&file, text(200 * (cfg.max_seq_len + 1), 31)).unwrap();
+    m.build_counts(&file, 4, gpu).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    m
+}
+
+fn model_plain(cfg: &BrasaConfig, memory: Option<MemoryConfig>, gpu: &mut GpuContext) -> BrasaModel {
+    let mut m = BrasaModel::with_memory(cfg.clone(), memory.unwrap_or_default());
     m.init_weights(7, gpu);
     m.init_rope_cache(10000.0, gpu);
     m.init_adam(gpu);
@@ -144,26 +219,37 @@ fn train(m: &mut BrasaModel, bytes: &[u8], dev: GpuPtr, b: usize, t: usize, gpu:
 fn gradients_match_finite_differences() {
     let mut gpu = ctx();
     let only = std::env::var("CASE").unwrap_or_default();
-    for (name, cfg) in cases().into_iter().filter(|c| c.0.contains(&only)) {
+    for (name, cfg, memory) in all_cases().into_iter().filter(|c| c.0.contains(&only)) {
         for (b, t, recompute) in [(3usize, 64usize, false), (2, 100, true)] {
             let bytes = text(b * (t + 1), 5);
             let dev = gpu.alloc_bytes(bytes.len()).unwrap();
-            let mut m = model(&cfg, &mut gpu);
+            let mut m = model_with(&cfg, memory, &mut gpu);
             m.set_recompute_blocks(recompute);
             fill_from(&mut m, &bytes, dev, b, t, &mut gpu);
             // The lookup is a constant of the backward: keep it fixed for the differences too.
             m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
             m.forward_eval(&io(dev, b, t), &mut gpu);
             if let Some(h) = m.hippo_mut() { h.hold_lookup = true; }
-            let (_, grads) = train(&mut m, &bytes, dev, b, t, &mut gpu);
+            // Table gradients add up until an optimizer step: keep only those of the step below.
+            let before = m.memory.as_ref().filter(|x| x.tables.is_some()).map(|x| x.debug_table_grad());
+            let (_, mut grads) = train(&mut m, &bytes, dev, b, t, &mut gpu);
             m.upload_windows(&bytes, dev, t + 1, b, t, &mut gpu).unwrap();
-            let ptrs: Vec<(GpuPtr, Vec<f32>)> = m.params().iter().map(|p| (GpuPtr(p.weight().ptr() as *mut c_void), p.weight().to_host_f32().unwrap())).collect();
+            let mut ptrs: Vec<(GpuPtr, Vec<f32>)> = m.params().iter().map(|p| (GpuPtr(p.weight().ptr() as *mut c_void), p.weight().to_host_f32().unwrap())).collect();
+            // The address tables live outside the parameter list.
+            if let Some(t) = m.memory.as_ref().and_then(|x| x.tables.as_ref()) {
+                let mut g = m.memory.as_ref().unwrap().debug_table_grad();
+                for (x, y) in g.iter_mut().zip(before.as_deref().unwrap_or(&[])) { *x -= y; }
+                grads.push(("brasa.mem.table".into(), g));
+                ptrs.push((GpuPtr(t.table.ptr() as *mut c_void), t.table.to_host_f32().unwrap()));
+            }
             let target = io(dev, b, t).target;
             let mut rng = SimpleRng::new(1);
             let mut bad = Vec::new();
             let mut worst = (0.0f64, String::new());
             for ((pname, g), (ptr, w)) in grads.iter().zip(&ptrs) {
                 let norm = g.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                // The residual bank copier has no trained parameter: its unused gate gets no gradient.
+                if cfg.arch.copier.is_residual() && pname.contains("copy.gate") { assert_eq!(norm, 0.0); continue; }
                 assert!(norm.is_finite() && norm > 0.0, "{name}: {pname} has gradient norm {norm}");
                 let zeros = g.iter().filter(|x| **x == 0.0).count();
                 for kind in 0..4 {
@@ -218,8 +304,8 @@ fn no_look_ahead() {
     let (b, t) = (2usize, 192usize);
     let bytes = text(b * (t + 1), 11);
     let dev = gpu.alloc_bytes(bytes.len()).unwrap();
-    for (name, cfg) in cases() {
-        let mut m = model(&cfg, &mut gpu);
+    for (name, cfg, memory) in all_cases() {
+        let mut m = model_with(&cfg, memory, &mut gpu);
         fill_from(&mut m, &bytes, dev, b, t, &mut gpu);
         let before = logits(&mut m, &bytes, dev, b, t, &mut gpu);
         let mut later = 0;
@@ -322,15 +408,26 @@ fn sixteen_bit_gradients_agree_with_f32() {
     let bytes = text(b * (t + 1), 8);
     let dev = gpu.alloc_bytes(bytes.len()).unwrap();
     let two = ArchConfig { coarse: 1, in_blocks: 1, out_blocks: 1, byte_window: 128, no_positions: true, ..ArchConfig::default() };
-    for (name, a) in [
-        ("copier", ArchConfig { copier: Copier::On, ..ArchConfig::default() }),
-        ("liquid", ArchConfig { liquid_parallel: 0b111, ..ArchConfig::default() }),
-        ("two scales", two),
-        ("all", ArchConfig { copier: Copier::On, liquid_parallel: 0b111, ..two }),
-        ("three scales", ArchConfig { coarse: 2, phrase_blocks: 1, ..two }),
-    ] {
+    let mut list = vec![
+        ("copier", ArchConfig { copier: Copier::On, ..ArchConfig::default() }, None),
+        ("liquid", ArchConfig { liquid_parallel: 0b111, ..ArchConfig::default() }, None),
+        ("two scales", two, None),
+        ("all", ArchConfig { copier: Copier::On, liquid_parallel: 0b111, ..two }, None),
+        ("three scales", ArchConfig { coarse: 2, phrase_blocks: 1, ..two }, None),
+        // The table projection takes a product slot before those of the pieces.
+        ("liquid, memories", ArchConfig { liquid_parallel: 0b111, no_positions: true, ..ArchConfig::default() }, Some(memories())),
+        ("two scales, adaptive, liquid, memories", ArchConfig { cut: Cut::Adaptive, liquid_parallel: 0b111, ..two }, Some(memories())),
+    ];
+    // The bank residual in fp16 and bf16 (bf16 is the MI300X format of the rented runs).
+    if let Ok(path) = std::env::var("BANK") {
+        iara_brasa::bank_mix::set_bank(std::path::Path::new(&path), 4).expect("bank");
+        list.push(("bank residual, liquid", ArchConfig { copier: Copier::Bank, bank_alpha_milli: 1000, liquid_parallel: 0b111, ..ArchConfig::default() }, None));
+    } else {
+        no_bank::<()>();
+    }
+    for (name, a, memory) in list {
         let cfg = BrasaConfig { d_model: 128, n_heads: 2, n_kv_heads: 2, d_ff: 256, max_seq_len: t, liquid_channels: 64, ..arch(a, 3 + 2 * (a.coarse > 1) as usize) };
-        let mut m = model(&cfg, &mut gpu);
+        let mut m = model_with(&cfg, memory, &mut gpu);
         let (l0, g0) = train(&mut m, &bytes, dev, b, t, &mut gpu);
         for (prec, planned) in [(Precision::Fp16, false), (Precision::Fp16, true), (Precision::Bf16, true)] {
             m.precision = prec;

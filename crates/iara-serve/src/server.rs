@@ -14,6 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use crate::generate::GenerateConfig;
+use crate::sampler::SamplingParams;
 use crate::model_server::ModelServer;
 
 /// HTTP method.
@@ -526,118 +527,129 @@ impl ChatTemplate {
     }
 }
 
-/// Parse messages from JSON array into (role, content) pairs.
-fn parse_messages(body: &str) -> Vec<(String, String)> {
-    let messages_raw = json_get_array(body, "messages").unwrap_or_else(|| "[]".to_string());
-    let message_objects = json_split_array_objects(&messages_raw);
-    message_objects
-        .iter()
-        .map(|obj| {
-            let role = json_get_string(obj, "role").unwrap_or_else(|| "user".to_string());
-            let content = json_get_string(obj, "content").unwrap_or_default();
-            (role, content)
-        })
-        .collect()
-}
-
-// ── Streaming handlers ─────────────────────────────────────────────────────
+// ── Request settings ───────────────────────────────────────────────────────
 
 /// M23: Maximum allowed `max_tokens` value (absolute cap).
 const MAX_TOKENS_HARD_LIMIT: usize = 8192;
 /// M23: Default `max_tokens` when not specified by the client.
 const MAX_TOKENS_DEFAULT: usize = 4096;
+/// Most chat messages per request.
+const MAX_MESSAGES: usize = 256;
 
-/// Handle POST /v1/completions with stream=true (SSE).
-fn handle_completions_stream(
-    body: &str,
-    model: &mut ModelServer,
-    stream: &mut TcpStream,
-) -> std::io::Result<()> {
-    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens")
-        .unwrap_or(MAX_TOKENS_DEFAULT)
-        .min(MAX_TOKENS_HARD_LIMIT);
-    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
-    let seed = json_get_u64(body, "seed").unwrap_or(42);
-    let prompt = json_get_string(body, "prompt").unwrap_or_default();
-
-    let config = GenerateConfig {
-        max_tokens,
-        temperature,
-        top_k: top_k_val,
-        top_p: top_p_val,
-        seed,
-        stop_token: None,
-        lookup: json_get_bool(body, "lookup").unwrap_or(true),
-    };
-
-    write_sse_headers(stream)?;
-
-    let model_name_escaped = json_escape(&model_name);
-    let mut tcp = stream.try_clone()?;
-
-    model.complete_streaming(&prompt, &config, |piece| {
-        let escaped = json_escape(piece);
-        let event = format!(
-            r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":null}}]}}"#,
-            model = model_name_escaped,
-            text = escaped,
-        );
-        write_sse_event(&mut tcp, &event).is_ok()
-    });
-
-    write_sse_event(stream, "[DONE]")?;
-    Ok(())
+/// What a completion or chat request asks for.
+struct Settings {
+    prompt: String,
+    config: GenerateConfig,
+    include_usage: bool,
+    model_name: String,
+    /// Self-speculative decoding: (drafted tokens, draft layers).
+    speculative: Option<(usize, Option<usize>)>,
 }
 
-/// Handle POST /v1/chat/completions with stream=true (SSE).
-fn handle_chat_completions_stream(
-    body: &str,
-    model: &mut ModelServer,
-    stream: &mut TcpStream,
-) -> std::io::Result<()> {
-    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens")
-        .unwrap_or(MAX_TOKENS_DEFAULT)
-        .min(MAX_TOKENS_HARD_LIMIT);
-    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
-    let seed = json_get_u64(body, "seed").unwrap_or(42);
+/// The `(role, content)` pairs of a chat request; `developer` counts as `system`.
+fn chat_messages(j: &crate::json::Json) -> Result<Vec<(String, String)>, String> {
+    use crate::json::Json;
+    let list = j.get("messages").and_then(Json::as_list).ok_or("messages must be a list")?;
+    if list.is_empty() || list.len() > MAX_MESSAGES {
+        return Err(format!("messages must hold 1 to {MAX_MESSAGES} entries"));
+    }
+    list.iter().map(|m| {
+        let role = m.get("role").and_then(Json::as_str).ok_or("every message needs a role")?;
+        if !matches!(role, "system" | "user" | "assistant" | "developer") {
+            return Err("roles are system, user and assistant".to_string());
+        }
+        let content = m.get("content").and_then(Json::as_str).ok_or("message content must be a string")?;
+        Ok((role.replace("developer", "system"), content.to_string()))
+    }).collect()
+}
 
-    let messages = parse_messages(body);
-    let template = ChatTemplate::for_model(model, body);
-    let prompt = template.apply(&messages);
-
-    let stop_token = model.chat_stop_token();
-
+/// Read a request body (strict JSON) into settings. Errors are safe to show.
+fn settings(body: &str, model: &ModelServer, chat: bool) -> Result<Settings, String> {
+    use crate::brasa_server::{int, refuse_unsupported, sampling_settings_for, stop_strings};
+    use crate::json::Json;
+    let j = Json::parse(body)?;
+    if !matches!(j, Json::Object(_)) {
+        return Err("the body must be a JSON object".into());
+    }
+    refuse_unsupported(&j)?;
+    let prompt = if chat {
+        let messages = chat_messages(&j)?;
+        ChatTemplate::for_model(model, body).apply(&messages)
+    } else {
+        j.get("prompt").map(|p| p.as_str().map(str::to_string).ok_or("prompt must be a string")).transpose()?.unwrap_or_default()
+    };
+    let max = ["max_tokens", "max_completion_tokens", "n_predict"].iter().map(|k| int(&j, k)).collect::<Result<Vec<_>, _>>()?
+        .into_iter().flatten().next();
+    let max_tokens = match max {
+        None => MAX_TOKENS_DEFAULT,
+        Some(n) if n < 0 => MAX_TOKENS_HARD_LIMIT,
+        Some(n) => (n as usize).min(MAX_TOKENS_HARD_LIMIT),
+    };
+    // The defaults this server always had (temperature 0.7, top-p 0.9, top-k 40). The
+    // seed is random unless the request names one (it was 42: equal prompts gave
+    // equal samples to every client).
+    let mut s = SamplingParams { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.0, seed: crate::sampler::random_seed(), ..Default::default() };
+    let tokenizer = model.tokenizer();
+    sampling_settings_for(&j, &mut s, model.vocab_size(), &|t: &str| tokenizer.encode(t))?;
+    let lookup = j.get("lookup").map(|v| v.as_bool().ok_or("lookup must be true or false")).transpose()?.unwrap_or(true);
     let config = GenerateConfig {
         max_tokens,
-        temperature,
-        top_k: top_k_val,
-        top_p: top_p_val,
-        seed,
-        stop_token,
-        lookup: json_get_bool(body, "lookup").unwrap_or(true),
+        temperature: s.temperature,
+        top_k: s.top_k.max(0) as usize,
+        top_p: s.top_p,
+        seed: s.seed,
+        stop_token: if chat { model.chat_stop_token() } else { None },
+        lookup,
+        stops: stop_strings(&j)?,
+        sampling: Some(s),
     };
+    let speculative = match int(&j, "n_draft")? {
+        None => None,
+        Some(n) => Some((usize::try_from(n).ok().filter(|&n| n <= 16).ok_or("n_draft must be 0 to 16")?,
+            int(&j, "draft_layers")?.map(|l| usize::try_from(l).map_err(|_| "draft_layers must be positive".to_string())).transpose()?)),
+    };
+    Ok(Settings {
+        prompt,
+        config,
+        include_usage: j.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Json::as_bool).unwrap_or(false),
+        model_name: j.get("model").and_then(Json::as_str).unwrap_or("iara-0.1").chars().take(128).collect(),
+        speculative,
+    })
+}
 
+fn error_response(status: u16, reason: &'static str, message: &str) -> HttpResponse {
+    let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
+    HttpResponse::json(status, reason, &format!(r#"{{"error":{{"message":"{}","type":"{kind}"}}}}"#, json_escape(message)))
+}
+
+fn usage_json(prompt: usize, completion: usize, cached: usize) -> String {
+    format!(r#"{{"prompt_tokens":{prompt},"completion_tokens":{completion},"total_tokens":{},"prompt_tokens_details":{{"cached_tokens":{cached}}}}}"#, prompt + completion)
+}
+
+// ── Streaming handlers ─────────────────────────────────────────────────────
+
+/// Handle POST /v1/completions or /v1/chat/completions with stream=true (SSE).
+fn handle_stream(set: Settings, chat: bool, model: &mut ModelServer, stream: &mut TcpStream) -> std::io::Result<()> {
     write_sse_headers(stream)?;
-
-    let model_name_escaped = json_escape(&model_name);
+    let name = json_escape(&set.model_name);
+    let (id, object) = if chat { ("chatcmpl-iara-001", "chat.completion.chunk") } else { ("cmpl-iara-001", "text_completion") };
+    let chunk = |text: Option<&str>, finish: Option<&str>| {
+        let fin = finish.map_or("null".to_string(), |f| format!("\"{f}\""));
+        if chat {
+            let delta = text.map_or("{}".to_string(), |t| format!(r#"{{"content":"{}"}}"#, json_escape(t)));
+            format!(r#"{{"id":"{id}","object":"{object}","created":0,"model":"{name}","choices":[{{"index":0,"delta":{delta},"finish_reason":{fin}}}]}}"#)
+        } else {
+            format!(r#"{{"id":"{id}","object":"{object}","created":0,"model":"{name}","choices":[{{"text":"{}","index":0,"logprobs":null,"finish_reason":{fin}}}]}}"#, json_escape(text.unwrap_or("")))
+        }
+    };
     let mut tcp = stream.try_clone()?;
-
-    model.complete_streaming(&prompt, &config, |piece| {
-        let escaped = json_escape(piece);
-        let event = format!(
-            r#"{{"id":"chatcmpl-iara-001","object":"chat.completion.chunk","created":0,"model":"{model}","choices":[{{"index":0,"delta":{{"content":"{content}"}},"finish_reason":null}}]}}"#,
-            model = model_name_escaped,
-            content = escaped,
-        );
-        write_sse_event(&mut tcp, &event).is_ok()
-    });
-
+    let result = model.complete_streaming(&set.prompt, &set.config, |piece| write_sse_event(&mut tcp, &chunk(Some(piece), None)).is_ok());
+    let finish = if result.stopped { "stop" } else { "length" };
+    write_sse_event(stream, &chunk(None, Some(finish)))?;
+    if set.include_usage {
+        let u = usage_json(result.prompt_tokens, result.completion_tokens, result.cached_tokens);
+        write_sse_event(stream, &format!(r#"{{"id":"{id}","object":"{object}","created":0,"model":"{name}","choices":[],"usage":{u}}}"#))?;
+    }
     write_sse_event(stream, "[DONE]")?;
     Ok(())
 }
@@ -649,172 +661,56 @@ fn handle_health() -> HttpResponse {
     HttpResponse::json(200, "OK", r#"{"status":"ok","version":"0.1.0"}"#)
 }
 
-/// Handle POST /v1/completions (OpenAI-compatible).
-///
-/// Expected body:
-/// ```json
-/// {
-///   "model": "iara-0.1",
-///   "prompt": "Hello, world!",
-///   "max_tokens": 128,
-///   "temperature": 0.7,
-///   "top_p": 0.9,
-///   "seed": 42
-/// }
-/// ```
-fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
-    let prompt = json_get_string(body, "prompt").unwrap_or_default();
-    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens")
-        .unwrap_or(MAX_TOKENS_DEFAULT)
-        .min(MAX_TOKENS_HARD_LIMIT);
-    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
-    let seed = json_get_u64(body, "seed").unwrap_or(42);
-    let n_draft = json_get_usize(body, "n_draft");
-
-    let model = match model {
-        Some(m) => m,
-        None => {
-            return HttpResponse::json(
-                503,
-                "Service Unavailable",
-                r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
-            );
-        }
-    };
-
-    let config = GenerateConfig {
-        max_tokens,
-        temperature,
-        top_k: top_k_val,
-        top_p: top_p_val,
-        seed,
-        stop_token: None,
-        lookup: json_get_bool(body, "lookup").unwrap_or(true),
-    };
-
-    if let Some(nd) = n_draft {
-        let draft_layers = json_get_usize(body, "draft_layers");
-        let result = model.complete_speculative(&prompt, &config, nd, draft_layers);
-        let text_escaped = json_escape(&result.text);
-        let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
-        let total = result.prompt_tokens + result.completion_tokens;
-        let accept_rate = if result.total_drafted > 0 {
-            result.total_accepted as f64 / result.total_drafted as f64
-        } else { 0.0 };
-
-        let response = format!(
-            concat!(
-                r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
-                r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
-                r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}},"#,
-                r#""speculative":{{"drafted":{drafted},"accepted":{accepted},"accept_rate":{rate:.2}}}}}"#,
-            ),
-            model = json_escape(&model_name),
-            text = text_escaped,
-            finish = finish,
-            pt = result.prompt_tokens,
-            ct = result.completion_tokens,
-            tt = total,
-            drafted = result.total_drafted,
-            accepted = result.total_accepted,
-            rate = accept_rate,
-        );
-        HttpResponse::json(200, "OK", &response)
-    } else {
-        let result = model.complete(&prompt, &config);
-        let text_escaped = json_escape(&result.text);
-        let finish = if result.completion_tokens >= max_tokens { "length" } else { "stop" };
-        let total = result.prompt_tokens + result.completion_tokens;
-
-        let response = format!(
-            concat!(
-                r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
-                r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
-                r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
-            ),
-            model = json_escape(&model_name),
-            text = text_escaped,
-            finish = finish,
-            pt = result.prompt_tokens,
-            ct = result.completion_tokens,
-            tt = total,
-        );
-        HttpResponse::json(200, "OK", &response)
-    }
+fn no_model() -> HttpResponse {
+    HttpResponse::json(503, "Service Unavailable", r#"{"error":{"message":"no model loaded","type":"server_error"}}"#)
 }
 
-/// Handle POST /v1/chat/completions (OpenAI-compatible).
-///
-/// Expected body:
-/// ```json
-/// {
-///   "model": "iara-0.1",
-///   "messages": [
-///     {"role": "user", "content": "Hello!"}
-///   ],
-///   "max_tokens": 128,
-///   "temperature": 0.7
-/// }
-/// ```
-fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
-    let model_name = json_get_string(body, "model").unwrap_or_else(|| "iara-0.1".to_string());
-    let max_tokens = json_get_usize(body, "max_tokens")
-        .unwrap_or(MAX_TOKENS_DEFAULT)
-        .min(MAX_TOKENS_HARD_LIMIT);
-    let temperature = json_get_f32(body, "temperature").unwrap_or(0.7);
-    let top_p_val = json_get_f32(body, "top_p").unwrap_or(0.9);
-    let top_k_val = json_get_usize(body, "top_k").unwrap_or(40);
-    let seed = json_get_u64(body, "seed").unwrap_or(42);
-
-    let model = match model {
-        Some(m) => m,
-        None => {
-            return HttpResponse::json(
-                503,
-                "Service Unavailable",
-                r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
-            );
-        }
+/// Handle POST /v1/completions (OpenAI-compatible), not streamed.
+fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
+    let Some(model) = model else { return no_model() };
+    let set = match settings(body, model, false) {
+        Ok(s) => s,
+        Err(e) => return error_response(400, "Bad Request", &e),
     };
-
-    // Use the same ChatTemplate dispatch as the streaming path.
-    let messages = parse_messages(body);
-    let template = ChatTemplate::for_model(model, body);
-    let prompt = template.apply(&messages);
-
-    let stop_token = model.chat_stop_token();
-
-    let config = GenerateConfig {
-        max_tokens,
-        temperature,
-        top_k: top_k_val,
-        top_p: top_p_val,
-        seed,
-        stop_token,
-        lookup: json_get_bool(body, "lookup").unwrap_or(true),
-    };
-
-    let result = model.complete(&prompt, &config);
-    let content_escaped = json_escape(&result.text);
-    let stopped = stop_token.is_some() && result.completion_tokens < max_tokens;
-    let finish = if stopped { "stop" } else { "length" };
-    let total = result.prompt_tokens + result.completion_tokens;
-
+    let name = json_escape(&set.model_name);
+    if let Some((nd, draft_layers)) = set.speculative {
+        let result = model.complete_speculative(&set.prompt, &set.config, nd, draft_layers);
+        let finish = if result.stopped { "stop" } else { "length" };
+        let accept_rate = if result.total_drafted > 0 { result.total_accepted as f64 / result.total_drafted as f64 } else { 0.0 };
+        let response = format!(
+            concat!(
+                r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{model}","#,
+                r#""choices":[{{"text":"{text}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"#,
+                r#""usage":{usage},"#,
+                r#""speculative":{{"drafted":{drafted},"accepted":{accepted},"accept_rate":{rate:.2}}}}}"#,
+            ),
+            model = name, text = json_escape(&result.text), finish = finish,
+            usage = usage_json(result.prompt_tokens, result.completion_tokens, 0),
+            drafted = result.total_drafted, accepted = result.total_accepted, rate = accept_rate,
+        );
+        return HttpResponse::json(200, "OK", &response);
+    }
+    let result = model.complete(&set.prompt, &set.config);
+    let finish = if result.stopped { "stop" } else { "length" };
     let response = format!(
-        concat!(
-            r#"{{"id":"chatcmpl-iara-001","object":"chat.completion","created":0,"model":"{model}","#,
-            r#""choices":[{{"index":0,"message":{{"role":"assistant","content":"{content}"}},"finish_reason":"{finish}"}}],"#,
-            r#""usage":{{"prompt_tokens":{pt},"completion_tokens":{ct},"total_tokens":{tt}}}}}"#,
-        ),
-        model = json_escape(&model_name),
-        content = content_escaped,
-        finish = finish,
-        pt = result.prompt_tokens,
-        ct = result.completion_tokens,
-        tt = total,
+        r#"{{"id":"cmpl-iara-001","object":"text_completion","created":0,"model":"{name}","choices":[{{"text":"{}","index":0,"logprobs":null,"finish_reason":"{finish}"}}],"usage":{}}}"#,
+        json_escape(&result.text), usage_json(result.prompt_tokens, result.completion_tokens, result.cached_tokens),
+    );
+    HttpResponse::json(200, "OK", &response)
+}
+
+/// Handle POST /v1/chat/completions (OpenAI-compatible), not streamed.
+fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
+    let Some(model) = model else { return no_model() };
+    let set = match settings(body, model, true) {
+        Ok(s) => s,
+        Err(e) => return error_response(400, "Bad Request", &e),
+    };
+    let result = model.complete(&set.prompt, &set.config);
+    let finish = if result.stopped { "stop" } else { "length" };
+    let response = format!(
+        r#"{{"id":"chatcmpl-iara-001","object":"chat.completion","created":0,"model":"{}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"{finish}"}}],"usage":{}}}"#,
+        json_escape(&set.model_name), json_escape(&result.text), usage_json(result.prompt_tokens, result.completion_tokens, result.cached_tokens),
     );
     HttpResponse::json(200, "OK", &response)
 }
@@ -876,6 +772,12 @@ pub struct ServerConfig {
     pub host: String,
     /// Port to listen on.
     pub port: u16,
+    /// Key clients must send as `Authorization: Bearer`, if any.
+    pub api_key: Option<String>,
+    /// The one web origin whose pages may call the server (none by default).
+    pub allow_origin: Option<String>,
+    /// Limits on requests.
+    pub limits: crate::brasa_server::Limits,
 }
 
 impl Default for ServerConfig {
@@ -883,75 +785,78 @@ impl Default for ServerConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 8080,
+            api_key: None,
+            allow_origin: None,
+            limits: Default::default(),
         }
     }
 }
 
-/// Handle a single client connection.
-fn handle_client(mut stream: TcpStream, model: Option<&mut ModelServer>) {
-    let peer = stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+/// Who may ask: the key when one is set; on a loopback address without a key,
+/// only requests addressed to localhost (DNS rebinding); pages of other web
+/// origins never. `Err((status, message))`.
+fn check_client(req: &crate::brasa_server::Request, config: &ServerConfig, loopback: bool) -> Result<(), (u16, &'static str)> {
+    if let Some(key) = &config.api_key {
+        let got = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        if !crate::brasa_server::same_key(got.as_bytes(), key.as_bytes()) {
+            return Err((401, "a valid API key is required"));
+        }
+    } else if loopback && !req.header("host").is_some_and(crate::brasa_server::local_host) {
+        return Err((403, "this server answers requests for localhost only"));
+    }
+    if let Some(origin) = req.header("origin") {
+        if config.allow_origin.as_deref() != Some(origin) {
+            return Err((403, "requests from this web origin are not accepted"));
+        }
+    }
+    Ok(())
+}
 
-    match parse_request(&mut stream) {
-        Some(req) => {
-            eprintln!("[iara-serve] {} {} {} (from {})",
-                      format!("{:?}", req.method), req.path, req.version, peer);
-
-            let body_str = String::from_utf8_lossy(&req.body).to_string();
-            let wants_stream = json_get_bool(&body_str, "stream").unwrap_or(false);
-
-            if wants_stream && req.method == Method::Post {
-                match (req.path.as_str(), model) {
-                    ("/v1/completions", Some(m)) => {
-                        if let Err(e) = handle_completions_stream(&body_str, m, &mut stream) {
-                            eprintln!("[iara-serve] stream error: {e}");
-                        }
-                    }
-                    ("/v1/chat/completions", Some(m)) => {
-                        if let Err(e) = handle_chat_completions_stream(&body_str, m, &mut stream) {
-                            eprintln!("[iara-serve] stream error: {e}");
-                        }
-                    }
-                    (_, None) => {
-                        let resp = HttpResponse::json(
-                            503,
-                            "Service Unavailable",
-                            r#"{"error":{"message":"no model loaded","type":"server_error"}}"#,
-                        );
-                        let _ = stream.write_all(&resp.to_bytes());
-                    }
-                    _ => {
-                        let resp = HttpResponse::json(
-                            404,
-                            "Not Found",
-                            r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#,
-                        );
-                        let _ = stream.write_all(&resp.to_bytes());
-                    }
-                }
-            } else {
-                let resp = route(&req, model);
-                if let Err(e) = stream.write_all(&resp.to_bytes()) {
-                    eprintln!("[iara-serve] write error: {e}");
+/// Handle a single request that was read and checked.
+fn handle_client(mut stream: TcpStream, req: HttpRequest, model: Option<&mut ModelServer>) {
+    eprintln!("[iara-serve] {:?} {}", req.method, req.path);
+    let body_str = String::from_utf8_lossy(&req.body).to_string();
+    let chat = req.path == "/v1/chat/completions";
+    let wants_stream = req.method == Method::Post && (chat || req.path == "/v1/completions")
+        && crate::json::Json::parse(&body_str).ok().and_then(|j| j.get("stream").and_then(crate::json::Json::as_bool)).unwrap_or(false);
+    if wants_stream {
+        let Some(m) = model else {
+            let _ = stream.write_all(&no_model().to_bytes());
+            return;
+        };
+        match settings(&body_str, m, chat) {
+            Err(e) => { let _ = stream.write_all(&error_response(400, "Bad Request", &e).to_bytes()); }
+            Ok(set) => {
+                if let Err(e) = handle_stream(set, chat, m, &mut stream) {
+                    eprintln!("[iara-serve] stream error: {e}");
                 }
             }
         }
-        None => {
-            eprintln!("[iara-serve] malformed request from {peer}");
-        }
+        return;
+    }
+    let resp = route(&req, model);
+    if let Err(e) = stream.write_all(&resp.to_bytes()) {
+        eprintln!("[iara-serve] write error: {e}");
     }
 }
 
+/// Connections being read at once; more are refused.
+const MAX_READERS: usize = 64;
+
 /// Start the HTTP server. Blocks the calling thread.
 ///
-/// Accepts connections sequentially (one at a time). For production use,
-/// spawn threads or use an async runtime.
+/// Requests are read on their own threads (a slow client delays nobody) and
+/// answered one at a time by the calling thread, which owns the model.
 pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std::io::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let listener = TcpListener::bind((config.host.as_str(), config.port))?;
     let addr = listener.local_addr()?;
     eprintln!("[iara-serve] listening on {addr}");
+    let loopback = addr.ip().is_loopback();
+    if !loopback && config.api_key.is_none() {
+        eprintln!("[iara-serve] warning: no API key and an address other machines can reach");
+    }
 
     if model.is_some() {
         eprintln!("[iara-serve] model loaded, ready for inference");
@@ -959,19 +864,72 @@ pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std:
         eprintln!("[iara-serve] no model loaded, /v1/ endpoints will return 503");
     }
 
-    // CR-8: Reborrow directly — no raw pointer needed for single-threaded loop.
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                handle_client(s, model.as_deref_mut());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(TcpStream, HttpRequest)>(64);
+    let readers = Arc::new(AtomicUsize::new(0));
+    let (limits, key, origin) = (config.limits.clone(), config.api_key.clone(), config.allow_origin.clone());
+    std::thread::spawn(move || {
+        let check = ServerConfig { host: String::new(), port: 0, api_key: key, allow_origin: origin, limits: limits.clone() };
+        let check = Arc::new(check);
+        for conn in listener.incoming() {
+            let Ok(mut tcp) = conn else { continue };
+            if readers.fetch_add(1, Ordering::SeqCst) >= MAX_READERS {
+                readers.fetch_sub(1, Ordering::SeqCst);
+                let _ = tcp.write_all(&error_response(503, "Service Unavailable", "too many connections").to_bytes());
+                continue;
             }
-            Err(e) => {
-                eprintln!("[iara-serve] accept error: {e}");
+            let (tx, readers, check) = (tx.clone(), readers.clone(), check.clone());
+            std::thread::spawn(move || {
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+                let deadline = std::time::Instant::now() + check.limits.read_time;
+                let outcome = crate::brasa_server::read_request(&mut tcp, &check.limits, deadline)
+                    .and_then(|r| check_client(&r, &check, loopback).map(|_| r));
+                readers.fetch_sub(1, Ordering::SeqCst);
+                match outcome {
+                    Err((code, m)) => {
+                        let reason = match code { 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 408 => "Request Timeout",
+                            413 => "Payload Too Large", 431 => "Request Header Fields Too Large", _ => "Not Implemented" };
+                        let _ = tcp.write_all(&error_response(code, reason, m).to_bytes());
+                    }
+                    Ok(r) => {
+                        let req = HttpRequest {
+                            method: Method::parse(&r.method), path: r.path, version: "HTTP/1.1".into(),
+                            headers: r.headers.into_iter().collect(), body: r.body,
+                        };
+                        if let Err(std::sync::mpsc::TrySendError::Full((mut tcp, _))) = tx.try_send((tcp, req)) {
+                            let _ = tcp.write_all(&error_response(429, "Too Many Requests", "busy: too many requests are waiting").to_bytes());
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    for (tcp, req) in rx {
+        let failed = answer_guarded(tcp, |tcp| handle_client(tcp, req, model.as_deref_mut()));
+        if failed {
+            if let Some(m) = model.as_deref_mut() {
+                m.forget_after_failure();
             }
         }
     }
-
     Ok(())
+}
+
+/// Run one request; a panic in it (an engine `assert!`, a HIP error) is caught
+/// and the client gets a 500 instead of the whole server ending. A streamed
+/// answer that already began ends without `[DONE]` and with that error after it.
+/// Returns whether the request panicked.
+fn answer_guarded(tcp: TcpStream, f: impl FnOnce(TcpStream)) -> bool {
+    let reply = tcp.try_clone().ok();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tcp))).is_ok() {
+        return false;
+    }
+    eprintln!("[iara-serve] request failed inside the model; answered 500, the server goes on");
+    if let Some(mut s) = reply {
+        let _ = s.write_all(&error_response(500, "Internal Server Error", "the model failed on this request").to_bytes());
+    }
+    true
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -985,6 +943,28 @@ mod tests {
     fn listens_on_this_machine_by_default() {
         let c = ServerConfig::default();
         assert!(c.host.parse::<std::net::IpAddr>().unwrap().is_loopback());
+    }
+
+    /// A panic while answering (before: it unwound out of `serve` and ended the
+    /// process, so every client got nothing) gives that client a 500, and the
+    /// next request is still answered.
+    #[test]
+    fn a_panic_in_a_request_answers_500_and_the_server_goes_on() {
+        use std::io::Read;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        for (boom, want) in [(true, "HTTP/1.1 500"), (false, "HTTP/1.1 200")] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (server_side, _) = listener.accept().unwrap();
+            let failed = answer_guarded(server_side, |mut tcp| {
+                assert!(!boom, "context of 2048 tokens is full");
+                let _ = tcp.write_all(&handle_health().to_bytes());
+            });
+            assert_eq!(failed, boom);
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            assert!(got.starts_with(want), "{got}");
+        }
     }
 
     #[test]
@@ -1227,12 +1207,18 @@ mod tests {
     #[test]
     fn parse_messages_basic() {
         let body = r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}"#;
-        let msgs = parse_messages(body);
+        let msgs = chat_messages(&crate::json::Json::parse(body).unwrap()).unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].0, "user");
         assert_eq!(msgs[0].1, "hi");
         assert_eq!(msgs[1].0, "assistant");
         assert_eq!(msgs[1].1, "yo");
+        // Escapes are decoded (the old reader kept \u00e9 as text).
+        let m = chat_messages(&crate::json::Json::parse(r#"{"messages":[{"role":"user","content":"caf\u00e9"}]}"#).unwrap()).unwrap();
+        assert_eq!(m[0].1, "café");
+        for bad in [r#"{"messages":[]}"#, r#"{"messages":[{"role":"tool","content":"x"}]}"#, r#"{"messages":[{"role":"user","content":3}]}"#] {
+            assert!(chat_messages(&crate::json::Json::parse(bad).unwrap()).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1263,5 +1249,28 @@ mod tests {
         let objs = json_split_array_objects(arr);
         assert_eq!(objs.len(), 2);
         assert_eq!(json_get_string(&objs[0], "a").unwrap(), "say \"hello\" {world}");
+    }
+
+    fn checked(headers: &[(&str, &str)]) -> crate::brasa_server::Request {
+        crate::brasa_server::Request {
+            method: "POST".into(),
+            path: "/v1/completions".into(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Without a key only requests for localhost on a loopback address; with a key,
+    /// only the key; web pages of other origins never.
+    #[test]
+    fn who_may_ask() {
+        let open = ServerConfig::default();
+        assert!(check_client(&checked(&[("host", "127.0.0.1:8080")]), &open, true).is_ok());
+        assert_eq!(check_client(&checked(&[("host", "evil.example:8080")]), &open, true).unwrap_err().0, 403);
+        assert_eq!(check_client(&checked(&[("host", "localhost"), ("origin", "http://evil.example")]), &open, true).unwrap_err().0, 403);
+        let locked = ServerConfig { api_key: Some("0123456789abcdef".into()), ..Default::default() };
+        assert_eq!(check_client(&checked(&[("host", "localhost")]), &locked, false).unwrap_err().0, 401);
+        assert_eq!(check_client(&checked(&[("authorization", "Bearer 0123456789abcdeX")]), &locked, false).unwrap_err().0, 401);
+        assert!(check_client(&checked(&[("authorization", "Bearer 0123456789abcdef")]), &locked, false).is_ok());
     }
 }

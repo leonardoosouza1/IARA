@@ -15,10 +15,16 @@ use std::ptr;
 /// # Safety
 /// Caller must free the pointer with [`hip_free`] when done.
 pub unsafe fn hip_malloc<T>(n: usize) -> Result<*mut T> {
+    // Contract: the byte count does not wrap (a wrapped count would allocate
+    // a small buffer that kernels then overrun).
+    let bytes = n.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| crate::error::HipError::Hip {
+        code: -1,
+        msg: format!("hip_malloc: {n} elements of {} bytes overflow", std::mem::size_of::<T>()),
+    })?;
     crate::device::ensure_wait_mode()?;
     unsafe {
         let mut ptr: *mut c_void = ptr::null_mut();
-        hip_check(ffi::hipMalloc(&mut ptr, n * std::mem::size_of::<T>()))?;
+        hip_check(ffi::hipMalloc(&mut ptr, bytes))?;
         Ok(ptr as *mut T)
     }
 }
@@ -38,6 +44,7 @@ pub unsafe fn hip_free<T>(ptr: *mut T) -> Result<()> {
 /// # Safety
 /// `dst` must point to a device allocation with room for at least `src.len()` elements.
 pub unsafe fn hip_h2d<T>(dst: *mut T, src: &[T]) -> Result<()> {
+    iara_contract::contract_nonnull!(src.len(); dst);
     unsafe {
         hip_check(ffi::hipMemcpy(
             dst as *mut c_void,
@@ -53,6 +60,7 @@ pub unsafe fn hip_h2d<T>(dst: *mut T, src: &[T]) -> Result<()> {
 /// # Safety
 /// `src` must point to at least `dst.len()` valid device elements.
 pub unsafe fn hip_d2h<T>(dst: &mut [T], src: *const T) -> Result<()> {
+    iara_contract::contract_nonnull!(dst.len(); src);
     unsafe {
         hip_check(ffi::hipMemcpy(
             dst.as_mut_ptr() as *mut c_void,
@@ -68,6 +76,7 @@ pub unsafe fn hip_d2h<T>(dst: &mut [T], src: *const T) -> Result<()> {
 /// # Safety
 /// Both pointers must be valid device allocations of at least `n` elements.
 pub unsafe fn hip_d2d<T>(dst: *mut T, src: *const T, n: usize) -> Result<()> {
+    iara_contract::contract_nonnull!(n; dst, src);
     unsafe {
         hip_check(ffi::hipMemcpy(
             dst as *mut c_void,
@@ -90,6 +99,7 @@ pub unsafe fn hip_h2d_async<T>(
     src: &[T],
     stream: ffi::hipStream_t,
 ) -> Result<()> {
+    iara_contract::contract_nonnull!(src.len(); dst);
     unsafe {
         hip_check(ffi::hipMemcpyAsync(
             dst as *mut c_void,
@@ -111,6 +121,7 @@ pub unsafe fn hip_d2h_async<T>(
     src: *const T,
     stream: ffi::hipStream_t,
 ) -> Result<()> {
+    iara_contract::contract_nonnull!(dst.len(); src);
     unsafe {
         hip_check(ffi::hipMemcpyAsync(
             dst.as_mut_ptr() as *mut c_void,
@@ -263,5 +274,18 @@ impl<T> Drop for PinnedBuffer<T> {
                 ffi::hipHostFree(self.ptr as *mut c_void);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Contract: an element count whose byte size wraps is an error, not a
+    /// small allocation (checked before any HIP call).
+    #[test]
+    fn malloc_byte_count_does_not_wrap() {
+        let r = unsafe { hip_malloc::<f32>(usize::MAX / 2) };
+        assert!(r.is_err());
     }
 }

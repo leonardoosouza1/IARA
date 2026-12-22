@@ -285,3 +285,204 @@ BD_KERNEL void bd_keep_sum(const float* __restrict__ x, const float* __restrict_
         sum[c] = v;
     }
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// Faster variants of the step (cache.rs chooses them; the kernels above stay the
+// reference the tests compare against).
+// ════════════════════════════════════════════════════════════════════════════
+
+// ---- 16-bit weight copies: out[i] = fp16(in[i]), rounded to nearest even ----
+// Run once per text (`start`), never per byte.
+BD_KERNEL void bd_to_half(const float* __restrict__ in, _Float16* __restrict__ out, int n) {
+    GS_LOOP(i, n) out[i] = (_Float16)in[i];
+}
+
+// ---- y[b] (add ? += : =) W x[b] with W in fp16 [M, K], K a multiple of 8 ----
+// Same structure as bd_gemv: one wave per output row, the slots share every read
+// of W. A lane reads 8 weights (16 bytes) per access; x stays F32 and every sum
+// is F32, in the same lane order for every row. Half the weight traffic of the
+// F32 product, which is what a step of generation is bound by.
+typedef _Float16 __attribute__((ext_vector_type(8))) BdHalf8;
+
+template <int U, int NB>
+BD_INLINE void bd_hrow_part(const _Float16* __restrict__ w, const float* __restrict__ x, int K, int& k, float (&p)[NB]) {
+    for (; k + (U - 1) * WAVE * 8 < K; k += U * WAVE * 8) {
+        BdHalf8 a[U];
+#pragma unroll
+        for (int j = 0; j < U; j++) a[j] = *reinterpret_cast<const BdHalf8*>(w + k + j * WAVE * 8);
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            const float* xb = x + (size_t)b * K + k;
+#pragma unroll
+            for (int j = 0; j < U; j++) {
+                const float4 v0 = load_float4(xb + j * WAVE * 8), v1 = load_float4(xb + j * WAVE * 8 + 4);
+                p[b] += ((float)a[j][0] * v0.x + (float)a[j][1] * v0.y) + ((float)a[j][2] * v0.z + (float)a[j][3] * v0.w)
+                      + (((float)a[j][4] * v1.x + (float)a[j][5] * v1.y) + ((float)a[j][6] * v1.z + (float)a[j][7] * v1.w));
+            }
+        }
+    }
+}
+
+template <int NB>
+BD_INLINE void bd_hrow(const _Float16* __restrict__ w, const float* __restrict__ x, int K, float (&p)[NB]) {
+    int k = (threadIdx.x & (WAVE - 1)) * 8;
+#pragma unroll
+    for (int b = 0; b < NB; b++) p[b] = 0.f;
+    bd_hrow_part<4>(w, x, K, k, p);
+    bd_hrow_part<2>(w, x, K, k, p);
+    bd_hrow_part<1>(w, x, K, k, p);
+#pragma unroll
+    for (int b = 0; b < NB; b++) p[b] = wave_sum_f32(p[b]);
+}
+
+template <int NB, bool GLU>
+BD_INLINE void bd_hgemv(const int* __restrict__ ctl, int level, const float* __restrict__ x, const _Float16* __restrict__ W,
+                        float* __restrict__ y, int M, int K, int add) {
+    const int wpb = blockDim.x / WAVE;
+    for (int m = blockIdx.x * wpb + threadIdx.x / WAVE; m < M; m += gridDim.x * wpb) {
+        float r[NB], u[NB];
+        bd_hrow(W + (size_t)m * K, x, K, r);
+        if (GLU) bd_hrow(W + (size_t)(m + M) * K, x, K, u);
+        if ((threadIdx.x & (WAVE - 1)) != 0) continue;
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            if (!bd_slot(ctl, b)[BD_ON + level]) continue;
+            const float v = GLU ? r[b] / (1.f + __expf(-r[b])) * u[b] : r[b];
+            float* o = y + (size_t)b * M + m;
+            *o = add ? *o + v : v;
+        }
+    }
+}
+#define BD_HGEMV(NB)                                                                                             \
+BD_KERNEL void bd_hgemv_##NB(const int* __restrict__ ctl, int level, const float* __restrict__ x,                \
+        const _Float16* __restrict__ W, float* __restrict__ y, int M, int K, int add) {                          \
+    bd_hgemv<NB, false>(ctl, level, x, W, y, M, K, add);                                                         \
+}                                                                                                                \
+BD_KERNEL void bd_hglu_##NB(const int* __restrict__ ctl, int level, const float* __restrict__ x,                 \
+        const _Float16* __restrict__ W, float* __restrict__ y, int M, int K, int add) {                          \
+    bd_hgemv<NB, true>(ctl, level, x, W, y, M, K, add);                                                          \
+}
+BD_HGEMV(1)
+BD_HGEMV(4)
+BD_HGEMV(8)
+
+// ---- Attention of the new row, split over the cached rows ----
+// bd_attn gives one workgroup to every (slot, head): 16 workgroups for one text
+// of a 16-head model, too few to pull the keys and values at the card's speed.
+// Here workgroup (slot, head, chunk) takes BD_PART consecutive rows from the
+// first one the new row attends to, and leaves the softmax pieces of its rows:
+//   P[(slot, head, chunk)] = [ o (DH) | m | l | pad ],  m = largest score,
+//   l = sum_j exp(s_j - m),  o = sum_j exp(s_j - m) v_j.
+// bd_attn_join merges the chunks in order. Same arithmetic as bd_attn up to the
+// order of the sums. Workgroups of BD_PART threads, no dynamic LDS.
+#define BD_PART 64
+#define BD_PSTRIDE(DH) ((DH) + 4)
+struct BdPartLds { float q[64], k[64], sh[32], p[BD_PART]; float4 part[BD_PART]; };
+
+template <int DH>
+BD_INLINE void bd_attn_part_head(const int* __restrict__ s, int level, int b, int h, int chunk, int C,
+                                 const float* __restrict__ X, float* __restrict__ Kc, float* __restrict__ Vc,
+                                 float* __restrict__ P, const float* __restrict__ cs, const float* __restrict__ sn,
+                                 int H, int KV, int R, float scale, BdPartLds& m) {
+    const int half = DH / 2, n4 = DH / 4, tid = threadIdx.x;
+    const int t = s[BD_ROW + level], first = level == 0 ? s[BD_FIRST] : 0;
+    const int j0 = first + chunk * BD_PART;
+    if (j0 > t) return;  // the same for the whole workgroup
+    const int j1 = min(j0 + BD_PART, t + 1);
+    const int per = H / KV, hk = h / per;
+    const float* row = X + (size_t)b * (H + 2 * KV) * DH;
+    const float *xq = row + h * DH, *xk = row + (H + hk) * DH, *xv = row + (H + KV + hk) * DH;
+    const size_t head = (size_t)(b * KV + hk) * R * DH;
+    float *K = Kc + head, *V = Vc + head;
+    if (tid < half) {
+        const float co = cs[(size_t)t * half + tid], si = sn[(size_t)t * half + tid];
+        m.q[tid]        = (xq[tid] * co - xq[tid + half] * si) * scale;
+        m.q[tid + half] = (xq[tid + half] * co + xq[tid] * si) * scale;
+        const float k0 = xk[tid] * co - xk[tid + half] * si, k1 = xk[tid + half] * co + xk[tid] * si;
+        m.k[tid] = k0;
+        m.k[tid + half] = k1;
+        // The new row is stored once: by the first head of its group, in the chunk
+        // that holds it. No workgroup reads row t from the table in this step.
+        if (h % per == 0 && t < j1) {
+            K[(size_t)t * DH + tid] = k0;
+            K[(size_t)t * DH + tid + half] = k1;
+            V[(size_t)t * DH + tid] = xv[tid];
+            V[(size_t)t * DH + tid + half] = xv[tid + half];
+        }
+    }
+    __syncthreads();
+    const int j = j0 + tid;
+    float d = -INFINITY;
+    if (j < j1) {
+        const float* kr = j == t ? m.k : K + (size_t)j * DH;
+        float4 r[n4];
+#pragma unroll
+        for (int c = 0; c < n4; c++) r[c] = load_float4(kr + c * 4);
+        d = 0.f;
+#pragma unroll
+        for (int c = 0; c < n4; c++) d += bd_dot4(load_float4(m.q + c * 4), r[c]);
+    }
+    const float top = block_max_f32(d, m.sh);
+    const float e = j < j1 ? __expf(d - top) : 0.f;
+    m.p[tid] = e;
+    const float l = block_sum_f32(e, m.sh);  // its barriers also publish m.p
+    const int c4 = tid % n4, lines = BD_PART / n4;
+    float4 o = {0.f, 0.f, 0.f, 0.f};
+    for (int i = tid / n4; j0 + i < j1; i += lines) {
+        const int jj = j0 + i;
+        o = bd_axpy4(o, m.p[i], load_float4(jj == t ? xv + c4 * 4 : V + (size_t)jj * DH + c4 * 4));
+    }
+    m.part[tid] = o;
+    __syncthreads();
+    float* out = P + ((size_t)(b * H + h) * C + chunk) * BD_PSTRIDE(DH);
+    if (tid < n4) {
+        float4 r = {0.f, 0.f, 0.f, 0.f};
+        for (int i = 0; i < lines; i++) r = bd_add4(r, m.part[i * n4 + tid]);
+        store_float4(out + tid * 4, r);
+    }
+    if (tid == 0) { out[DH] = top; out[DH + 1] = l; }
+}
+
+// Grid NB * H * C workgroups of BD_PART threads, C = ceil(R / BD_PART): fixed for a
+// level, so a recorded step replays it at every length.
+extern "C" __global__ __launch_bounds__(BD_PART)
+void bd_attn_part(const int* __restrict__ ctl, int level, const float* __restrict__ X, float* __restrict__ Kc,
+                  float* __restrict__ Vc, float* __restrict__ P, const float* __restrict__ cs, const float* __restrict__ sn,
+                  int NB, int H, int KV, int DH, int R, int C, float scale) {
+    __shared__ BdPartLds m;
+    const int chunk = blockIdx.x % C, bh = blockIdx.x / C;
+    const int b = bh / H, h = bh % H;
+    if (b >= NB) return;
+    const int* s = bd_slot(ctl, b);
+    if (!s[BD_ON + level]) return;
+    switch (DH) {
+        case 8:  bd_attn_part_head<8>(s, level, b, h, chunk, C, X, Kc, Vc, P, cs, sn, H, KV, R, scale, m); break;
+        case 16: bd_attn_part_head<16>(s, level, b, h, chunk, C, X, Kc, Vc, P, cs, sn, H, KV, R, scale, m); break;
+        case 32: bd_attn_part_head<32>(s, level, b, h, chunk, C, X, Kc, Vc, P, cs, sn, H, KV, R, scale, m); break;
+        case 64: bd_attn_part_head<64>(s, level, b, h, chunk, C, X, Kc, Vc, P, cs, sn, H, KV, R, scale, m); break;
+    }
+}
+
+// O[b, h, c] = sum_k exp(m_k - M) o_k[c] / sum_k exp(m_k - M) l_k over the chunks
+// k = 0, 1, ... in order, M = max_k m_k. One thread per output value.
+BD_KERNEL void bd_attn_join(const int* __restrict__ ctl, int level, const float* __restrict__ P, float* __restrict__ O,
+                            int NB, int H, int DH, int C) {
+    GS_LOOP(i, NB * H * DH) {
+        const int c = i % DH, bh = i / DH, b = bh / H;
+        const int* s = bd_slot(ctl, b);
+        if (!s[BD_ON + level]) continue;
+        const int t = s[BD_ROW + level], first = level == 0 ? s[BD_FIRST] : 0;
+        const int n = (t - first) / BD_PART + 1;
+        const int st = BD_PSTRIDE(DH);
+        const float* p = P + (size_t)bh * C * st;
+        float top = -INFINITY;
+        for (int k = 0; k < n; k++) top = fmaxf(top, p[(size_t)k * st + DH]);
+        float l = 0.f, o = 0.f;
+        for (int k = 0; k < n; k++) {
+            const float f = __expf(p[(size_t)k * st + DH] - top);
+            l += f * p[(size_t)k * st + DH + 1];
+            o += f * p[(size_t)k * st + c];
+        }
+        O[(size_t)bh * DH + c] = o / l;
+    }
+}

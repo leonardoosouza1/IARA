@@ -222,7 +222,12 @@ FT_INLINE void ft_bwd_row(const float* __restrict__ X, const float* __restrict__
 // Needs rdot from the row kernel. Each wave owns WAVE key positions of one KV
 // head and walks the queries i >= j of every query head that shares it.
 // Grid: B * KV * ceil(T / WAVE) blocks of WAVE threads.
-template <int DH, bool LOC>
+//
+// PART 0 computes both; PART 1 only dV, PART 2 only dK (same arithmetic, same
+// order, so the split pair writes the same bits). At DH = 64 one lane of the
+// joint kernel holds k, v, dk and dv = 256 floats: on RDNA2 (256 VGPRs per lane)
+// that spills to scratch every iteration. The halves need 128 and 192.
+template <int DH, bool LOC, int PART>
 FT_INLINE void ft_bwd_col(const float* __restrict__ X, const float* __restrict__ dO,
                           const float* __restrict__ lse, const float* __restrict__ rdot,
                           float* __restrict__ dX,
@@ -241,13 +246,13 @@ FT_INLINE void ft_bwd_col(const float* __restrict__ X, const float* __restrict__
     const size_t ko = (size_t)cc * ld + (H + hk) * DH;
 
     const float* Xb = X + base * ld;
-    ft2 k[DH / 2], v[DH / 2], dk[DH / 2], dv[DH / 2];
+    constexpr bool DO_K = PART != 1, DO_V = PART != 2;
+    ft2 k[DH / 2], v[DO_K ? DH / 2 : 1], dk[DO_K ? DH / 2 : 1], dv[DO_V ? DH / 2 : 1];
 #pragma unroll
     for (int c = 0; c < DH / 2; c++) {
         k[c] = ft_row(Xb + ko)[c] * scale;
-        v[c] = ft_row(Xb + ko + KV * DH)[c];
-        dk[c] = 0.f;
-        dv[c] = 0.f;
+        if constexpr (DO_K) { v[c] = ft_row(Xb + ko + KV * DH)[c]; dk[c] = 0.f; }
+        if constexpr (DO_V) dv[c] = 0.f;
     }
     for (int rr = 0; rr < rep; rr++) {
         const int h = hk * rep + rr;
@@ -257,21 +262,29 @@ FT_INLINE void ft_bwd_col(const float* __restrict__ X, const float* __restrict__
         const float* rh = rdot + ((size_t)b * H + h) * T;
         for (int i = istart; i < iend; i++, q += ld, g += H * DH) {
             float s = ft_dot<DH>(k, ft_row(q));
-            float d = ft_dot<DH>(v, ft_row(g));
             float e = __expf(s - lh[i]);
             float a = i >= col ? e : 0.f;
-            float w = a * (d - rh[i]);
-            ft_axpy<DH>(dk, w, ft_row(q));
-            ft_axpy<DH>(dv, a, ft_row(g));
+            if constexpr (DO_K) {
+                float d = ft_dot<DH>(v, ft_row(g));
+                float w = a * (d - rh[i]);
+                ft_axpy<DH>(dk, w, ft_row(q));
+            }
+            if constexpr (DO_V) ft_axpy<DH>(dv, a, ft_row(g));
         }
     }
     if (col < T) {
-#pragma unroll
-        for (int c = 0; c < DH / 2; c++) dk[c] *= scale;
-        ft_unrotate<DH>(dk, rcos + (size_t)col * (DH / 2), rsin + (size_t)col * (DH / 2));
         ft2* out = (ft2*)(dX + base * ld + ko);
+        if constexpr (DO_K) {
 #pragma unroll
-        for (int c = 0; c < DH / 2; c++) { out[c] = dk[c]; out[KV * DH / 2 + c] = dv[c]; }
+            for (int c = 0; c < DH / 2; c++) dk[c] *= scale;
+            ft_unrotate<DH>(dk, rcos + (size_t)col * (DH / 2), rsin + (size_t)col * (DH / 2));
+#pragma unroll
+            for (int c = 0; c < DH / 2; c++) out[c] = dk[c];
+        }
+        if constexpr (DO_V) {
+#pragma unroll
+            for (int c = 0; c < DH / 2; c++) out[KV * DH / 2 + c] = dv[c];
+        }
     }
 }
 
@@ -293,7 +306,7 @@ void flash_train_bwd_col_dh##DH(const float* __restrict__ X, const float* __rest
     const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,          \
     const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
     int B, int T, int H, int KV, float scale) {                                                     \
-    ft_bwd_col<DH, false>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, 0);                 \
+    ft_bwd_col<DH, false, 0>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, 0);                 \
 }
 
 #define FT_INSTANTIATE_LOCAL(DH)                                                                    \
@@ -314,7 +327,24 @@ void flash_train_bwd_col_dh##DH##_local(const float* __restrict__ X, const float
     const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,          \
     const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
     int B, int T, int H, int KV, float scale, int win) {                                            \
-    ft_bwd_col<DH, true>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win);                \
+    ft_bwd_col<DH, true, 0>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win);                \
+}
+
+// The column kernel in two halves (dV, then dK) for one head width.
+#define FT_INSTANTIATE_SPLIT(DH, SUFFIX, LOC, WIN)                                                  \
+extern "C" __global__ __launch_bounds__(WAVE)                                                       \
+void flash_train_bwd_col_dh##DH##SUFFIX##_dv(const float* __restrict__ X, const float* __restrict__ dO, \
+    const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,          \
+    const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
+    int B, int T, int H, int KV, float scale, int win) {                                            \
+    ft_bwd_col<DH, LOC, 1>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, WIN);              \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(WAVE)                                                       \
+void flash_train_bwd_col_dh##DH##SUFFIX##_dk(const float* __restrict__ X, const float* __restrict__ dO, \
+    const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,          \
+    const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
+    int B, int T, int H, int KV, float scale, int win) {                                            \
+    ft_bwd_col<DH, LOC, 2>(X, dO, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, WIN);              \
 }
 
 FT_INSTANTIATE(8)
@@ -325,3 +355,229 @@ FT_INSTANTIATE_LOCAL(8)
 FT_INSTANTIATE_LOCAL(16)
 FT_INSTANTIATE_LOCAL(32)
 FT_INSTANTIATE_LOCAL(64)
+FT_INSTANTIATE_SPLIT(64, , false, 0)
+FT_INSTANTIATE_SPLIT(64, _local, true, win)
+
+// ---- fp16 scores: the same three kernels with Q, K, V and dO read as fp16 for the dot products ----
+// Opt-in (`--attention-half`). Q|K|V rotated and rounded to fp16 (`Xh`, same layout as X) and dO in
+// fp16 (`dOh`, the product output it was widened from) feed v_dot2_f32_f16 (two products per
+// instruction, F32 sums); every weighted sum (O, dQ, dK, dV) still adds F32 rows in F32. Only the
+// rounding of the rotated Q and K changes the numbers (dO and V are exact in fp16). Half the
+// registers for the dotted rows, so the column kernel at DH = 64 fits without spilling.
+typedef _Float16 fh2 __attribute__((ext_vector_type(2)));
+
+FT_INLINE float fh_dot2(fh2 a, fh2 b, float c) {
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return c + (float)a.x * (float)b.x + (float)a.y * (float)b.y;
+#endif
+}
+
+template <int DH>
+FT_INLINE float fh_dot(const fh2 (&v)[DH / 2], const fh2* __restrict__ s) {
+    float a = 0.f, b = 0.f;
+#pragma unroll
+    for (int c = 0; c < DH / 2; c += 2) {
+        a = fh_dot2(v[c], s[c], a);
+        b = fh_dot2(v[c + 1], s[c + 1], b);
+    }
+    return a + b;
+}
+
+FT_INLINE const fh2* fh_row(const _Float16* p) { return (const fh2*)p; }
+
+template <int DH, bool LOC>
+FT_INLINE void fh_fwd(const float* __restrict__ X, const _Float16* __restrict__ Xh, float* __restrict__ O,
+                      float* __restrict__ lse, int B, int T, int H, int KV, float scale, int win) {
+    const int nt = (T + WAVE - 1) / WAVE;
+    int bh, rank;
+    ft_order(blockIdx.x, B, H, nt, bh, rank);
+    const int tile = nt - 1 - rank;
+    const int b = bh / H, h = bh % H, hk = h / (H / KV);
+    const int row = tile * WAVE + threadIdx.x;
+    const int rc = row < T ? row : T - 1;
+    const int jend = min((tile + 1) * WAVE, T);
+    const int js = LOC ? ft_first(tile * WAVE, win) : 0;
+    const size_t base = (size_t)b * T;
+    const int ld = (H + 2 * KV) * DH;
+
+    const _Float16* Khh = Xh + base * ld + (H + hk) * DH;
+    const float* Vh = X + base * ld + (H + KV + hk) * DH;
+    fh2 q[DH / 2];
+    ft2 o[DH / 2];
+#pragma unroll
+    for (int c = 0; c < DH / 2; c++) { q[c] = fh_row(Xh + (base + rc) * ld + h * DH)[c]; o[c] = 0.f; }
+
+    float m = -INFINITY, l = 0.f;
+    for (int j0 = js; j0 < jend; j0 += FT_TILE) {
+        float s[FT_TILE];
+        float mn = m;
+#pragma unroll
+        for (int t = 0; t < FT_TILE; t++) {
+            int j = j0 + t;
+            int jc = j < T ? j : T - 1;
+            float d = scale * fh_dot<DH>(q, fh_row(Khh + (size_t)jc * ld));
+            s[t] = (j <= rc && j < T) ? d : -INFINITY;
+            mn = fmaxf(mn, s[t]);
+        }
+        float corr = __expf(m - mn);
+        l *= corr;
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) o[c] *= corr;
+#pragma unroll
+        for (int t = 0; t < FT_TILE; t++) {
+            int j = j0 + t;
+            int jc = j < T ? j : T - 1;
+            float p = __expf(s[t] - mn);
+            l += p;
+            ft_axpy<DH>(o, p, ft_row(Vh + (size_t)jc * ld));
+        }
+        m = mn;
+    }
+    if (row < T) {
+        float inv = 1.f / l;
+        ft2* out = (ft2*)(O + (base + row) * (H * DH) + h * DH);
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) out[c] = o[c] * inv;
+        lse[(size_t)bh * T + row] = m + logf(l);
+    }
+}
+
+template <int DH, bool LOC>
+FT_INLINE void fh_bwd_row(const float* __restrict__ X, const _Float16* __restrict__ Xh, const float* __restrict__ O,
+                          const float* __restrict__ dO, const _Float16* __restrict__ dOh, const float* __restrict__ lse,
+                          float* __restrict__ rdot, float* __restrict__ dX,
+                          const float* __restrict__ rcos, const float* __restrict__ rsin,
+                          int B, int T, int H, int KV, float scale, int win) {
+    const int nt = (T + WAVE - 1) / WAVE;
+    int bh, rank;
+    ft_order(blockIdx.x, B, H, nt, bh, rank);
+    const int tile = nt - 1 - rank;
+    const int b = bh / H, h = bh % H, hk = h / (H / KV);
+    const int row = tile * WAVE + threadIdx.x;
+    const int rc = row < T ? row : T - 1;
+    const int jend = min((tile + 1) * WAVE, T);
+    const int js = LOC ? ft_first(tile * WAVE, win) : 0;
+    const size_t base = (size_t)b * T;
+    const int ld = (H + 2 * KV) * DH;
+
+    const float* Kh = X + base * ld + (H + hk) * DH;
+    const _Float16* Khh = Xh + base * ld + (H + hk) * DH;
+    const size_t oo = (base + rc) * (H * DH) + h * DH;
+
+    fh2 q[DH / 2], g[DH / 2];
+    ft2 dq[DH / 2];
+    float r = 0.f;
+#pragma unroll
+    for (int c = 0; c < DH / 2; c++) {
+        q[c] = fh_row(Xh + (base + rc) * ld + h * DH)[c];
+        g[c] = fh_row(dOh + oo)[c];
+        const ft2 x = ft_row(O + oo)[c], gg = ft_row(dO + oo)[c];
+        r += gg.x * x.x;
+        r += gg.y * x.y;
+        dq[c] = 0.f;
+    }
+    const float ls = lse[(size_t)bh * T + rc];
+
+    for (int j = js; j < jend; j++) {
+        float s = scale * fh_dot<DH>(q, fh_row(Khh + (size_t)j * ld));
+        float d = fh_dot<DH>(g, fh_row(Khh + (size_t)j * ld + KV * DH));
+        float e = __expf(s - ls);
+        float w = (j <= rc ? e : 0.f) * (d - r);
+        ft_axpy<DH>(dq, w, ft_row(Kh + (size_t)j * ld));
+    }
+    if (row < T) {
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) dq[c] *= scale;
+        ft_unrotate<DH>(dq, rcos + (size_t)row * (DH / 2), rsin + (size_t)row * (DH / 2));
+        ft2* out = (ft2*)(dX + (base + row) * ld + h * DH);
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) out[c] = dq[c];
+        rdot[(size_t)bh * T + row] = r;
+    }
+}
+
+template <int DH, bool LOC>
+FT_INLINE void fh_bwd_col(const float* __restrict__ X, const _Float16* __restrict__ Xh,
+                          const float* __restrict__ dO, const _Float16* __restrict__ dOh,
+                          const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,
+                          const float* __restrict__ rcos, const float* __restrict__ rsin,
+                          int B, int T, int H, int KV, float scale, int win) {
+    const int nt = (T + WAVE - 1) / WAVE;
+    int bk, tile;
+    ft_order(blockIdx.x, B, KV, nt, bk, tile);
+    const int b = bk / KV, hk = bk % KV, rep = H / KV;
+    const int istart = tile * WAVE;
+    const int iend = LOC ? min(T, (istart & ~63) + win) : T;
+    const int col = istart + threadIdx.x;
+    const int cc = col < T ? col : T - 1;
+    const size_t base = (size_t)b * T;
+    const int ld = (H + 2 * KV) * DH;
+    const size_t ko = (size_t)cc * ld + (H + hk) * DH;
+
+    const float* Xb = X + base * ld;
+    const _Float16* Xbh = Xh + base * ld;
+    fh2 k[DH / 2], v[DH / 2];
+    ft2 dk[DH / 2], dv[DH / 2];
+#pragma unroll
+    for (int c = 0; c < DH / 2; c++) {
+        k[c] = fh_row(Xbh + ko)[c];
+        v[c] = fh_row(Xbh + ko + KV * DH)[c];
+        dk[c] = 0.f;
+        dv[c] = 0.f;
+    }
+    for (int rr = 0; rr < rep; rr++) {
+        const int h = hk * rep + rr;
+        const float* q = Xb + (size_t)istart * ld + h * DH;
+        const _Float16* qh = Xbh + (size_t)istart * ld + h * DH;
+        const float* g = dO + (base + istart) * (H * DH) + h * DH;
+        const _Float16* gh = dOh + (base + istart) * (H * DH) + h * DH;
+        const float* lh = lse + ((size_t)b * H + h) * T;
+        const float* rh = rdot + ((size_t)b * H + h) * T;
+        for (int i = istart; i < iend; i++, q += ld, qh += ld, g += H * DH, gh += H * DH) {
+            float s = scale * fh_dot<DH>(k, fh_row(qh));
+            float d = fh_dot<DH>(v, fh_row(gh));
+            float e = __expf(s - lh[i]);
+            float a = i >= col ? e : 0.f;
+            float w = a * (d - rh[i]);
+            ft_axpy<DH>(dk, w, ft_row(q));
+            ft_axpy<DH>(dv, a, ft_row(g));
+        }
+    }
+    if (col < T) {
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) dk[c] *= scale;
+        ft_unrotate<DH>(dk, rcos + (size_t)col * (DH / 2), rsin + (size_t)col * (DH / 2));
+        ft2* out = (ft2*)(dX + base * ld + ko);
+#pragma unroll
+        for (int c = 0; c < DH / 2; c++) { out[c] = dk[c]; out[KV * DH / 2 + c] = dv[c]; }
+    }
+}
+
+// Every fp16-score kernel takes the reach `win` last (ignored without SUFFIX _local).
+#define FH_INSTANTIATE(DH, SUFFIX, LOC)                                                             \
+extern "C" __global__ __launch_bounds__(WAVE)                                                       \
+void flash_half_fwd_dh##DH##SUFFIX(const float* __restrict__ X, const _Float16* __restrict__ Xh,    \
+    float* __restrict__ O, float* __restrict__ lse, int B, int T, int H, int KV, float scale, int win) { \
+    fh_fwd<DH, LOC>(X, Xh, O, lse, B, T, H, KV, scale, win);                                        \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(WAVE)                                                       \
+void flash_half_bwd_row_dh##DH##SUFFIX(const float* __restrict__ X, const _Float16* __restrict__ Xh, \
+    const float* __restrict__ O, const float* __restrict__ dO, const _Float16* __restrict__ dOh,    \
+    const float* __restrict__ lse, float* __restrict__ rdot, float* __restrict__ dX,                \
+    const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
+    int B, int T, int H, int KV, float scale, int win) {                                            \
+    fh_bwd_row<DH, LOC>(X, Xh, O, dO, dOh, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win);     \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(WAVE)                                                       \
+void flash_half_bwd_col_dh##DH##SUFFIX(const float* __restrict__ X, const _Float16* __restrict__ Xh, \
+    const float* __restrict__ dO, const _Float16* __restrict__ dOh,                                 \
+    const float* __restrict__ lse, const float* __restrict__ rdot, float* __restrict__ dX,          \
+    const float* __restrict__ rcos, const float* __restrict__ rsin,                                 \
+    int B, int T, int H, int KV, float scale, int win) {                                            \
+    fh_bwd_col<DH, LOC>(X, Xh, dO, dOh, lse, rdot, dX, rcos, rsin, B, T, H, KV, scale, win);        \
+}
+
+FH_INSTANTIATE(64, , false)
+FH_INSTANTIATE(64, _local, true)

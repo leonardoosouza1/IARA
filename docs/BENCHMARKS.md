@@ -27,7 +27,7 @@ BRASA, a byte-level transformer. Bytes of text per second.
 
 | Card | Version | Batch | Format | Bytes/s |
 |---|---|---|---|---|
-| RX 6750 XT | first trainer, one sample at a time | 8 | F32 | 1,632 |
+| RX 6750 XT | first trainer, one sample at a time | 8 | F32 | 1,632 (steps 5-10 of a short run; see below) |
 | RX 6750 XT | whole batch per kernel | 8 | F32 | 88,700 |
 | RX 6750 XT | split matrix products, fused kernels | 8 | F32 | 113,400 |
 | RX 6750 XT | mixed precision | 8 | fp16 | 163,200 |
@@ -47,7 +47,14 @@ Why each step helped:
   (largest gap 0.00005 bits per byte).
 - **A bigger card needs a bigger batch.** At batch 8 the MI300X is 1.2 to 1.7 times faster than
   the consumer card; at batch 64 it is about 6 times faster than that card's best.
-- **Matrix cores.** On the MI300X, attention was 59 % of the time because it did not use them.
+- **Matrix cores.** On the MI300X (batch 64, bf16 products, attention still in F32) a profile put attention at 59 % of
+  the time, because it did not use them. *Not reproduced*: that profile was reported, its output was not kept. What
+  was measured with logs, on the RX 6750 XT and the batched trainer: attention kernels 32 % of the step at 9.4 M,
+  window 1024, fp16, batch 8, and 69 % at window 4096 (medium V2, fp16, batch 16). The share depends on the window and
+  the card: always quote it with them.
+- **The first trainer.** 1,632 bytes/s is steps 5 to 10 of a short run (5.0 s per step of 8,192 bytes). A retime
+  the next day gave 1,503 to 1,523; longer runs of the first day logged 892 to 960 bytes/s while the card was
+  shared with another program, so they are not a baseline.
 
 ### 118 M parameters
 

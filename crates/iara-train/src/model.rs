@@ -19,7 +19,7 @@ use iara_nn::linear::Linear;
 use iara_nn::param::Param;
 use iara_nn::transformer::{Layout, MlpBlock, NormLayer, NormType, TransformerBlock};
 use iara_nn::norm::{LayerNorm, RmsNorm};
-use iara_tensor::{DType, Tensor, TensorView};
+use iara_tensor::{DType, Tensor, TensorBacking, TensorView};
 
 // ── Scratch buffers ────────────────────────────────────────────────────
 
@@ -271,7 +271,9 @@ impl ModelBuffers {
 
     /// Total VRAM bytes needed by all scratch buffers for the given dimensions.
     ///
-    /// Useful for pre-checking pool capacity before calling `alloc_from_pool`.
+    /// Exactly what [`alloc_from_pool`](Self::alloc_from_pool) takes from the
+    /// pool: the 32 tensors (20 forward, 12 backward) of [`alloc`](Self::alloc), each rounded up to the
+    /// pool alignment.
     pub fn estimate_bytes(
         batch: usize,
         seq_len: usize,
@@ -285,17 +287,20 @@ impl ModelBuffers {
         let q_dim = layout.n_heads * d_head;
         let ff = layout.d_ff;
         let v = layout.vocab_size;
-        let scores_rows = batch * layout.n_heads * seq_len;
+        let scores = batch * layout.n_heads * seq_len * seq_len;
         let el = dtype.size_of();
-
-        // Forward: 3×(n*d) + 2×n + 3×(n*kv_dim) + 4×(n*q_dim) + (scores_rows*seq) + 5×(n*ff) + (n*v) + n
-        // Backward: 3×(n*d) + 4×(n*q_dim) + (scores_rows*seq) + 3×(n*ff) + (n*v)
-        let forward_2d = 3 * (n * d) + 3 * (n * kv_dim) + 4 * (n * q_dim)
-            + (scores_rows * seq_len) + 5 * (n * ff) + (n * v);
-        let forward_1d = 2 * n + n + 1; // mean, rstd, loss_buf, loss_scalar
-        let backward_2d = 3 * (n * d) + 4 * (n * q_dim)
-            + (scores_rows * seq_len) + 3 * (n * ff) + (n * v);
-        (forward_2d + forward_1d + backward_2d) * el
+        let align = iara_hip::pool::ALIGN;
+        // (elements, how many tensors of that size)
+        let tensors = [
+            // Forward: x, residual, norm_out | norm_mean, norm_rstd, loss_buf |
+            // q_buf, k_exp, v_exp, attn_buf | k_buf, v_buf | attn_scores |
+            // 5 MLP buffers | logits | loss_scalar
+            (n * d, 3), (n, 3), (n * q_dim, 4), (n * kv_dim, 2), (scores, 1), (n * ff, 5), (n * v, 1), (1, 1),
+            // Backward: dx, d_residual, d_norm | d_q, d_k, d_v, d_attn |
+            // d_scores | 3 MLP gradients | d_logits
+            (n * d, 3), (n * q_dim, 4), (scores, 1), (n * ff, 3), (n * v, 1),
+        ];
+        tensors.iter().map(|&(elems, count)| count * (elems * el).next_multiple_of(align)).sum()
     }
 }
 
@@ -314,6 +319,10 @@ pub struct KvCache {
     v: Vec<GpuPtr>,
     /// Number of tokens currently cached (monotonically increases).
     pub current_len: usize,
+    /// Leading positions whose keys and values exist in EVERY layer. An early
+    /// exit advances `current_len` but writes only the layers below its cut;
+    /// a full forward recomputes the positions from here.
+    pub complete_len: usize,
     /// Maximum sequence length this cache supports.
     max_seq: usize,
     /// KV dimension: n_kv_heads * d_head.
@@ -333,12 +342,25 @@ impl KvCache {
             k.push(gpu.alloc_f32(elems).expect("KvCache: alloc K"));
             v.push(gpu.alloc_f32(elems).expect("KvCache: alloc V"));
         }
-        Self { k, v, current_len: 0, max_seq, kv_dim, n_layers }
+        Self { k, v, current_len: 0, complete_len: 0, max_seq, kv_dim, n_layers }
     }
 
     /// Reset cache (new generation).
     pub fn reset(&mut self) {
         self.current_len = 0;
+        self.complete_len = 0;
+    }
+
+    /// Before a forward through all layers: drop the positions an early exit
+    /// left without keys and values in the layers above its cut.
+    fn drop_partial(&mut self) {
+        self.current_len = self.current_len.min(self.complete_len);
+    }
+
+    /// After a forward through all layers up to `len` tokens.
+    fn set_complete(&mut self, len: usize) {
+        self.current_len = len;
+        self.complete_len = len;
     }
 
     /// VRAM used by this cache (bytes).
@@ -458,8 +480,7 @@ impl TransformerModel {
     ///
     /// # Panics
     ///
-    /// Panics if tensor allocation fails (which currently happens because
-    /// `iara-hip` device allocation is not yet wired).
+    /// Panics if a scratch tensor cannot be allocated on the GPU.
     pub fn new(
         layout: Layout,
         blocks: Vec<TransformerBlock>,
@@ -964,6 +985,34 @@ impl TransformerModel {
         self.infer_bufs = Some((bufs, scratch_seq));
     }
 
+    /// Tokens the inference scratch buffers hold, and whether they live in the
+    /// [`VramPool`](iara_hip::pool::VramPool) (`Pooled`) or in their own allocations.
+    pub fn infer_bufs_state(&self) -> Option<(usize, TensorBacking)> {
+        self.infer_bufs.as_ref().map(|(b, t)| (*t, b.x.backing()))
+    }
+
+    /// Pool-backed scratch buffers hold `cap` tokens. A longer piece of new
+    /// tokens would replace them with ordinary allocations (forward AND backward
+    /// buffers, gigabytes for a long prompt) that never return to the pool, so
+    /// run the new tokens through all layers in pieces of `cap` until at most
+    /// `cap` are left for the caller. No-op without pool buffers.
+    fn prefill_in_pool_pieces(&mut self, all_tokens: &[u32], gpu: &mut GpuContext) {
+        let Some(cap) = self.pool_piece() else { return };
+        let mut done = self.kv_cache_len();
+        while all_tokens.len() > done + cap {
+            done += cap;
+            self.forward_inference_cached_argmax(&all_tokens[..done], gpu);
+        }
+    }
+
+    /// Pool-backed scratch buffers hold this many tokens (None: they may grow).
+    fn pool_piece(&self) -> Option<usize> {
+        match &self.infer_bufs {
+            Some((b, cap)) if b.x.backing() == TensorBacking::Pooled => Some(*cap),
+            _ => None,
+        }
+    }
+
     /// Reset KV cache for a new generation sequence.
     pub fn reset_kv_cache(&mut self) {
         if let Some(ref mut cache) = self.kv_cache {
@@ -982,6 +1031,8 @@ impl TransformerModel {
         all_tokens: &[u32],
         gpu: &mut GpuContext,
     ) -> Vec<f32> {
+        self.kv_cache.as_mut().expect("KV cache not initialized").drop_partial();
+        self.prefill_in_pool_pieces(all_tokens, gpu);
         let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
         let cache_len = cache.current_len;
         let total_len = all_tokens.len();
@@ -1210,7 +1261,7 @@ impl TransformerModel {
         }
 
         // Update cache length.
-        self.kv_cache.as_mut().unwrap().current_len = total_len;
+        self.kv_cache.as_mut().unwrap().set_complete(total_len);
 
         // Final layer norm (only on new tokens — we only need the last one).
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
@@ -1251,6 +1302,8 @@ impl TransformerModel {
         all_tokens: &[u32],
         gpu: &mut GpuContext,
     ) -> u32 {
+        self.kv_cache.as_mut().expect("KV cache not initialized").drop_partial();
+        self.prefill_in_pool_pieces(all_tokens, gpu);
         let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
         let cache_len = cache.current_len;
         let total_len = all_tokens.len();
@@ -1327,7 +1380,7 @@ impl TransformerModel {
         }
 
         // Update cache length.
-        self.kv_cache.as_mut().unwrap().current_len = total_len;
+        self.kv_cache.as_mut().unwrap().set_complete(total_len);
 
         // Final layer norm.
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
@@ -1760,6 +1813,14 @@ impl TransformerModel {
         n_layers: usize,
         gpu: &mut GpuContext,
     ) -> Vec<f32> {
+        if let Some(cap) = self.pool_piece() {
+            // Keep the pool buffers (see `prefill_in_pool_pieces`).
+            let mut done = self.kv_cache_len();
+            while all_tokens.len() > done + cap {
+                done += cap;
+                self.forward_inference_early_exit(&all_tokens[..done], n_layers, gpu);
+            }
+        }
         let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
         let cache_len = cache.current_len;
         let total_len = all_tokens.len();
@@ -1825,7 +1886,8 @@ impl TransformerModel {
         }
 
         // Update cache.current_len so the next early-exit call processes
-        // only new tokens, not the ones we already cached.
+        // only new tokens, not the ones we already cached. `complete_len` stays:
+        // the layers above the cut have no keys and values for these positions.
         self.kv_cache.as_mut().unwrap().current_len = total_len;
 
         // Final norm + head on the early-exit hidden states.
@@ -1860,6 +1922,21 @@ impl TransformerModel {
         all_tokens: &[u32],
         gpu: &mut GpuContext,
     ) -> Vec<Vec<f32>> {
+        self.kv_cache.as_mut().expect("KV cache not initialized").drop_partial();
+        if let Some(cap) = self.pool_piece() {
+            // Keep the pool buffers (see `prefill_in_pool_pieces`): run the new
+            // tokens in pieces of `cap`, every piece returning its logits.
+            let start = self.kv_cache_len();
+            if all_tokens.len() > start + cap {
+                let mut out = Vec::with_capacity(all_tokens.len() - start);
+                let mut done = start;
+                while done < all_tokens.len() {
+                    done = (done + cap).min(all_tokens.len());
+                    out.extend(self.forward_inference_validate(&all_tokens[..done], gpu));
+                }
+                return out;
+            }
+        }
         let cache = self.kv_cache.as_mut().expect("KV cache not initialized");
         let cache_len = cache.current_len;
         let total_len = all_tokens.len();
@@ -1923,7 +2000,7 @@ impl TransformerModel {
         }
 
         // Update cache length.
-        self.kv_cache.as_mut().unwrap().current_len = total_len;
+        self.kv_cache.as_mut().unwrap().set_complete(total_len);
 
         // Final norm + head on ALL new tokens.
         let ibufs = &self.infer_bufs.as_ref().unwrap().0;
@@ -1951,7 +2028,14 @@ impl TransformerModel {
         if let Some(ref mut cache) = self.kv_cache {
             assert!(len <= cache.current_len, "cannot rewind forward");
             cache.current_len = len;
+            cache.complete_len = cache.complete_len.min(len);
         }
+    }
+
+    /// Positions the KV cache holds (0 without a cache): the longest sequence
+    /// a cached forward accepts.
+    pub fn kv_capacity(&self) -> usize {
+        self.kv_cache.as_ref().map_or(0, |c| c.max_seq)
     }
 
     /// Get the current KV cache length.

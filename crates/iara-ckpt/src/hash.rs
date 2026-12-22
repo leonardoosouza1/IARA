@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn sidecar_roundtrip() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_hash_sidecar.bin");
         let hash = 0xDEAD_BEEF_CAFE_BABEu64;
 
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn verify_ok() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_verify_ok.bin");
         let data = b"checkpoint data here";
         std::fs::write(&path, data).unwrap();
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn verify_tampered() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_verify_tampered.bin");
         std::fs::write(&path, b"original").unwrap();
         write_hash_sidecar(&path, fnv1a_64(b"original")).unwrap();
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn verify_missing_sidecar() {
-        let dir = std::env::temp_dir();
+        let dir = crate::test_scratch();
         let path = dir.join("iara_ckpt_test_verify_no_sidecar.bin");
         std::fs::write(&path, b"data").unwrap();
         assert!(!verify_checkpoint(&path));

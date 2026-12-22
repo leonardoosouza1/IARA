@@ -7,4 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+iara-contract = { path = "../iara-contract" }
 libc = "0.2"
