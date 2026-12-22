@@ -43,6 +43,14 @@ pub mod qint8;
 pub mod pack_cache;
 mod staging;
 pub use staging::StagingStats;
+pub mod grammar;
+pub mod json_schema;
+pub mod chat_template;
+pub mod token_sched;
+pub mod quant_engine;
+pub mod token_server;
+pub mod key_limits;
+pub mod model_info;
 
 // ── Convenience re-exports ──────────────────────────────────────────────────
 

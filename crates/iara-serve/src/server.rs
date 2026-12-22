@@ -661,6 +661,12 @@ fn handle_health() -> HttpResponse {
     HttpResponse::json(200, "OK", r#"{"status":"ok","version":"0.1.0"}"#)
 }
 
+/// After a request panicked inside the engine: the device may be unusable, so `/health` and
+/// generations answer 503 until the server is restarted (the same rule as the slots servers).
+fn engine_fault() -> HttpResponse {
+    error_response(503, "Service Unavailable", crate::token_sched::ENGINE_FAULT)
+}
+
 fn no_model() -> HttpResponse {
     HttpResponse::json(503, "Service Unavailable", r#"{"error":{"message":"no model loaded","type":"server_error"}}"#)
 }
@@ -668,6 +674,9 @@ fn no_model() -> HttpResponse {
 /// Handle POST /v1/completions (OpenAI-compatible), not streamed.
 fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
     let Some(model) = model else { return no_model() };
+    if model.faulted() {
+        return engine_fault();
+    }
     let set = match settings(body, model, false) {
         Ok(s) => s,
         Err(e) => return error_response(400, "Bad Request", &e),
@@ -702,6 +711,9 @@ fn handle_completions(body: &str, model: Option<&mut ModelServer>) -> HttpRespon
 /// Handle POST /v1/chat/completions (OpenAI-compatible), not streamed.
 fn handle_chat_completions(body: &str, model: Option<&mut ModelServer>) -> HttpResponse {
     let Some(model) = model else { return no_model() };
+    if model.faulted() {
+        return engine_fault();
+    }
     let set = match settings(body, model, true) {
         Ok(s) => s,
         Err(e) => return error_response(400, "Bad Request", &e),
@@ -744,6 +756,7 @@ pub fn route(req: &HttpRequest, model: Option<&mut ModelServer>) -> HttpResponse
     }
 
     match (&req.method, req.path.as_str()) {
+        (Method::Get, "/health") if model.as_ref().is_some_and(|m| m.faulted()) => engine_fault(),
         (Method::Get, "/health") => handle_health(),
 
         (Method::Post, "/v1/completions") => {
@@ -824,6 +837,10 @@ fn handle_client(mut stream: TcpStream, req: HttpRequest, model: Option<&mut Mod
             let _ = stream.write_all(&no_model().to_bytes());
             return;
         };
+        if m.faulted() {
+            let _ = stream.write_all(&engine_fault().to_bytes());
+            return;
+        }
         match settings(&body_str, m, chat) {
             Err(e) => { let _ = stream.write_all(&error_response(400, "Bad Request", &e).to_bytes()); }
             Ok(set) => {
@@ -906,14 +923,36 @@ pub fn serve(config: &ServerConfig, mut model: Option<&mut ModelServer>) -> std:
     });
 
     for (tcp, req) in rx {
-        let failed = answer_guarded(tcp, |tcp| handle_client(tcp, req, model.as_deref_mut()));
-        if failed {
-            if let Some(m) = model.as_deref_mut() {
-                m.forget_after_failure();
+        answer(tcp, req, model.as_deref_mut());
+    }
+    Ok(())
+}
+
+/// One request of the [`serve`] loop. Returns whether it panicked.
+pub fn answer(tcp: TcpStream, req: HttpRequest, model: Option<&mut ModelServer>) -> bool {
+    answer_with(tcp, req, model, handle_client)
+}
+
+/// [`answer`] with another handler (tests inject a panic). A panic gives that client a 500;
+/// then the engine is reset and checked, and only when that fails does the server answer
+/// `/health` and generations with 503 until a restart.
+pub fn answer_with(
+    tcp: TcpStream,
+    req: HttpRequest,
+    mut model: Option<&mut ModelServer>,
+    handler: impl FnOnce(TcpStream, HttpRequest, Option<&mut ModelServer>),
+) -> bool {
+    let failed = answer_guarded(tcp, |tcp| handler(tcp, req, model.as_deref_mut()));
+    if failed {
+        if let Some(m) = model.as_deref_mut() {
+            if m.forget_after_failure() {
+                eprintln!("[iara-serve] the engine reset after the failed request; serving goes on");
+            } else {
+                eprintln!("[iara-serve] /health and generations answer 503 until a restart");
             }
         }
     }
-    Ok(())
+    failed
 }
 
 /// Run one request; a panic in it (an engine `assert!`, a HIP error) is caught
@@ -925,7 +964,7 @@ fn answer_guarded(tcp: TcpStream, f: impl FnOnce(TcpStream)) -> bool {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tcp))).is_ok() {
         return false;
     }
-    eprintln!("[iara-serve] request failed inside the model; answered 500, the server goes on");
+    eprintln!("[iara-serve] a request panicked; that client got a 500");
     if let Some(mut s) = reply {
         let _ = s.write_all(&error_response(500, "Internal Server Error", "the model failed on this request").to_bytes());
     }

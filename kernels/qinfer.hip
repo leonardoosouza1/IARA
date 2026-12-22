@@ -52,6 +52,30 @@ extern "C" __global__ void qi_attn(const float* __restrict__ qkv, int dims /* he
     else attn_all<64, 4>(g, G, 0, lds, qkv, dims, qn, kn, eps, rope, kc, vc, max_seq, pos, true, part, o, o16);
 }
 
+// Decode attention of several sequences in one launch (`decode_batch` with the rows
+// option): workgroups [r * G, (r + 1) * G) run row r exactly as `qi_attn` with G
+// workgroups would (same jobs, same parts, same arithmetic), against row r's own cache
+// at its own position. Row r reads `qkv + r * ld`, writes `o + r * os`, `o16 + r * os16`
+// and uses its own partial-result buffer `part + r * part_words` (counters zeroed).
+extern "C" __global__ void qd_attn_rows(const float* __restrict__ qkv, int ld, int dims,
+                                        const float* __restrict__ qn, const float* __restrict__ kn, float eps,
+                                        const float* __restrict__ rope, const QdRow* __restrict__ rows, int layer,
+                                        int kv_layer /* bytes */, int max_seq, int G, float* __restrict__ part,
+                                        int part_words, float* __restrict__ o, int os, float* __restrict__ o16,
+                                        int os16) {
+    __shared__ float lds[ATTN_LDS];
+    const int r = blockIdx.x / G, g = blockIdx.x % G;
+    const QdRow row = rows[r];
+    _Float16* kc = (_Float16*)(row.kv + (size_t)layer * kv_layer);
+    _Float16* vc = (_Float16*)(row.kv + (size_t)layer * kv_layer + kv_layer / 2);
+    const float* x = qkv + (size_t)r * ld;
+    float* pr = part + (size_t)r * part_words;
+    float *orow = o + (size_t)r * os, *o16row = o16 + (size_t)r * os16;
+    if (dims >> 16 == 128)
+        attn_all<128, 4>(g, G, 0, lds, x, dims, qn, kn, eps, rope, kc, vc, max_seq, row.pos, true, pr, orow, o16row);
+    else attn_all<64, 4>(g, G, 0, lds, x, dims, qn, kn, eps, rope, kc, vc, max_seq, row.pos, true, pr, orow, o16row);
+}
+
 // ── Single-launch decode step, one token ──────────────────────────────────────
 QI_STEPS(qi_step_k, QSET(QT_Q4K) | QSET(QT_Q6K), 1)
 QI_STEPS(qi_step_q4_0, QSET(QT_Q4_0), 1)

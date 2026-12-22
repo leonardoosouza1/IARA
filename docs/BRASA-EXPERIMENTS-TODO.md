@@ -141,7 +141,7 @@ per-layer linear router, sparse GEMV kernel.
 5. **E4 (adaptive resolution)** — THE core BRASA test, needs E3 as baseline
 6. **E5-E7 (inference optimizations)** — after inference > 88 tok/s is achieved
 
-## Open questions for Leonardo
+## Open questions
 
 1. Which experiment to run first? (Recommendation: E1 + E2 in parallel)
 2. E3 vs E4: test funnel first to see if fixed pooling already works?

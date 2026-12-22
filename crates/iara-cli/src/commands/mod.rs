@@ -9,3 +9,4 @@ pub mod info;
 pub mod serve;
 pub mod train;
 pub mod version;
+pub mod inspect;

@@ -19,6 +19,7 @@ fn main() {
         Cli::Brasa(a) => commands::brasa::run(a),
         Cli::Finetune(a) => commands::finetune::run(a),
         Cli::Info =>commands::info::run(),
+        Cli::Inspect(a) => commands::inspect::run(a),
         Cli::Check(a) => commands::check::run(&a.path),
         Cli::Version => commands::version::run(),
     }

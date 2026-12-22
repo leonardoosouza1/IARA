@@ -71,7 +71,7 @@ fn by_hand(prompt: &[u8], n: usize, window: usize) -> Vec<u8> {
 fn job(prompt: &[u8], max: usize, stops: &[&str]) -> (Job, Receiver<Event>) {
     let (tx, rx) = channel();
     let sampling = SamplingParams { temperature: 0.0, ..Default::default() };
-    let j = Job { prompt: prompt.to_vec(), sampling, stops: stops.iter().map(|s| s.to_string()).collect(), max_bytes: max, deadline: Instant::now() + Duration::from_secs(60), events: tx };
+    let j = Job { prompt: prompt.to_vec(), sampling, stops: stops.iter().map(|s| s.to_string()).collect(), max_bytes: max, deadline: Instant::now() + Duration::from_secs(60), events: tx, constraint: None, guards: Vec::new() };
     (j, rx)
 }
 

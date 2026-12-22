@@ -43,6 +43,11 @@ pub struct ModelServer {
     /// Development and tests only: answer with [`HostForwardPass`] (embedding ->
     /// head, NOT a transformer) when no GPU engine started. Off for every server.
     host_pass: bool,
+    /// A request panicked and the engine reset after it failed: the device may be unusable
+    /// (a HIP fault), so the server answers `/health` and generations with 503 until restarted.
+    faulted: bool,
+    /// Tests only ([`break_recovery`](Self::break_recovery)): the next reset after a failure fails.
+    recovery_broken: bool,
     /// What the load did with the packed-weight cache.
     pack_cache: PackCacheStatus,
 }
@@ -171,6 +176,8 @@ impl ModelServer {
             prompt_reuse: false,
             cached: Vec::new(),
             host_pass,
+            faulted: false,
+            recovery_broken: false,
             pack_cache: PackCacheStatus::Off,
         })
     }
@@ -554,11 +561,18 @@ impl ModelServer {
             prompt_reuse: false,
             cached: Vec::new(),
             host_pass: false,
+            faulted: false,
+            recovery_broken: false,
             pack_cache: PackCacheStatus::Off,
         }
     }
 
-    /// The quantised engine, when it is the active one.
+    /// Take the quantised engine out (for the slot server), if this model runs on it.
+    pub fn into_quant(mut self) -> Option<QuantModel> {
+        self.quant.take()
+    }
+
+    /// The quantised engine, if this model runs on it.
     pub fn quant_mut(&mut self) -> Option<&mut QuantModel> {
         // The caller may change the cache: prompt reuse starts over.
         self.cached.clear();
@@ -575,17 +589,42 @@ impl ModelServer {
         self.gpu_fwd.is_some() || self.quant.is_some()
     }
 
-    /// After a request panicked inside the engine: drop the kept prompt and the
-    /// cache, so the next request starts from a clean state.
-    pub fn forget_after_failure(&mut self) {
+    /// After a request panicked (in parsing, the template, sampling or the engine): drop the
+    /// kept prompt and the cache, then check that the device still answers (wait for its
+    /// queue, reset, wait again). Returns whether it did; only when it did not is the server
+    /// marked faulted, so a panic outside the engine costs one 500 and nothing more.
+    pub fn forget_after_failure(&mut self) -> bool {
         self.cached.clear();
-        if let Some(q) = self.quant.as_mut() {
-            if let Err(e) = QuantModel::reset(q) {
-                eprintln!("[iara-serve] reset after a failed request: {e}");
-            }
+        let checked = if self.recovery_broken {
+            Err("reset made to fail by a test".to_string())
+        } else if let Some(q) = self.quant.as_mut() {
+            q.recover()
         } else if let Some(s) = self.gpu_fwd.as_mut() {
-            s.model.reset_kv_cache();
+            s.gpu.synchronize().map_err(|e| e.to_string()).and_then(|()| {
+                s.model.reset_kv_cache();
+                s.gpu.synchronize().map_err(|e| e.to_string())
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = checked {
+            eprintln!("[iara-serve] the engine did not recover after a failed request: {e}");
+            self.faulted = true;
         }
+        !self.faulted
+    }
+
+    /// The engine did not recover after a failed request
+    /// ([`forget_after_failure`](Self::forget_after_failure)): the server stops generating.
+    pub fn faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// Tests only: make the next [`forget_after_failure`](Self::forget_after_failure) fail,
+    /// as a device fault that a reset cannot clear would.
+    #[doc(hidden)]
+    pub fn break_recovery(&mut self) {
+        self.recovery_broken = true;
     }
 
     /// Longest sequence (prompt + generated) the active engine accepts.

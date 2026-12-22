@@ -500,6 +500,9 @@ pub struct BpeTokenizer {
     char_to_byte: HashMap<char, u8>,
     /// Special token strings sorted by descending length (for encode-time splitting).
     special_tokens: Vec<(String, u32)>,
+    /// Control tokens (sorted ids): `special: true` added tokens of `tokenizer.json`, ggml
+    /// token type 3 in GGUF. User-defined added tokens (`<tool_call>`, `<think>`) are not.
+    control: Vec<u32>,
     /// Whether this tokenizer uses byte-level encoding (detected from pre_tokenizer).
     byte_level: bool,
     /// Digits per token of the GPT-4 style pre-tokeniser: 1 for Qwen2, 3 for Llama 3,
@@ -679,6 +682,9 @@ impl BpeTokenizer {
         }
         // Sort by descending length so longer tokens match first.
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut control: Vec<u32> = special_tokens.iter().map(|(_, id)| *id).collect();
+        control.sort_unstable();
+        control.dedup();
 
         // ── Build GPT-2 byte mapping ──────────────────────────────────────
         let byte_to_char = gpt2_bytes_to_unicode();
@@ -696,6 +702,7 @@ impl BpeTokenizer {
             pad_id,
             unk_id,
             special_tokens,
+            control,
             byte_to_char,
             char_to_byte,
             byte_level,
@@ -737,6 +744,12 @@ impl BpeTokenizer {
             .map(|(i, _)| (tokens[i].clone(), i as u32))
             .collect();
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let control: Vec<u32> = token_types
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| **t == 3 && *i < tokens.len())
+            .map(|(i, _)| i as u32)
+            .collect();
         let byte_to_char = gpt2_bytes_to_unicode();
         let char_to_byte = byte_to_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Self {
@@ -748,6 +761,7 @@ impl BpeTokenizer {
             pad_id: None,
             unk_id: None,
             special_tokens,
+            control,
             byte_to_char,
             char_to_byte,
             byte_level: true,
@@ -840,32 +854,37 @@ impl BpeTokenizer {
             return vec![(text, None)];
         }
 
+        // Next occurrence of every special text at or after `cursor` (None: no more). Each text
+        // is searched again only when the cursor passed its recorded occurrence, so every
+        // search moves forward: O(specials x text) in total instead of per match (a megabyte
+        // of `<|im_end|>` took minutes when every text was searched again after each match).
+        let mut next: Vec<Option<usize>> =
+            self.special_tokens.iter().map(|(t, _)| if t.is_empty() { None } else { text.find(t.as_str()) }).collect();
         let mut result = Vec::new();
-        let mut remaining = text;
-
-        while !remaining.is_empty() {
-            let mut earliest_match: Option<(usize, usize, u32)> = None; // (pos, len, id)
-
-            for (tok_str, tok_id) in &self.special_tokens {
-                if let Some(pos) = remaining.find(tok_str.as_str()) {
-                    if earliest_match.is_none() || pos < earliest_match.unwrap().0
-                        || (pos == earliest_match.unwrap().0 && tok_str.len() > earliest_match.unwrap().1)
-                    {
-                        earliest_match = Some((pos, tok_str.len(), *tok_id));
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let mut earliest: Option<(usize, usize, u32)> = None; // (pos, len, id)
+            for (k, (tok_str, tok_id)) in self.special_tokens.iter().enumerate() {
+                if next[k].is_some_and(|p| p < cursor) {
+                    next[k] = text[cursor..].find(tok_str.as_str()).map(|p| p + cursor);
+                }
+                if let Some(pos) = next[k] {
+                    // Earliest position; at the same position the longest text.
+                    if earliest.is_none_or(|(p, l, _)| pos < p || (pos == p && tok_str.len() > l)) {
+                        earliest = Some((pos, tok_str.len(), *tok_id));
                     }
                 }
             }
-
-            match earliest_match {
+            match earliest {
                 Some((pos, len, id)) => {
-                    if pos > 0 {
-                        result.push((&remaining[..pos], None));
+                    if pos > cursor {
+                        result.push((&text[cursor..pos], None));
                     }
-                    result.push((&remaining[pos..pos + len], Some(id)));
-                    remaining = &remaining[pos + len..];
+                    result.push((&text[pos..pos + len], Some(id)));
+                    cursor = pos + len;
                 }
                 None => {
-                    result.push((remaining, None));
+                    result.push((&text[cursor..], None));
                     break;
                 }
             }
@@ -922,6 +941,38 @@ impl BpeTokenizer {
                 }
             }
         }
+    }
+
+    /// Raw bytes a token stands for (empty for ids outside the vocabulary). For
+    /// byte-level vocabularies the GPT-2 characters are mapped back to bytes, so a
+    /// token can be part of a multi-byte UTF-8 character; special tokens give their text.
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let Some(piece) = self.vocab.get(id as usize) else { return Vec::new() };
+        if !self.byte_level || self.special_tokens.iter().any(|(_, s)| *s == id) {
+            return piece.as_bytes().to_vec();
+        }
+        piece.chars().map(|ch| self.char_to_byte.get(&ch).copied().unwrap_or(b'?')).collect()
+    }
+
+    /// [`token_bytes`](Self::token_bytes) of every id, in id order.
+    pub fn vocab_bytes(&self) -> Vec<Vec<u8>> {
+        (0..self.vocab.len() as u32).map(|i| self.token_bytes(i)).collect()
+    }
+
+    /// Whether `id` is a special (added, control) token.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special_tokens.iter().any(|(_, s)| *s == id)
+    }
+
+    /// True if `id` is a control token (chat-turn markers, end of text): never shown as text,
+    /// and never produced from text a user wrote (see [`Self::special_texts`]).
+    pub fn is_control(&self, id: u32) -> bool {
+        self.control.binary_search(&id).is_ok()
+    }
+
+    /// Text of every token that [`Self::encode`] matches verbatim in its input, longest first.
+    pub fn special_texts(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.special_tokens.iter().map(|(t, id)| (t.as_str(), *id))
     }
 
     /// Decode a sequence of token IDs back to a string.
@@ -1115,7 +1166,70 @@ impl BpeTokenizer {
     /// Repeatedly finds the adjacent pair with the highest priority (lowest
     /// rank index) and merges all occurrences, until no applicable merge
     /// remains or only one token is left.
-    fn apply_merges(&self, mut tokens: Vec<String>) -> Vec<String> {
+    /// Byte-pair merges of one word, lowest rank first and leftmost first among equal ranks
+    /// (llama.cpp `llm_tokenizer_bpe_session`: a priority queue of adjacent pairs over a linked
+    /// list of symbols). O(n log n) in the word length; the per-round rescan it replaces was
+    /// O(n x rounds), so one long word of a request held a core for seconds to minutes.
+    fn apply_merges(&self, tokens: Vec<String>) -> Vec<String> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let n = tokens.len();
+        if n < 2 {
+            return tokens;
+        }
+        let mut sym: Vec<String> = tokens;
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut alive = vec![true; n];
+        // Version of each symbol: bumped when it grows, so queued pairs that saw the old text are skipped.
+        let mut ver = vec![0u32; n];
+        let mut key = (String::new(), String::new());
+        let rank_of = |a: &str, b: &str, key: &mut (String, String)| -> Option<usize> {
+            key.0.clear();
+            key.0.push_str(a);
+            key.1.clear();
+            key.1.push_str(b);
+            self.merge_ranks.get(&*key).copied()
+        };
+        // (rank, left, right, version of left, version of right)
+        let mut heap: BinaryHeap<Reverse<(usize, usize, usize, u32, u32)>> = BinaryHeap::with_capacity(n);
+        for i in 0..n - 1 {
+            if let Some(r) = rank_of(&sym[i], &sym[i + 1], &mut key) {
+                heap.push(Reverse((r, i, i + 1, 0, 0)));
+            }
+        }
+        while let Some(Reverse((_, l, r, vl, vr))) = heap.pop() {
+            if !alive[l] || !alive[r] || next[l] != r || ver[l] != vl || ver[r] != vr {
+                continue;
+            }
+            let right = std::mem::take(&mut sym[r]);
+            sym[l].push_str(&right);
+            alive[r] = false;
+            ver[l] += 1;
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+            }
+            let p = prev[l];
+            if p < n {
+                if let Some(rk) = rank_of(&sym[p], &sym[l], &mut key) {
+                    heap.push(Reverse((rk, p, l, ver[p], ver[l])));
+                }
+            }
+            let q = next[l];
+            if q < n {
+                if let Some(rk) = rank_of(&sym[l], &sym[q], &mut key) {
+                    heap.push(Reverse((rk, l, q, ver[l], ver[q])));
+                }
+            }
+        }
+        sym.into_iter().zip(alive).filter_map(|(s, a)| a.then_some(s)).collect()
+    }
+
+    /// The previous merge loop (rescan every pair per round, merge every occurrence of the
+    /// best pair): kept as the oracle of [`apply_merges`](Self::apply_merges).
+    #[cfg(test)]
+    fn apply_merges_rescan(&self, mut tokens: Vec<String>) -> Vec<String> {
         loop {
             if tokens.len() < 2 {
                 break;
@@ -1288,6 +1402,146 @@ mod tests {
             merge_strs.join(","),
             added_tokens.join(","),
         )
+    }
+
+    /// Deterministic xorshift for the merge tests.
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// A well-formed table over the letters a..p: every pair of letters (shuffled ranks),
+    /// then 4000 random pairs of those pairs. Every merge uses tokens made by earlier ranks.
+    fn layered_merges(seed: u64) -> Vec<(String, String)> {
+        let mut s = seed;
+        let letters: Vec<String> = (b'a'..=b'p').map(|b| (b as char).to_string()).collect();
+        let mut first: Vec<(String, String)> = Vec::new();
+        for a in &letters {
+            for b in &letters {
+                first.push((a.clone(), b.clone()));
+            }
+        }
+        for i in (1..first.len()).rev() {
+            let j = (xorshift(&mut s) % (i as u64 + 1)) as usize;
+            first.swap(i, j);
+        }
+        let pairs: Vec<String> = first.iter().map(|(a, b)| format!("{a}{b}")).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = first.clone();
+        while out.len() < first.len() + 4000 {
+            let a = &pairs[(xorshift(&mut s) % pairs.len() as u64) as usize];
+            let b = &pairs[(xorshift(&mut s) % pairs.len() as u64) as usize];
+            if seen.insert(format!("{a} {b}")) {
+                out.push((a.clone(), b.clone()));
+            }
+        }
+        out
+    }
+
+    fn layered_tokenizer(seed: u64) -> BpeTokenizer {
+        let merges = layered_merges(seed);
+        let refs: Vec<(&str, &str)> = merges.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        BpeTokenizer::from_json(&make_char_tokenizer_json(&refs, &[])).unwrap()
+    }
+
+    fn random_word(s: &mut u64, len: usize, alphabet: u64) -> Vec<String> {
+        (0..len).map(|_| ((b'a' + (xorshift(s) % alphabet) as u8) as char).to_string()).collect()
+    }
+
+    // The priority-queue merge gives the same symbols as the old rescan loop on well-formed
+    // tables: random words, words of one or two letters (overlapping pairs), every length 0..64.
+    #[test]
+    fn bpe_queue_merges_equal_the_rescan_loop() {
+        for seed in [1u64, 7, 99] {
+            let tok = layered_tokenizer(seed);
+            let mut s = seed * 7919 + 1;
+            for case in 0..600 {
+                let len = if case < 65 { case } else { (xorshift(&mut s) % 400) as usize };
+                let alphabet = [16u64, 2, 1][case % 3];
+                let w = random_word(&mut s, len, alphabet);
+                assert_eq!(tok.apply_merges(w.clone()), tok.apply_merges_rescan(w.clone()), "seed {seed} case {case} {w:?}");
+            }
+        }
+    }
+
+    // Hostile input: one long word (no space or punctuation splits it). The rescan loop took
+    // O(length x rounds) with two string clones per pair and round: 4.2 s for this word in
+    // release (12-21; longer words grow quadratically), the queue takes milliseconds.
+    #[test]
+    fn bpe_long_word_is_fast() {
+        let tok = layered_tokenizer(3);
+        let mut s = 12345u64;
+        let word: String = random_word(&mut s, 100_000, 16).concat();
+        let t = std::time::Instant::now();
+        let ids = tok.encode(&word);
+        let took = t.elapsed();
+        assert!(!ids.is_empty() && ids.len() < word.len());
+        assert!(took.as_secs_f64() < 1.0, "100k-letter word took {took:?}");
+    }
+
+    // Hostile input: text made of special-token texts. Splitting searched every special text
+    // again after each match (quadratic: 531 s for this 1 MB text on 12-21, release); now each
+    // search moves forward only. Same segments as
+    // the old way on mixed text.
+    #[test]
+    fn special_split_is_linear_and_unchanged() {
+        let specials: Vec<(String, u32)> = (0..20).map(|i| (format!("<|sp{i}|>"), 100 + i)).collect();
+        let sp: Vec<(&str, u32, &str)> = specials.iter().map(|(t, id)| (t.as_str(), *id, "")).collect();
+        let mut tok = BpeTokenizer::from_json(&make_char_tokenizer_json(&[], &sp)).unwrap();
+        // A text that is a prefix of a longer one: the longest wins at the same position.
+        tok.special_tokens.push(("<|sp1".into(), 200));
+        tok.special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let old = |text: &str| -> Vec<(String, Option<u32>)> {
+            let mut out = Vec::new();
+            let mut remaining = text;
+            while !remaining.is_empty() {
+                let mut e: Option<(usize, usize, u32)> = None;
+                for (t, id) in &tok.special_tokens {
+                    if let Some(pos) = remaining.find(t.as_str()) {
+                        if e.is_none_or(|(p, l, _)| pos < p || (pos == p && t.len() > l)) {
+                            e = Some((pos, t.len(), *id));
+                        }
+                    }
+                }
+                match e {
+                    Some((pos, len, id)) => {
+                        if pos > 0 {
+                            out.push((remaining[..pos].to_string(), None));
+                        }
+                        out.push((remaining[pos..pos + len].to_string(), Some(id)));
+                        remaining = &remaining[pos + len..];
+                    }
+                    None => {
+                        out.push((remaining.to_string(), None));
+                        break;
+                    }
+                }
+            }
+            out
+        };
+        let new = |text: &str| -> Vec<(String, Option<u32>)> {
+            tok.split_special_tokens(text).into_iter().map(|(s, id)| (s.to_string(), id)).collect()
+        };
+        let mut s = 5u64;
+        for _ in 0..300 {
+            let mut text = String::new();
+            for _ in 0..(xorshift(&mut s) % 30) {
+                match xorshift(&mut s) % 4 {
+                    0 => text.push_str(&specials[(xorshift(&mut s) % 20) as usize].0),
+                    1 => text.push_str("<|sp1"),
+                    2 => text.push('é'),
+                    _ => text.push_str("ab <|"),
+                }
+            }
+            assert_eq!(new(&text), old(&text), "{text:?}");
+        }
+        let bomb = "<|sp7|>".repeat(150_000); // ~1 MB, the server's body limit
+        let t = std::time::Instant::now();
+        let ids = tok.encode(&bomb);
+        assert_eq!(ids.len(), 150_000);
+        assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
     }
 
     #[test]

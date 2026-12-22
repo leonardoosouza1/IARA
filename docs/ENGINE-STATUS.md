@@ -9,6 +9,22 @@ Status words:
   **GPU-tested (gfx942)**: it also passed on an MI300X. Where only one is named, the other was not run.
 - **missing**: not in `main`.
 
+## Models
+
+| Model | Run | Train | Status |
+|---|---|---|---|
+| Qwen3-4B, GGUF Q4_K_M | yes | no | checked against llama.cpp and an exact forward pass |
+| Qwen2.5-0.5B and 1.5B, GGUF (Q4_K_M, Q5_K_M) | yes | no | measured against llama.cpp on the same files |
+| Qwen2.5-0.5B and 1.5B, Hugging Face (bf16, q8_0, q4_0) | yes | fine-tuning: LoRA or all weights | checked; gradients compared with an independent 64-bit model |
+| Qwen2.5-7B-Instruct, GGUF Q4_K_M | yes, on the MI300X | LoRA tried on the MI300X, correctness there not checked | speed measured; answers not reviewed |
+| Llama 3 / 3.1 8B, GGUF | should load | no | only the file layout is tested; no real file tried |
+| BRASA 9.4 M to 177 M (byte-level) | yes | from scratch | see [BRASA.md](BRASA.md) |
+
+Not supported: Mistral, Gemma, Llama 2, mixture-of-experts, several GPUs. GGUF types that run on the GPU: Q4_K, Q5_K,
+Q6_K, Q4_0, Q5_0, Q8_0, F16, BF16, F32. Other types are refused with an error that names them.
+
+## Capabilities
+
 | Capability | Status | Tests |
 |---|---|---|
 | Load safetensors (Qwen2.5/Qwen3, Hugging Face folder) for `iara serve` | implemented, GPU-tested (gfx1030) | server smoke tests: greedy answers of the old and new server identical |
@@ -45,7 +61,10 @@ Status words:
 | A training step of a model with block or copy tables refuses to launch without the tables of every step of its window | implemented, CPU-tested | `arch::tests::training_steps_need_their_tables` |
 | Byte bank (`.bmem`, suffix array, pins, navigation) with a hostile-length reader | implemented, CPU-tested | `byte_memory.rs` tests |
 | `iara-versus` (head-to-head with llama.cpp: speed, greedy ids, teacher-forced logits, load phases) | implemented, used for the README measurements | `crates/iara-cli/src/bin/iara-versus.rs` |
-| Batched decoding of many sequences for `iara serve` | missing (on a working branch: correct, slower than one sequence at a time) | |
+| Slots server for Qwen (`iara serve --slots N`, 1–16): continuous batching, grammar, JSON schema, logprobs, context shift, `/tokenize`, `/slots`, `/metrics`, per-address limits | implemented, CPU-tested, GPU-tested (gfx1030) | `token_server/tests.rs`, `token_sched/tests.rs`, `engine_fault_health.rs`; limits and their tests in [LLAMACPP-ARCHITECTURE.md](LLAMACPP-ARCHITECTURE.md#3b-limits-against-hostile-requests) |
+| Batched decoding of many sequences (`decode_batch`) | implemented, GPU-tested (gfx1030) | `parity_gpu.rs`, `single_seq_golden.rs`: each checked sequence equals the single-sequence path |
+| Attention of all rows in one launch (`--multi-attn-rows`), fused step for up to 4 rows (`--multi-fused`), both off by default | implemented, GPU-tested (gfx1030) | `parity_gpu.rs` (rows at different positions, after int8 prompts, forced cancels); speed in [PERFORMANCE.md](PERFORMANCE.md#2-many-clients-consumer-card) |
+| BRASA fused generation step (`--fused step --device-pick`: one launch per byte, byte picked on the GPU), off by default | implemented, GPU-tested (gfx1030) | same bytes as the default path, greedy and sampled; cancel recovery tests |
 | Profiles with the AMD tools | not run on the RX 6750 XT (unsupported by the counter tools; a counter run coincided with a GPU hang); to be run on an MI300X | |
 | Multi-GPU, tensor parallel | missing | |
 
@@ -68,3 +87,35 @@ back with the hostile-input reader and dequantizes them.
 
 Everything that multiplies on the device needs a GPU: `cargo test --release --features gpu-tests -p <crate> --test <name>`,
 one test binary per process for new kernels.
+
+## Crates
+
+| Crate | Job |
+|---|---|
+| `iara-hip`, `iara-kernels`, `iara-tensor` | GPU access, HIP kernels, tensors |
+| `iara-contract` | pre- and postconditions checked before launches, copies and file reads |
+| `iara-nn`, `iara-optim`, `iara-train` | layers, AdamW, training loop |
+| `iara-data`, `iara-ckpt` | text, tokenizer, safetensors and GGUF files |
+| `iara-serve` | GGUF and Hugging Face inference, sampler, grammars, HTTP servers |
+| `iara-finetune` | LoRA and full fine-tuning of Qwen2.5 |
+| `iara-brasa` | the byte-level model |
+| `iara-cli` | the `iara` command and `iara-versus`, the head-to-head tool |
+
+## Roadmap
+
+- [x] Training from scratch in fp16 and bf16, with checkpoints
+- [x] 4-bit inference ahead of llama.cpp for one user on the RX 6750 XT
+- [x] Fine-tuning of Qwen2.5
+- [x] Faster MI300X training and cached BRASA generation
+- [x] llama.cpp's sampler chain, a hardened server and hostile-file readers
+- [x] A whole-model CPU oracle that checks BRASA on the GPU
+- [x] A llama.cpp-style server with continuous batching, ahead of `llama-server` at 16 clients with an opt-in option
+- [ ] Make the faster batched path the default, win at 2 to 4 clients, and close the gap to llama.cpp and vLLM on the MI300X
+- [ ] Load as fast as llama.cpp (0.83 to 1.0 s against 0.62 s on Qwen3-4B)
+- [x] BRASA V2: design chosen with three seeds
+- [ ] Finish the large V2 run (254,000 steps planned; stopped at 216,000 when the rented card was gone)
+- [x] BRASA that answers in Brazilian Portuguese, stops by itself and says when a passage lacks the answer
+- [ ] BRASA whose conversation answers are mostly correct (30.7 % today, strict judge)
+- [x] Byte bank on the GPU: build, search, pins, cached reading
+- [ ] Byte bank that helps conversation, not only short facts (31 % on never-taught facts today)
+- [ ] Train the next BRASA with the norm gains starting at 1, once more seeds confirm it

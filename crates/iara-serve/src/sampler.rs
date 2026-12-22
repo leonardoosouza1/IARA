@@ -832,6 +832,21 @@ impl SamplerChain {
             && p.dynatemp_range <= 0.0
     }
 
+    /// Natural log probabilities of the last draw: that of `picked` and the `n` most likely
+    /// `(id, logprob)` (ties: lower id first), over the candidates the chain drew from after its
+    /// stages (llama.cpp `post_sampling_probs`). The plain greedy path draws only the most likely
+    /// token, with probability 1.
+    pub fn drawn_probs(&self, picked: u32, n: usize) -> (f32, Vec<(u32, f32)>) {
+        if self.is_plain_greedy() {
+            return (0.0, if n > 0 { vec![(picked, 0.0)] } else { Vec::new() });
+        }
+        let mut c: Vec<(u32, f32)> = self.cur.data.iter().filter(|c| c.p > 0.0).map(|c| (c.id, c.p)).collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let lp = c.iter().find(|x| x.0 == picked).map_or(f32::NEG_INFINITY, |x| x.1.ln());
+        c.truncate(n);
+        (lp, c.into_iter().map(|(i, p)| (i, p.ln())).collect())
+    }
+
     /// Record a token of the context (prompt or generated): penalties and DRY see it.
     pub fn accept(&mut self, token: u32) {
         self.penalties.accept(token);

@@ -2385,6 +2385,14 @@ impl GpuContext {
         unsafe { crate::stream::stream_synchronize(ptr::null_mut()) }
     }
 
+    /// Copy raw bytes from device to host (blocking).
+    ///
+    /// # Safety
+    /// `device` must point to at least `host.len()` valid bytes.
+    pub unsafe fn copy_d2h_bytes(&self, device: GpuPtr, host: &mut [u8]) -> Result<()> {
+        unsafe { crate::memory::hip_d2h(host, device.0 as *const u8) }
+    }
+
     /// Copy `host.len()` u16 values from host to device.
     ///
     /// # Safety

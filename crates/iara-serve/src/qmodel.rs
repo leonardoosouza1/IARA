@@ -19,6 +19,9 @@ use crate::qpack::{self, QType};
 use crate::pack_cache::{self, CacheKey, CacheMode, PlanEntry};
 use crate::staging::Staging;
 
+pub mod seqs;
+use seqs::{MultiBuffers, SeqSlot};
+
 /// Architecture parameters of a decoder-only transformer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -616,6 +619,8 @@ pub struct QuantModel {
     step_kernel: [&'static str; 2],
     /// The same for the multi-token step.
     verify_kernel: [&'static str; 2],
+    /// The same for the batched step over several sequences (`multi_fused`).
+    rows_kernel: [&'static str; 2],
     /// Workgroups of the single-launch step (0 = separate kernels).
     pub step_groups: usize,
     /// Optional workgroup count by context position, `(from_pos, groups)` sorted by
@@ -626,6 +631,8 @@ pub struct QuantModel {
     step_seconds: f64,
     /// The same for a step of [`VERIFY_TOKENS`] tokens.
     verify_seconds: f64,
+    /// The same for the batched step over several sequences (`multi_fused`).
+    rows_seconds: f64,
     /// Position from which the long-context variant of the step is used.
     pub long_context: usize,
     /// Launches of the single-launch step that were cancelled because not all its
@@ -650,14 +657,36 @@ pub struct QuantModel {
     /// every consumer of an input has an int8 kernel. Off by default: the activations are
     /// rounded per block of 32 columns, so logits differ from the f16 path.
     pub int8_prompt: bool,
-    /// Whether the batch input currently in `xb`/`xs` is int8 (set by `queue_batch`).
-    batch_int8: bool,
     /// When set, every launch is followed by a sync and timed per kernel.
     pub profile: Option<HashMap<&'static str, (u64, f64)>>,
     /// Where the load spent its time and host memory (cumulative), for measurements.
     pub load_phases: Vec<LoadPhase>,
     /// Breakdown of the `weights` phase of the load (see [`LoadStats`]).
     pub load_stats: LoadStats,
+    /// Caches of every sequence (empty until `set_sequences`); the entry of the active
+    /// one is stale while it is active (its buffers are the fields above).
+    seqs: Vec<SeqSlot>,
+    /// Sequence whose buffers are `kv`, `steps`, `len`, `dirty`.
+    active: usize,
+    /// Buffers of `decode_batch`, allocated by `set_sequences`.
+    multi: Option<MultiBuffers>,
+    /// When set, `decode_batch` times its phases (wall clock, one extra sync per step before
+    /// the logits copy); `None` (default) leaves the step as it is.
+    pub multi_phases: Option<seqs::MultiPhases>,
+    /// `decode_batch` runs the attention of all its rows in one launch per layer
+    /// (`qd_attn_rows`, the jobs of `qi_attn` for each row) instead of a RoPE and an
+    /// attention launch per row. Off by default.
+    pub multi_attn_rows: bool,
+    /// `decode_batch` with fewer rows than this runs each row on the single-sequence
+    /// path. 0 (default) = never.
+    pub multi_single_below: usize,
+    /// `decode_batch` of at most [`VERIFY_TOKENS`] rows runs as ONE single-launch step for
+    /// all of them (`qv_rows_step_*`: the K-token step with each token in its own sequence),
+    /// on the buffers of `verify_greedy`. A cancelled launch is relaunched up to
+    /// `step_retries` times, then the step runs on the batched kernels. Off by default.
+    pub multi_fused: bool,
+    /// Buffers of `multi_attn_rows`, allocated on its first use.
+    multi_rows: Option<seqs::RowBuffers>,
 }
 
 /// What the `weights` phase of a load did with its time.
@@ -725,9 +754,9 @@ pub fn step_family(used: &[QType]) -> &'static str {
     }
 }
 
-/// `qi_step_*` and `qv_step_*` kernels (short, long context) that cover every encoding
-/// the model uses; with `generic` the all-encodings family.
-fn step_kernels_for(layers: &[QLayer], embed: DevMatrix, head: DevMatrix, d_head: usize, generic: bool) -> [[&'static str; 2]; 2] {
+/// `qi_step_*`, `qv_step_*` and `qv_rows_step_*` kernels (short, long context) that cover
+/// every encoding the model uses; with `generic` the all-encodings family.
+fn step_kernels_for(layers: &[QLayer], embed: DevMatrix, head: DevMatrix, d_head: usize, generic: bool) -> [[&'static str; 2]; 3] {
     let mut used: Vec<QType> = layers.iter().flat_map(|l| [l.q.q, l.k.q, l.v.q, l.o.q, l.gate.q, l.up.q, l.down.q]).collect();
     used.extend([embed.q, head.q]);
     let family = if generic { "step_any" } else { step_family(&used) };
@@ -735,10 +764,12 @@ fn step_kernels_for(layers: &[QLayer], embed: DevMatrix, head: DevMatrix, d_head
         ($n:literal) => {
             if d_head == 128 {
                 [[concat!("qi_", $n, "_128"), concat!("qi_", $n, "_128_long")],
-                 [concat!("qv_", $n, "_128"), concat!("qv_", $n, "_128_long")]]
+                 [concat!("qv_", $n, "_128"), concat!("qv_", $n, "_128_long")],
+                 [concat!("qv_rows_", $n, "_128"), concat!("qv_rows_", $n, "_128_long")]]
             } else {
                 [[concat!("qi_", $n, "_64"), concat!("qi_", $n, "_64_long")],
-                 [concat!("qv_", $n, "_64"), concat!("qv_", $n, "_64_long")]]
+                 [concat!("qv_", $n, "_64"), concat!("qv_", $n, "_64_long")],
+                 [concat!("qv_rows_", $n, "_64"), concat!("qv_rows_", $n, "_64_long")]]
             }
         };
     }
@@ -891,6 +922,18 @@ pub fn parse_step_table(text: &str) -> Result<(Option<String>, Vec<StepEntry>), 
     }
     check_step_table(&t)?;
     Ok((card, t))
+}
+
+/// Workgroups of the single-launch step at `pos` for `step_groups` and the step table.
+/// Panics above [`MAX_STEP_GROUPS`]: the partial-result buffers are sized for that many
+/// (the table is checked when set; the plain count is a public field).
+fn groups_at(step_groups: usize, table: &[StepEntry], pos: usize) -> usize {
+    if step_groups == 0 {
+        return 0;
+    }
+    let g = table.iter().rev().find(|e| e.from <= pos).map_or(step_groups, |e| e.groups);
+    assert!(g <= MAX_STEP_GROUPS, "{g} step workgroups: at most {MAX_STEP_GROUPS}");
+    g
 }
 
 /// Bytes of the buffer for partial attention results.
@@ -1476,7 +1519,7 @@ impl QuantModel {
         let [bx, bqkv, bq, batt, bgu, bxb, bxs] = BatchBuffers::sizes(&cfg).map(|b| sa.take(b));
         let [vs, vx, vnb, vqkv, vatt, vatt16, vh, vh16, vlogits, vpart, vdesc] =
             VerifyBuffers::sizes(&cfg, max_seq, wave).map(|b| sa.take(b));
-        let [step_kernel, verify_kernel] = step_kernels_for(&layers, embed, head, cfg.d_head, false);
+        let [step_kernel, verify_kernel, rows_kernel] = step_kernels_for(&layers, embed, head, cfg.d_head, false);
         let mut me = Self {
             batch: BatchBuffers { x: bx, qkv: bqkv, q: bq, att: batt, gu: bgu, xb: bxb, xs: bxs },
             verify: VerifyBuffers {
@@ -1512,11 +1555,13 @@ impl QuantModel {
             len: 0,
             step_kernel,
             verify_kernel,
+            rows_kernel,
             step_groups: STEP_GROUPS,
             step_table: Vec::new(),
             long_context: 1024,
             step_seconds: 0.0,
             verify_seconds: 0.0,
+            rows_seconds: 0.0,
             cancelled_steps: 0,
             fallback_steps: 0,
             step_retries: 0,
@@ -1524,10 +1569,17 @@ impl QuantModel {
             tuning: WaveTuning::default(),
             min_batch: 3,
             int8_prompt: false,
-            batch_int8: false,
             profile: None,
             load_phases: Vec::new(),
             load_stats: stats,
+            seqs: Vec::new(),
+            active: 0,
+            multi: None,
+            multi_phases: None,
+            multi_attn_rows: false,
+            multi_fused: false,
+            multi_single_below: 0,
+            multi_rows: None,
         };
         // SAFETY: each token's counters are the first ATTN_COUNTERS words of its part buffer.
         unsafe {
@@ -1549,11 +1601,13 @@ impl QuantModel {
     /// the smallest one that covers the model's encodings. For tests and measurements:
     /// both give the same bits.
     pub fn use_generic_step(&mut self, generic: bool) {
-        let [s, v] = step_kernels_for(&self.layers, self.embed, self.head, self.cfg.d_head, generic);
+        let [s, v, r] = step_kernels_for(&self.layers, self.embed, self.head, self.cfg.d_head, generic);
         self.step_kernel = s;
         self.verify_kernel = v;
+        self.rows_kernel = r;
         self.step_seconds = 0.0;
         self.verify_seconds = 0.0;
+        self.rows_seconds = 0.0;
     }
 
     /// Use a measured workgroup count per context position for the single-launch step
@@ -1568,15 +1622,13 @@ impl QuantModel {
         self.step_table = table.to_vec();
         self.step_seconds = 0.0;
         self.verify_seconds = 0.0;
+        self.rows_seconds = 0.0;
         Ok(())
     }
 
     /// Workgroups of the single-launch step at position `pos` (0 = separate kernels).
     pub fn step_groups_at(&self, pos: usize) -> usize {
-        if self.step_groups == 0 {
-            return 0;
-        }
-        self.step_table.iter().rev().find(|e| e.from <= pos).map_or(self.step_groups, |e| e.groups)
+        groups_at(self.step_groups, &self.step_table, pos)
     }
 
     /// Whether the step at position `pos` uses the long-context attention variant.
@@ -1790,9 +1842,11 @@ impl QuantModel {
         self.queue_head();
     }
 
-    /// `Y[t][col] = X[t] * W^T` for the batch currently in `xb`.
+    /// `Y[t][col] = X[t] * W^T` for the batch currently in `xb`; `int8`: `xb` holds the int8
+    /// form of the input (`qb_input8`), else f16 (`qb_input`). Passed by the caller that wrote
+    /// the input, so no state crosses calls.
     #[allow(clippy::too_many_arguments)]
-    fn batch_mul(&mut self, tag: &'static str, w: DevMatrix, cols: usize, t: usize, rows: usize, bias: GpuPtr,
+    fn batch_mul(&mut self, tag: &'static str, int8: bool, w: DevMatrix, cols: usize, t: usize, rows: usize, bias: GpuPtr,
                  y: GpuPtr, ldy: usize, add: bool) {
         let names = match w.q {
             QType::Q4K => ["qb_mul_q4k", "qb_mul_q4k_split"],
@@ -1807,7 +1861,7 @@ impl QuantModel {
         let tiles = t.div_ceil(TOKEN_TILE);
         // Few tokens: several waves share a token tile (`QB_SPLIT`).
         let split = tiles <= self.tuning.split_tiles;
-        let names = if self.batch_int8 { int8_kernels(w.q).expect("int8 input for a matrix without an int8 kernel") } else { names };
+        let names = if int8 { int8_kernels(w.q).expect("int8 input for a matrix without an int8 kernel") } else { names };
         let name = names[split as usize];
         let waves = if split { tiles.min(2) } else { tiles.min(self.tuning.batch) };
         let lanes = waves * self.wave * if split { 4 } else { 1 };
@@ -1841,22 +1895,24 @@ impl QuantModel {
         for l in 0..self.layers.len() {
             let y = self.layers[l];
             // `users`: the matrices that read this input; int8 only if all of them can.
-            let input = |me: &mut Self, a: GpuPtr, wn: GpuPtr, cols: usize, mode: i32, users: &[DevMatrix]| {
-                me.batch_int8 = me.int8_prompt && qint8::supports_cols(cols)
+            // Returns whether it wrote the int8 form (the products that read it are told so).
+            let input = |me: &mut Self, a: GpuPtr, wn: GpuPtr, cols: usize, mode: i32, users: &[DevMatrix]| -> bool {
+                let int8 = me.int8_prompt && qint8::supports_cols(cols)
                     && users.iter().all(|u| int8_kernels(u.q).is_some());
-                if me.batch_int8 {
+                if int8 {
                     assert!(qint8::xb_bytes(cols, tp) <= sizes[5] && qint8::xs_bytes(cols, tp) <= sizes[6], "int8 input {cols} x {tp} exceeds the batch buffers");
                 }
-                let name = if me.batch_int8 { "qb_input8" } else { "qb_input" };
+                let name = if int8 { "qb_input8" } else { "qb_input" };
                 me.launch(name, "b_input", tp, 256, Args::new()
                     .ptr(f(a)).ptr(f(wn)).f32(c.eps).dim(cols).dim(t).i32(mode).ptr_mut(m(b.xb)).ptr_mut(m(b.xs)));
+                int8
             };
             let col = |p: GpuPtr, n: usize| if p.is_null() { p } else { offset(p, n * 4) };
-            input(self, b.x, y.norm_in, d, 0, &[y.q, y.k, y.v]);
+            let i8 = input(self, b.x, y.norm_in, d, 0, &[y.q, y.k, y.v]);
             let ld = q + 2 * k;
-            self.batch_mul("b_qkv", y.q, d, t, q, y.bias, b.qkv, ld, false);
-            self.batch_mul("b_qkv", y.k, d, t, k, col(y.bias, q), offset(b.qkv, q * 4), ld, false);
-            self.batch_mul("b_qkv", y.v, d, t, k, col(y.bias, q + k), offset(b.qkv, (q + k) * 4), ld, false);
+            self.batch_mul("b_qkv", i8, y.q, d, t, q, y.bias, b.qkv, ld, false);
+            self.batch_mul("b_qkv", i8, y.k, d, t, k, col(y.bias, q), offset(b.qkv, q * 4), ld, false);
+            self.batch_mul("b_qkv", i8, y.v, d, t, k, col(y.bias, q + k), offset(b.qkv, (q + k) * 4), ld, false);
             let kc = offset(self.kv, l * kv_layer);
             let vc = offset(kc, kv_layer / 2);
             self.launch("qb_rope", "b_rope", t * (c.n_heads + c.n_kv_heads), 128.max(c.d_head), Args::new()
@@ -1874,13 +1930,13 @@ impl QuantModel {
                 self.launch("qb_attn", "b_attn", c.n_heads * t.div_ceil(w).div_ceil(attn_waves), attn_waves * w, Args::new()
                     .ptr(f(b.q)).ptr(f(kc)).ptr(f(vc)).dim(dims).dim(self.max_seq).dim(pos).dim(t).ptr_mut(m(b.att)));
             }
-            input(self, b.att, null, q, 2, &[y.o]);
-            self.batch_mul("b_out", y.o, q, t, d, null, b.x, d, true);
-            input(self, b.x, y.norm_ffn, d, 0, &[y.gate, y.up]);
-            self.batch_mul("b_gate_up", y.gate, d, t, ff, null, b.gu, 2 * ff, false);
-            self.batch_mul("b_gate_up", y.up, d, t, ff, null, offset(b.gu, ff * 4), 2 * ff, false);
-            input(self, b.gu, null, ff, 1, &[y.down]);
-            self.batch_mul("b_down", y.down, ff, t, d, null, b.x, d, true);
+            let i8 = input(self, b.att, null, q, 2, &[y.o]);
+            self.batch_mul("b_out", i8, y.o, q, t, d, null, b.x, d, true);
+            let i8 = input(self, b.x, y.norm_ffn, d, 0, &[y.gate, y.up]);
+            self.batch_mul("b_gate_up", i8, y.gate, d, t, ff, null, b.gu, 2 * ff, false);
+            self.batch_mul("b_gate_up", i8, y.up, d, t, ff, null, offset(b.gu, ff * 4), 2 * ff, false);
+            let i8 = input(self, b.gu, null, ff, 1, &[y.down]);
+            self.batch_mul("b_down", i8, y.down, ff, t, d, null, b.x, d, true);
         }
         self.len += t;
         if last {
@@ -1994,6 +2050,23 @@ impl QuantModel {
         v
     }
 
+    /// Logits after the last cached token, into `out` (`vocab` floats).
+    pub fn read_logits_into(&mut self, out: &mut [f32]) -> Result<(), String> {
+        if out.len() != self.cfg.vocab {
+            return Err(format!("logits buffer holds {}, the vocabulary is {}", out.len(), self.cfg.vocab));
+        }
+        // SAFETY: `logits` holds at least `vocab` floats.
+        unsafe { self.gpu.copy_d2h(self.logits, out).map_err(|e| e.to_string()) }
+    }
+
+    /// After a failed request: wait for the queued GPU work, forget the sequence and wait
+    /// again. An error means the device no longer answers.
+    pub fn recover(&mut self) -> Result<(), String> {
+        self.gpu.synchronize().map_err(|e| e.to_string())?;
+        self.reset()?;
+        self.gpu.synchronize().map_err(|e| e.to_string())
+    }
+
     /// Block until all queued GPU work is done.
     pub fn synchronize(&self) {
         self.gpu.synchronize().expect("sync");
@@ -2015,6 +2088,16 @@ impl Drop for QuantModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_groups_follow_the_table_and_stay_bounded() {
+        let t = [StepEntry { from: 0, groups: 64, long: None }, StepEntry { from: 2048, groups: 128, long: None }];
+        assert_eq!(groups_at(0, &t, 5000), 0);
+        assert_eq!(groups_at(88, &[], 10), 88);
+        assert_eq!((groups_at(88, &t, 10), groups_at(88, &t, 3000)), (64, 128));
+        assert_eq!(groups_at(MAX_STEP_GROUPS, &[], 0), MAX_STEP_GROUPS);
+        assert!(std::panic::catch_unwind(|| groups_at(MAX_STEP_GROUPS + 1, &[], 0)).is_err());
+    }
 
     #[test]
     fn unpermute_inverts_the_converter() {

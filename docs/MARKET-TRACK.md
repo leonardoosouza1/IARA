@@ -232,7 +232,7 @@ To prove IARA is faster than PyTorch+ROCm, measure:
 
 ---
 
-## 7. Downloading Models (Needs Leonardo's OK)
+## 7. Downloading Models (not done yet)
 
 To fine-tune, we need to download model weights:
 

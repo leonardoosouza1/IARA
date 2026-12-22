@@ -110,6 +110,11 @@ pub struct Job {
     pub deadline: Instant,
     /// Where text goes; a closed receiver cancels the request.
     pub events: Sender<Event>,
+    /// Grammar over bytes (token `i` = byte `i`): masks the logits, and the answer
+    /// ends (`stop`) once the grammar is complete.
+    pub constraint: Option<Box<dyn crate::token_sched::Constraint>>,
+    /// The request's place in its identities' ledgers, released when the engine drops the job.
+    pub guards: crate::key_limits::Guards,
 }
 
 struct Active {
@@ -149,6 +154,9 @@ pub struct Metrics {
     pub prompt_seconds: f64,
     /// Seconds spent generating (`tokens_predicted_seconds_total`).
     pub generation_seconds: f64,
+    /// The engine panicked: no request is served any more
+    /// ([`ENGINE_FAULT`](crate::token_sched::ENGINE_FAULT)).
+    pub engine_fault: bool,
 }
 
 /// Slots over a [`ByteEngine`].
@@ -161,13 +169,15 @@ pub struct Scheduler<E: ByteEngine> {
     /// Running totals.
     pub metrics: Metrics,
     piece: String,
+    /// Logits after a grammar mask.
+    masked: Vec<f32>,
 }
 
 impl<E: ByteEngine> Scheduler<E> {
     /// Slots over `engine`; prompts that extend a slot by at most `reuse_max` bytes reuse it.
     pub fn new(engine: E, reuse_max: usize) -> Self {
         let n = engine.slots();
-        Self { engine, active: (0..n).map(|_| None).collect(), feed: vec![None; n], reuse_max, metrics: Metrics::default(), piece: String::new() }
+        Self { engine, active: (0..n).map(|_| None).collect(), feed: vec![None; n], reuse_max, metrics: Metrics::default(), piece: String::new(), masked: Vec::with_capacity(256) }
     }
 
     /// The engine.
@@ -208,6 +218,10 @@ impl<E: ByteEngine> Scheduler<E> {
             job.prompt.push(b'\n');
         }
         let Some((slot, reused)) = self.choose(&job.prompt) else { return Err(job) };
+        if self.metrics.engine_fault {
+            let _ = job.events.send(Event::Done(finish(FinishReason::Error(crate::token_sched::ENGINE_FAULT.into()), &job, 0, 0, Instant::now(), None)));
+            return Ok(());
+        }
         let window = self.engine.window();
         let mut chain = match SamplerChain::new(&job.sampling, 256, window) {
             Ok(c) => c,
@@ -228,7 +242,15 @@ impl<E: ByteEngine> Scheduler<E> {
             job.prompt[reused..].to_vec()
         } else {
             self.metrics.window_passes += 1;
-            if let Err(e) = self.engine.start(slot, &job.prompt) {
+            let engine = &mut self.engine;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.start(slot, &job.prompt)));
+            let Ok(r) = r else {
+                self.metrics.errors += 1;
+                let _ = job.events.send(Event::Done(finish(FinishReason::Error(crate::token_sched::ENGINE_FAULT.into()), &job, 0, 0, admitted, None)));
+                self.fault();
+                return Ok(());
+            };
+            if let Err(e) = r {
                 self.metrics.errors += 1;
                 let _ = job.events.send(Event::Done(finish(FinishReason::Error(e), &job, 0, 0, admitted, None)));
                 return Ok(());
@@ -262,8 +284,23 @@ impl<E: ByteEngine> Scheduler<E> {
             } else if a.generated >= a.job.max_bytes {
                 Some(FinishReason::Length)
             } else {
-                match a.chain.sample(self.engine.logits(s)) {
+                let picked = match &a.job.constraint {
+                    Some(c) => {
+                        self.masked.clear();
+                        self.masked.extend_from_slice(self.engine.logits(s));
+                        match c.apply(&mut self.masked) {
+                            Ok(()) => a.chain.sample(&self.masked),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => a.chain.sample(self.engine.logits(s)),
+                };
+                match picked {
                     Err(e) => Some(FinishReason::Error(e)),
+                    Ok(t) if a.job.constraint.as_mut().is_some_and(|c| !c.accept(t)) => {
+                        let why = a.job.constraint.as_ref().and_then(|c| c.failure());
+                        Some(FinishReason::Error(why.unwrap_or_else(|| format!("the grammar refused byte {t}"))))
+                    }
                     Ok(t) => {
                         let byte = t as u8;
                         a.first_byte.get_or_insert(now);
@@ -273,7 +310,7 @@ impl<E: ByteEngine> Scheduler<E> {
                         let stopped = a.stream.push(&[byte], &mut self.piece);
                         if !self.piece.is_empty() && a.job.events.send(Event::Text(std::mem::take(&mut self.piece))).is_err() {
                             Some(FinishReason::Error("client gone".into()))
-                        } else if stopped {
+                        } else if stopped || a.job.constraint.as_ref().is_some_and(|c| c.complete()) {
                             Some(FinishReason::Stop)
                         } else if a.generated >= a.job.max_bytes {
                             Some(FinishReason::Length)
@@ -292,7 +329,13 @@ impl<E: ByteEngine> Scheduler<E> {
         if fed > 0 {
             self.metrics.steps += 1;
             self.metrics.busy_slot_steps += fed;
-            if let Err(e) = self.engine.step(&self.feed) {
+            let (engine, feed) = (&mut self.engine, &self.feed);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.step(feed)));
+            let Ok(r) = r else {
+                self.fault();
+                return true;
+            };
+            if let Err(e) = r {
                 for s in 0..self.active.len() {
                     if self.active[s].is_some() {
                         self.end(s, FinishReason::Error(format!("model step failed: {e}")));
@@ -303,9 +346,27 @@ impl<E: ByteEngine> Scheduler<E> {
         true
     }
 
+    /// After a panic in the engine (it may come from a HIP failure that leaves the device
+    /// unusable): every active request ends with `ENGINE_FAULT`, later ones are refused.
+    fn fault(&mut self) {
+        eprintln!("[iara-serve] the engine panicked: ending every request; restart the server");
+        self.metrics.engine_fault = true;
+        for s in 0..self.active.len() {
+            if self.active[s].is_some() {
+                self.end(s, FinishReason::Error(crate::token_sched::ENGINE_FAULT.into()));
+            }
+        }
+    }
+
     fn end(&mut self, slot: usize, reason: FinishReason) {
         let mut a = self.active[slot].take().expect("busy slot");
-        if !matches!(reason, FinishReason::Stop | FinishReason::Error(_)) {
+        // A limit the client went over keeps the text so far, held-back bytes included.
+        let keeps_text = match &reason {
+            FinishReason::Stop => false,
+            FinishReason::Error(m) => crate::key_limits::limit_status(m).is_some(),
+            _ => true,
+        };
+        if keeps_text {
             a.text.clear();
             a.stream.finish(&mut a.text);
             if !a.text.is_empty() {

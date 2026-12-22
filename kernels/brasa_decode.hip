@@ -9,7 +9,8 @@
 // is off is left untouched by every kernel of that level: a word block runs only
 // for the slots whose word closed with this byte.
 //
-// Deterministic: fixed order, no atomics; grids depend on the problem size only.
+// Deterministic: fixed order, no atomics on values; grids depend on the problem size only.
+// (bd_fused uses atomics, for its handshake and barriers only, never on a value.)
 #include "common.h"
 
 #define BD_INLINE __device__ __forceinline__
@@ -485,4 +486,353 @@ BD_KERNEL void bd_attn_join(const int* __restrict__ ctl, int level, const float*
         }
         O[(size_t)bh * DH + c] = o / l;
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Fused step (cache.rs, `Fused::Block` / `Fused::Step`) and the byte picked on
+// the device (`DecodeOptions::device_pick`). One sequence, one level (no scales,
+// no copier). The arithmetic of every value is that of the kernels above, in the
+// same order (same helpers, workgroups of 256 threads), so the logits are equal
+// bit for bit; only the launches change:
+//
+//   separate kernels, per block:  norm | QKV | attn | out | lin | liquid | fold | norm | glu | down
+//   fused, per block (stages):    QKV+lin (norm in every workgroup) | attn+liquid | out+fold (+= x)
+//                                 | glu (norm in every workgroup) | down (+= x)
+//
+// The norm is recomputed by every workgroup from x into its own LDS (d floats),
+// and the residual add moves to the product that makes the addend: x[m] += o
+// is the same float sum as tmp[m] = o followed by the norm's x += tmp.
+// Stages are separated by a barrier in device memory (as qinfer.h, about 1.2 us),
+// which needs every workgroup resident: a launch starts with a handshake and is
+// cancelled, before it touches any data, if some workgroup does not arrive within
+// BD_HANDSHAKE_TICKS. A cancelled launch writes its serial into the sync words;
+// every later fused or pick launch then returns at once, and the host resumes
+// from the cancelled launch.
+// ════════════════════════════════════════════════════════════════════════════
+
+// Sync words (u32): [0, 2) barrier record of even serials {counter, state},
+// [2, 4) of odd serials, [4] serial + 1 of the first cancelled launch, [5] 1 if a
+// picked logit was NaN or +inf, [6] picks done, [7] 1 if a stage barrier timed out.
+#define BD_SYNC_FAIL 4
+#define BD_SYNC_BAD  5
+#define BD_SYNC_PICKS 6
+#define BD_SYNC_HUNG 7
+#define BD_SYNC_INJECT 8  // test hook: launches still to cancel (CachedGenerator::inject_cancels)
+#define BD_SYNC_WORDS 9
+#define BD_ST_GO 1
+#define BD_ST_CANCEL 2
+#define BD_HANDSHAKE_TICKS 200000  // 100 MHz reference clock: 2 ms
+#define BD_BARRIER_TICKS 10000000  // 100 ms: no stage of a step comes near it
+
+// Product flags of a block: the matrix is an fp16 copy.
+#define BD_H_QKV  1
+#define BD_H_OUT  2
+#define BD_H_LIN  4
+#define BD_H_FOLD 8
+#define BD_H_GLU  16
+#define BD_H_DOWN 32
+
+struct BdBlockDesc {
+    // Attention block: wqkv [(H + 2 KV) DH, d], wout [d, d]; parallel liquid: wlin [3 Sp, d],
+    // wfold [d, Sp], bias. Liquid block: wqkv = [3 S, d], wout [d, S], bias (may be 0).
+    unsigned long long wqkv, wout, wlin, wfold, bias, wglu, wdown, g1, g2, keys, values, state;
+    int kind;   // 0 attention, 1 liquid
+    int half;   // BD_H_* flags
+    int pad[2];
+};
+struct BdStepDesc {
+    unsigned long long ctl, beff, by_byte, by_row, x, joint, joint2, mixed, mixed2, hidden, out, cos, sin, gfinal,
+        whead, sync;
+    int nblocks, d, H, KV, DH, R, F, S, Sp, lags, head_half, pad0;
+    float eps, final_eps, scale, pad1;
+    // followed by nblocks BdBlockDesc
+};
+
+template <typename T> BD_INLINE T* bd_p(unsigned long long a) { return (T*)a; }
+
+// p[0] = dot(W row m, x), W fp16 or F32 (in every lane).
+BD_INLINE float bd_dot_row(unsigned long long W, bool half, int m, const float* x, int K) {
+    float p[1];
+    if (half) bd_hrow<1>(bd_p<const _Float16>(W) + (size_t)m * K, x, K, p);
+    else bd_row<1>(bd_p<const float>(W) + (size_t)m * K, x, K, p);
+    return p[0];
+}
+
+// Barrier across all G workgroups (as stage_barrier of qinfer.h), with a bounded wait:
+// after the handshake every workgroup is resident, so the wait ends within one stage;
+// if it does not within BD_BARRIER_TICKS (a fault, a preempted queue), the workgroup
+// sets the hung word and returns false, every other waiting workgroup sees the word
+// and returns false too, and the kernel ends. The step is then half done: the host
+// reports it and the text must be started again.
+BD_INLINE bool bd_barrier(unsigned int* counter, unsigned int& target, int G, unsigned int* hung, int* flag) {
+    target += G;
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int ok = 1;
+        __hip_atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const unsigned long long t0 = __builtin_readsteadycounter();
+        while (__hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+            if (__hip_atomic_load(hung, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) { ok = 0; break; }
+            if (__builtin_readsteadycounter() - t0 > BD_BARRIER_TICKS) {
+                __hip_atomic_store(hung, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                ok = 0;
+                break;
+            }
+        }
+        *flag = ok;
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    __builtin_amdgcn_s_dcache_inv();
+    return *flag != 0;
+}
+
+// n = RMSNorm(x) * g as bd_norm computes it (no add: the producers already added).
+BD_INLINE void bd_norm_lds(const float* x, const float* g, float* n, int D, float eps, int one_first, float* sh) {
+    float ss = 0.f;
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        const float v = x[c];
+        ss += v * v;
+    }
+    const float rs = rsqrtf(block_sum_f32(ss, sh) / (float)D + eps);
+    for (int c = threadIdx.x; c < D; c += blockDim.x) {
+        float v = x[c] * rs * g[c];
+        if (one_first && c == 0) v = 1.f;
+        n[c] = v;
+    }
+    __syncthreads();
+}
+
+struct BdFusedLds { BdAttnLds a; float sh[32]; int go; };
+
+// Stages of blocks [first, last), with the front before them (front != 0) and the
+// head after them (head != 0). Dynamic LDS: (R + d) floats. Launch at most one workgroup per
+// compute unit unless the registers and LDS of this kernel allow more (the handshake cancels
+// a launch whose workgroups cannot all be resident).
+extern "C" __global__ __launch_bounds__(256, 4)
+void bd_fused(const BdStepDesc* __restrict__ m, int first, int last, int front, int head, unsigned int serial,
+              int force_cancel) {
+    extern __shared__ float dyn[];
+    __shared__ BdFusedLds L;
+    unsigned int* sync = bd_p<unsigned int>(m->sync);
+    const int g = blockIdx.x, G = gridDim.x, tid = threadIdx.x;
+    const int W = blockDim.x / WAVE, gw = g * W + tid / WAVE, GW = G * W;
+    unsigned int* rec = sync + 2 * (serial & 1);
+    unsigned int *counter = rec, *state = rec + 1;
+    // Handshake (as qinfer.h step_body).
+    if (tid == 0) {
+        int go = 0;
+        if (__hip_atomic_load(sync + BD_SYNC_FAIL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 0) {
+            unsigned int seen;
+            // Test hook (CachedGenerator::inject_cancels): workgroup 0 cancels the launch before
+            // its own arrival, so no workgroup can say GO, while the device count of launches to
+            // cancel is positive. Only a launch that reaches the handshake (no earlier failure in
+            // this run) uses up one, so every injected cancel is a real one. Single writer: g == 0.
+            if (force_cancel && g == 0) {
+                const unsigned int left = __hip_atomic_load(sync + BD_SYNC_INJECT, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                if (left > 0) {
+                    __hip_atomic_store(sync + BD_SYNC_INJECT, left - 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    unsigned int none = 0;
+                    __hip_atomic_compare_exchange_strong(state, &none, (unsigned)BD_ST_CANCEL, __ATOMIC_RELAXED,
+                                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            if (__hip_atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1 == (unsigned)G) {
+                seen = 0;
+                __hip_atomic_compare_exchange_strong(state, &seen, (unsigned)BD_ST_GO, __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+            }
+            const unsigned long long t0 = __builtin_readsteadycounter();
+            while ((seen = __hip_atomic_load(state, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) == 0) {
+                if (__builtin_readsteadycounter() - t0 > BD_HANDSHAKE_TICKS) {
+                    unsigned int none = 0;
+                    __hip_atomic_compare_exchange_strong(state, &none, (unsigned)BD_ST_CANCEL, __ATOMIC_RELAXED,
+                                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            go = seen == BD_ST_GO;
+            if (!go) {
+                unsigned int none = 0;
+                __hip_atomic_compare_exchange_strong(sync + BD_SYNC_FAIL, &none, serial + 1u, __ATOMIC_RELAXED,
+                                                     __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        L.go = go;
+    }
+    __syncthreads();
+    if (!L.go) return;
+    // The record of the next serial was last used by the previous launch, which has ended.
+    if (g == 0 && tid < 2) sync[2 * ((serial + 1) & 1) + tid] = 0;
+    unsigned int target = G;  // the handshake was the first barrier
+    unsigned int* hung = sync + BD_SYNC_HUNG;
+#define BD_BAR() bd_barrier(counter, target, G, hung, &L.go)
+
+    const int d = m->d, H = m->H, KV = m->KV, DH = m->DH, R = m->R, F = m->F;
+    const int* ctl = bd_p<const int>(m->ctl);
+    float* x = bd_p<float>(m->x);
+    float* n = dyn + R;  // normalised input of this workgroup
+    bool any = false;    // a stage ran in this launch: the next one needs a barrier
+    if (front) {
+        const float *beff = bd_p<const float>(m->beff), *Ft = bd_p<const float>(m->by_byte), *Gt = bd_p<const float>(m->by_row);
+        for (int i = (g * blockDim.x + tid) * 4; i < d; i += blockDim.x * G * 4) {
+            float4 v = load_float4(beff + i);
+            for (int j = 0; j < m->lags; j++) {
+                const int y = ctl[BD_BYTES + j];
+                if (y >= 0) v = bd_add4(v, load_float4(Ft + (size_t)(j * 256 + y) * d + i));
+            }
+            if (Gt) v = bd_add4(v, load_float4(Gt + (size_t)ctl[BD_ROW] * d + i));
+            store_float4(x + i, v);
+        }
+        any = true;
+    }
+    const BdBlockDesc* blocks = (const BdBlockDesc*)(m + 1);
+    for (int bi = first; bi < last; bi++) {
+        const BdBlockDesc* b = blocks + bi;
+        const bool liquid = b->kind == 1;
+        const int S = liquid ? m->S : m->Sp;
+        const int hf = b->half;
+        float *joint = bd_p<float>(m->joint), *joint2 = bd_p<float>(m->joint2);
+        float *mixed = bd_p<float>(m->mixed), *mixed2 = bd_p<float>(m->mixed2);
+        // 1. norm1; QKV (or the liquid input) and the parallel liquid input.
+        if (any && !BD_BAR()) return;
+        any = true;
+        bd_norm_lds(x, bd_p<const float>(b->g1), n, d, m->eps, liquid, L.sh);
+        {
+            const int m1 = liquid ? 3 * S : (H + 2 * KV) * DH, m2 = b->wlin ? 3 * S : 0;
+            for (int r = gw; r < m1 + m2; r += GW) {
+                const bool second = r >= m1;
+                const float v = second ? bd_dot_row(b->wlin, hf & BD_H_LIN, r - m1, n, d)
+                                       : bd_dot_row(b->wqkv, hf & BD_H_QKV, r, n, d);
+                if ((tid & (WAVE - 1)) == 0) (second ? joint2 + (r - m1) : joint + r)[0] = v;
+            }
+        }
+        // 2. attention over the cached rows; liquid step(s).
+        if (!BD_BAR()) return;
+        if (!liquid) {
+            for (int h = g; h < H; h += G) {
+                switch (DH) {
+                    case 8:  bd_attn_head<8>(ctl, 0, 0, h, joint, bd_p<float>(b->keys), bd_p<float>(b->values), mixed, bd_p<const float>(m->cos), bd_p<const float>(m->sin), H, KV, R, m->scale, dyn, L.a); break;
+                    case 16: bd_attn_head<16>(ctl, 0, 0, h, joint, bd_p<float>(b->keys), bd_p<float>(b->values), mixed, bd_p<const float>(m->cos), bd_p<const float>(m->sin), H, KV, R, m->scale, dyn, L.a); break;
+                    case 32: bd_attn_head<32>(ctl, 0, 0, h, joint, bd_p<float>(b->keys), bd_p<float>(b->values), mixed, bd_p<const float>(m->cos), bd_p<const float>(m->sin), H, KV, R, m->scale, dyn, L.a); break;
+                    case 64: bd_attn_head<64>(ctl, 0, 0, h, joint, bd_p<float>(b->keys), bd_p<float>(b->values), mixed, bd_p<const float>(m->cos), bd_p<const float>(m->sin), H, KV, R, m->scale, dyn, L.a); break;
+                }
+                __syncthreads();
+            }
+        }
+        if (liquid || b->wlin) {
+            // As bd_liquid: the liquid block reads joint and writes mixed; the parallel one joint2 and mixed2.
+            const float* xs = liquid ? joint : joint2;
+            float* ys = liquid ? mixed : mixed2;
+            const float* bias = bd_p<const float>(b->bias);
+            float* hs = bd_p<float>(b->state);
+            const int par = !liquid;
+            for (int i = g * blockDim.x + tid; i < S; i += blockDim.x * G) {
+                const float* r = xs + i;
+                const float a = bd_sigmoid(par ? r[2 * S] + bias[i] : (bias ? bias[i] : r[2 * S]));
+                const float v = (1.f - a) * hs[i] + a * r[0], gg = r[S];
+                hs[i] = v;
+                ys[i] = v * gg * bd_sigmoid(gg);
+            }
+        }
+        // 3. x += W_out mixed (+ W_fold mixed2).
+        if (!BD_BAR()) return;
+        for (int r = gw; r < d; r += GW) {
+            float v = bd_dot_row(b->wout, hf & BD_H_OUT, r, mixed, liquid ? S : d);
+            if (b->wfold) {
+                const float o2 = bd_dot_row(b->wfold, hf & BD_H_FOLD, r, mixed2, S);
+                v = v + o2;
+            }
+            if ((tid & (WAVE - 1)) == 0) x[r] = x[r] + v;
+        }
+        // 4. norm2; hidden = silu(gate) up.
+        if (!BD_BAR()) return;
+        bd_norm_lds(x, bd_p<const float>(b->g2), n, d, m->eps, 0, L.sh);
+        float* hidden = bd_p<float>(m->hidden);
+        for (int r = gw; r < F; r += GW) {
+            const float a = bd_dot_row(b->wglu, hf & BD_H_GLU, r, n, d);
+            const float u = bd_dot_row(b->wglu, hf & BD_H_GLU, r + F, n, d);
+            if ((tid & (WAVE - 1)) == 0) hidden[r] = a / (1.f + __expf(-a)) * u;
+        }
+        // 5. x += W_down hidden.
+        if (!BD_BAR()) return;
+        for (int r = gw; r < d; r += GW) {
+            const float v = bd_dot_row(b->wdown, hf & BD_H_DOWN, r, hidden, F);
+            if ((tid & (WAVE - 1)) == 0) x[r] = x[r] + v;
+        }
+    }
+    if (head) {
+        if (any && !BD_BAR()) return;
+        bd_norm_lds(x, bd_p<const float>(m->gfinal), n, d, m->final_eps, 0, L.sh);
+        float* out = bd_p<float>(m->out);
+        for (int r = gw; r < 256; r += GW) {
+            const float v = bd_dot_row(m->whead, m->head_half, r, n, d);
+            if ((tid & (WAVE - 1)) == 0) out[r] = v;
+        }
+    }
+#undef BD_BAR
+}
+
+// ---- The next byte from the logits, on the device; it becomes the input of the next step ----
+// Keys sorted from the largest logit, ties to the lower byte (as generate::draw); k = 1 is
+// greedy. Otherwise, over the k best: w_i = exp((l_i - l_0) inv_t), the first i whose
+// running sum passes u sum(w) (u from bd_uniform, as generate::pick_top_k). Then the
+// record of slot 0 advances one row: ROW + 1 and the byte enters the last bytes.
+// One workgroup of 256 threads.
+BD_INLINE unsigned int bd_order(float v) {
+    unsigned int u = __float_as_uint(v == 0.f ? 0.f : v);
+    return (u & 0x80000000u) ? ~u : u | 0x80000000u;
+}
+BD_INLINE float bd_uniform(unsigned long long seed, unsigned long long index) {
+    unsigned long long z = seed + (index + 1ull) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (float)(z >> 40) * (1.f / 16777216.f);
+}
+extern "C" __global__ __launch_bounds__(256)
+void bd_pick(int* __restrict__ ctl, const float* __restrict__ logits, unsigned int* __restrict__ sync,
+             int* __restrict__ bytes, int slot, int k, float inv_t, unsigned int seed_lo, unsigned int seed_hi,
+             unsigned int index_lo, unsigned int index_hi) {
+    __shared__ unsigned long long key[256];
+    __shared__ float w[256];
+    const int tid = threadIdx.x;
+    if (__hip_atomic_load(sync + BD_SYNC_FAIL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) return;
+    const float l = logits[tid];
+    key[tid] = (unsigned long long)bd_order(l) << 32 | (unsigned int)(255 - tid);
+    const int bad = __syncthreads_or(l != l || l == INFINITY);
+    // Bitonic sort, largest key first.
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int j = tid ^ stride;
+            if (j > tid) {
+                const bool desc = (tid & size) == 0;
+                const unsigned long long a = key[tid], c = key[j];
+                if (desc ? a < c : a > c) { key[tid] = c; key[j] = a; }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid != 0) return;
+    int byte = 255 - (int)(key[0] & 0xFFFFFFFFu);
+    if (k > 1) {
+        const float top = logits[byte];
+        float sum = 0.f;
+        for (int i = 0; i < k; i++) {
+            w[i] = expf((logits[255 - (int)(key[i] & 0xFFFFFFFFu)] - top) * inv_t);
+            sum += w[i];
+        }
+        const float r = bd_uniform((unsigned long long)seed_hi << 32 | seed_lo, (unsigned long long)index_hi << 32 | index_lo) * sum;
+        float run = 0.f;
+        for (int i = 0; i < k; i++) {
+            run += w[i];
+            if (run > r) { byte = 255 - (int)(key[i] & 0xFFFFFFFFu); break; }
+        }
+    }
+    if (bad) sync[BD_SYNC_BAD] = 1u;
+    bytes[slot] = byte;
+    ctl[BD_ROW] += 1;
+    for (int j = 15; j > 0; j--) ctl[BD_BYTES + j] = ctl[BD_BYTES + j - 1];
+    ctl[BD_BYTES] = byte;
+    sync[BD_SYNC_PICKS] += 1u;
 }

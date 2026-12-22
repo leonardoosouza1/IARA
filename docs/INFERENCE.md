@@ -51,12 +51,18 @@ How each was checked:
 | Qwen3-4B Q4_K_M GGUF | tested against llama.cpp and an exact scalar forward pass |
 | Qwen2.5-0.5B, 1.5B (HuggingFace, bf16 / q8_0 / q4_0) | tested; bf16 gives the f32 engine's greedy tokens (last of 30 differs on the 1.5B) |
 | Llama layout (permuted Q/K, RoPE factors, 3-digit tokenizer) | tested with a GGUF made from Qwen2.5-0.5B weights, against llama.cpp |
-| Qwen2.5 GGUF files, Qwen2.5-7B, Llama 3 / 3.1 8B | should load; **no real file has been tried** |
+| Qwen2.5-0.5B-Instruct Q4_K_M, Qwen2.5-1.5B Q5_K_M GGUF | measured against llama.cpp ([PERFORMANCE.md](PERFORMANCE.md#1-one-user-consumer-card)) |
+| Qwen2.5-7B-Instruct Q4_K_M GGUF | speed measured on the MI300X; answers not reviewed |
+| Llama 3 / 3.1 8B | should load; **no real file has been tried** |
 
 Not supported on the GPU: Q5_1 (the Q5_K_M fallback for rows not a multiple of 256), Q4_1, Q3_K, Q2_K, IQ types (all of these except the IQ code-book types dequantize on the host), SentencePiece tokenizers (Llama 2, Mistral),
-mixture-of-experts, sliding-window attention, several GPUs, parallel requests.
+mixture-of-experts, sliding-window attention, several GPUs. Parallel requests need `iara serve --slots N`
+([USAGE.md](USAGE.md#serve-a-model)).
 
 ## Speed
+
+The newest numbers, many clients and training are in [PERFORMANCE.md](PERFORMANCE.md). This section keeps
+the first full measurement.
 
 Qwen3-4B Q4_K_M (2.49 GB read per token), measured 2026-12-16:
 
@@ -120,7 +126,7 @@ older f32 engine dropped from 143 to 70 tok/s on the 0.5B.
 
 - VRAM: the engine refuses to load if the card would exceed 80 % of its memory.
 - The context length is fixed at start (`--context`, default 4096, 2 bytes per K/V value).
-- One request at a time.
+- One request at a time without `--slots`; with `--slots N`, up to 16 with continuous batching.
 - Sampling with `temperature > 0` reads all logits back each token and does not use lookup.
 
 ## Tests

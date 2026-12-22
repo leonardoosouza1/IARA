@@ -114,9 +114,97 @@ pub fn draw(logits: &[f32], temperature: f64, rng: &mut SimpleRng) -> Result<u8,
     Ok(top as u8)
 }
 
+/// Uniform number in [0, 1) with 24 bits, number `index` of the stream `seed` (SplitMix64
+/// of `seed + (index + 1) * golden`). `bd_pick` computes the same on the device.
+pub fn uniform24(seed: u64, index: u64) -> f32 {
+    let mut z = seed.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 40) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Sort key of a logit: larger first, ties to the lower byte; -0 counts as +0.
+fn order_key(x: f32, byte: usize) -> u64 {
+    let u = (if x == 0.0 { 0.0f32 } else { x }).to_bits();
+    let o = if u & 0x8000_0000 != 0 { !u } else { u | 0x8000_0000 };
+    (o as u64) << 32 | (255 - byte) as u64
+}
+
+/// Byte drawn among the `k` largest logits (`k` = 1: the largest, ties to the lower byte, as
+/// [`draw`] with T = 0), with weights `exp((l - l_max) inv_t)` in f32, summed in order from
+/// the largest: the first byte whose running sum passes `u` times the total. The rule of
+/// `bd_pick` (brasa_decode.hip), which the device path is tested against. NaN or +inf: error.
+pub fn pick_top_k(logits: &[f32], k: usize, inv_t: f32, u: f32) -> Result<u8, String> {
+    assert_eq!(logits.len(), 256, "one logit per byte value");
+    if let Some(i) = logits.iter().position(|x| x.is_nan() || *x == f32::INFINITY) {
+        return Err(format!("the model returned {} as the logit of byte {i}", logits[i]));
+    }
+    let mut keys = [0u64; 256];
+    for (i, k) in keys.iter_mut().enumerate() { *k = order_key(logits[i], i); }
+    keys.sort_unstable_by(|a, b| b.cmp(a));
+    let byte = |key: u64| 255 - (key & 0xFFFF_FFFF) as usize;
+    let k = k.clamp(1, 256);
+    if k == 1 { return Ok(byte(keys[0]) as u8); }
+    let top = logits[byte(keys[0])];
+    let mut w = [0f32; 256];
+    let mut sum = 0f32;
+    for i in 0..k {
+        w[i] = ((logits[byte(keys[i])] - top) * inv_t).exp();
+        sum += w[i];
+    }
+    let r = u * sum;
+    let mut run = 0f32;
+    for i in 0..k {
+        run += w[i];
+        if run > r { return Ok(byte(keys[i]) as u8); }
+    }
+    Ok(byte(keys[0]) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_top_k_greedy_is_draw_at_zero_temperature() {
+        let mut rng = SimpleRng::new(3);
+        for _ in 0..200 {
+            let mut l: Vec<f32> = (0..256).map(|_| (rng.next_f64() * 8.0 - 4.0) as f32).collect();
+            // Ties, including -0 against +0, go to the lower byte in both.
+            l[17] = 9.0;
+            l[200] = 9.0;
+            assert_eq!(pick_top_k(&l, 1, 1.0, 0.5).unwrap(), draw(&l, 0.0, &mut rng).unwrap());
+            let mut z = vec![-1.0f32; 256];
+            z[40] = -0.0;
+            z[30] = 0.0;
+            assert_eq!(pick_top_k(&z, 1, 1.0, 0.5).unwrap(), draw(&z, 0.0, &mut rng).unwrap());
+        }
+        let mut bad = vec![0.0f32; 256];
+        bad[3] = f32::NAN;
+        assert!(pick_top_k(&bad, 1, 1.0, 0.5).is_err());
+    }
+
+    #[test]
+    fn pick_top_k_stays_in_the_top_k_and_follows_the_weights() {
+        let mut l = vec![-30.0f32; 256];
+        for (b, v) in [(b'a', 2.0f32), (b'b', 1.0), (b'c', 0.0), (b'd', -1.0)] { l[b as usize] = v; }
+        let (n, k) = (200_000u64, 3usize);
+        let mut count = [0u64; 256];
+        for i in 0..n { count[pick_top_k(&l, k, 1.0, uniform24(11, i)).unwrap() as usize] += 1; }
+        assert_eq!(count[b'd' as usize], 0, "outside the top 3");
+        let z: f64 = [2.0f64, 1.0, 0.0].iter().map(|x| (x - 2.0f64).exp()).sum();
+        for (b, v) in [(b'a', 2.0f64), (b'b', 1.0), (b'c', 0.0)] {
+            let want = (v - 2.0).exp() / z;
+            let got = count[b as usize] as f64 / n as f64;
+            assert!((got - want).abs() < 0.01, "byte {b}: {got} against {want}");
+        }
+        // The uniform numbers fill [0, 1).
+        let u: Vec<f32> = (0..10_000).map(|i| uniform24(5, i)).collect();
+        assert!(u.iter().all(|&x| (0.0..1.0).contains(&x)));
+        let mean = u.iter().map(|&x| x as f64).sum::<f64>() / u.len() as f64;
+        assert!((mean - 0.5).abs() < 0.02);
+    }
 
     #[test]
     fn uniform_covers_the_unit_interval() {

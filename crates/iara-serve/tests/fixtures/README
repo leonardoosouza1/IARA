@@ -1,0 +1,3 @@
+chat-template-*.jinja: chat templates of the Qwen2.5-Instruct and Qwen3 model files (Qwen team, Apache-2.0).
+grammar/: GBNF grammar test files from llama.cpp (MIT; see grammar/LICENSE-llama.cpp).
+tokenizer-qwen2-llamacpp-b8694.json: token ids produced by llama.cpp build 8694 for the Qwen2 tokenizer, used as reference.

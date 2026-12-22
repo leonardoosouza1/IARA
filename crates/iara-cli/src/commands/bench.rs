@@ -1263,7 +1263,7 @@ mod tests {
             model_path: path.to_string_lossy().into_owned(),
             prompt: BenchArgs::DEFAULT_PROMPT.to_string(),
             n_tokens: 4, warmup_steps: 0, bench_steps: 1, batch_size: 1, seq_len: 8,
-            quantize: false, format: None, save: None,
+            seqs: Vec::new(), multi_attn_rows: false, multi_fused: false, multi_single_below: 0, kernel_times: false, quantize: false, format: None, save: None,
         }
     }
 
@@ -1296,6 +1296,7 @@ mod tests {
             quantize: false,
             format: None,
             save: None,
+            seqs: Vec::new(), multi_attn_rows: false, multi_fused: false, multi_single_below: 0, kernel_times: false,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "models/qwen2.5-0.5b");
@@ -1317,6 +1318,7 @@ mod tests {
             quantize: false,
             format: None,
             save: None,
+            seqs: Vec::new(), multi_attn_rows: false, multi_fused: false, multi_single_below: 0, kernel_times: false,
         };
         let config = BenchConfig::from_args(&args);
         assert_eq!(config.model_path, "/my/model");

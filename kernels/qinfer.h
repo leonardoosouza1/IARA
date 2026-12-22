@@ -848,11 +848,24 @@ __device__ __forceinline__ unsigned long long pick_group(smodel m, slayer y, int
     return Wp + (size_t)i * group_quads(type, cols) * 16;
 }
 
+// One row of a batched decode step over several sequences (`qd_attn_rows`, ROWS steps): the
+// sequence's KV cache (layer 0, keys first) and its length, which is the position of the
+// token this step appends.
+struct QdRow {
+    unsigned long long kv;
+    int pos;
+    int pad;
+};
+
 // Decode step for K consecutive tokens at positions pos .. pos + K - 1. K = 1 is plain
 // decoding; K > 1 checks K - 1 guessed tokens for speculative decoding, reading the weights
 // once. Token k is in record k of `steps`, the argmax after it goes to record K + k.
-template <int SET, int DH, int AH, int K>
-__device__ __forceinline__ void step_body(const QiModel* model, int pos, float* lds) {
+// ROWS: the K tokens belong to `nrows` <= K different sequences instead (one each, rows past
+// nrows are padding: computed, never stored); token k's cache and position come from
+// rows[k], not from the layer descriptors and `pos`. Everything else is the K-token step.
+template <int SET, int DH, int AH, int K, bool ROWS = false>
+__device__ __forceinline__ void step_body(const QiModel* model, int pos, float* lds, const QdRow* rows = nullptr,
+                                          int nrows = 0) {
     smodel m = (smodel)(unsigned long long)model;
     slayer layers = (slayer)(unsigned long long)(model + 1);
     const int g = blockIdx.x, G = gridDim.x, w = wave_index(), W = blockDim.x / WAVE, lane = threadIdx.x & (WAVE - 1);
@@ -912,8 +925,17 @@ __device__ __forceinline__ void step_body(const QiModel* model, int pos, float* 
             const int KH = (m->dims >> 8) & 255;
             for (int i = g; i < KH * K; i += G) {
                 const int k = i / KH;
+                _Float16 *kc = glob<_Float16>(y->kc), *vc = glob<_Float16>(y->vc);
+                int at = pos + k;
+                if constexpr (ROWS) {
+                    if (k >= nrows) continue;  // the same for the whole workgroup
+                    const size_t kv_layer = 4ull * kdim * m->max_seq;  // bytes: keys then values, f16
+                    kc = glob<_Float16>(rows[k].kv + (size_t)(st / S) * kv_layer);
+                    vc = glob<_Float16>(rows[k].kv + (size_t)(st / S) * kv_layer + kv_layer / 2);
+                    at = rows[k].pos;
+                }
                 kv_append<DH>(i % KH, lds, glob<float>(m->qkv) + k * qs + qdim, KH, glob<float>(y->k_norm), eps,
-                              glob<float>(m->rope), glob<_Float16>(y->kc), glob<_Float16>(y->vc), m->max_seq, pos + k);
+                              glob<float>(m->rope), kc, vc, m->max_seq, at);
                 __syncthreads();
             }
             stage_barrier(counter, target, G, trace);
@@ -921,12 +943,22 @@ __device__ __forceinline__ void step_body(const QiModel* model, int pos, float* 
         }
         if (kind == ATT) {
             int before = 0;  // jobs of the previous tokens
-            for (int k = 0; k < K; k++)
+            for (int k = 0; k < K; k++) {
+                _Float16 *kc = glob<_Float16>(y->kc), *vc = glob<_Float16>(y->vc);
+                int at = pos + k;
+                if constexpr (ROWS) {
+                    if (k >= nrows) break;
+                    const size_t kv_layer = 4ull * kdim * m->max_seq;
+                    kc = glob<_Float16>(rows[k].kv + (size_t)(st / S) * kv_layer);
+                    vc = glob<_Float16>(rows[k].kv + (size_t)(st / S) * kv_layer + kv_layer / 2);
+                    at = rows[k].pos;
+                }
                 before += attn_all<DH, AH>(g, G, before, lds, glob<float>(m->qkv) + k * qs, m->dims,
                                            glob<float>(y->q_norm), glob<float>(y->k_norm), eps, glob<float>(m->rope),
-                                           glob<_Float16>(y->kc), glob<_Float16>(y->vc), m->max_seq, pos + k, K == 1,
+                                           kc, vc, m->max_seq, at, K == 1,
                                            glob<float>(m->part) + (size_t)k * m->part_words,
                                            glob<float>(m->att) + k * qdim, glob<float>(m->att16) + k * (qdim / 16));
+            }
             stage_barrier(counter, target, G, trace);
             continue;
         }
@@ -997,6 +1029,16 @@ __device__ __forceinline__ void step_body(const QiModel* model, int pos, float* 
         __shared__ float lds[ATTN_LDS];                                                 \
         step_body<SET, DH, AH, K>(model, pos, lds);                                     \
     }
+// Batched decode over `nrows` <= K sequences (ROWS step, see step_body), table `rows`.
+#define QI_ROWS_STEP(NAME, SET, DH, AH, K)                                              \
+    __attribute__((amdgpu_num_vgpr(96)))                                                \
+    extern "C" __global__ void NAME(const QiModel* __restrict__ model, const QdRow* __restrict__ rows, int nrows) { \
+        __shared__ float lds[ATTN_LDS];                                                 \
+        step_body<SET, DH, AH, K, true>(model, 0, lds, rows, nrows);                    \
+    }
+#define QI_ROWS_STEPS(P, SET, K)                                                        \
+    QI_ROWS_STEP(P##_128, SET, 128, 1, K) QI_ROWS_STEP(P##_128_long, SET, 128, 4, K)    \
+    QI_ROWS_STEP(P##_64, SET, 64, 1, K) QI_ROWS_STEP(P##_64_long, SET, 64, 4, K)
 // P: name prefix, K: tokens per step.
 #define QI_STEPS(P, SET, K)                                                             \
     QI_STEP(P##_128, SET, 128, 1, K) QI_STEP(P##_128_long, SET, 128, 4, K)              \

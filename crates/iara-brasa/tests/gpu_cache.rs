@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iara_brasa::batched::{BatchInput, StepCtl, StressArgs};
-use iara_brasa::cache::{unsupported, CachedGenerator, DecodeOptions};
+use iara_brasa::cache::{unsupported, CachedGenerator, DecodeOptions, Fused};
 use iara_brasa::config::{ArchConfig, Copier, Cut, Hippo};
 use iara_brasa::generate::Generator;
 use iara_brasa::model::SimpleRng;
@@ -248,7 +248,9 @@ fn run_with(m: &mut BrasaModel, options: DecodeOptions, bytes: &[u8], gpu: &mut 
     (rows, f32_products)
 }
 
-const REFERENCE: DecodeOptions = DecodeOptions { half_weights: false, split_attention: false, record: false };
+const REFERENCE: DecodeOptions = DecodeOptions {
+    half_weights: false, split_attention: false, record: false, fused: Fused::Off, device_pick: false, diagnose: false, groups: 0,
+};
 
 /// Recording changes nothing: same kernels, same arguments, same bits.
 #[test]

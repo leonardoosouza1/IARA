@@ -65,7 +65,7 @@ fn main() {
         // instead of 200..1024.
         let on = |w: &str| a[6..].iter().any(|x| x == w);
         for w in &a[6..] { assert!(["half", "split", "record", "long"].contains(&w.as_str()), "unknown word {w}"); }
-        let o = DecodeOptions { half_weights: on("half"), split_attention: on("split"), record: on("record") };
+        let o = DecodeOptions { half_weights: on("half"), split_attention: on("split"), record: on("record"), ..DecodeOptions::default() };
         let (first, end) = if on("long") { ((t - 512).max(PROMPT), t - 1) } else { (PROMPT, t.min(1024)) };
         let mut g = CachedGenerator::new(&mut m, 1, &mut gpu).expect("cached path");
         g.set_options(&m, o, &mut gpu);
@@ -165,13 +165,13 @@ fn bits(logits: &[f32], next: u8) -> f64 {
 /// byte, and (teacher-forced: every step reads the real byte) distance to the reference.
 fn options(m: &mut BrasaModel, texts: &[Vec<u8>], gpu: &mut GpuContext) {
     let t = m.config.max_seq_len;
-    let reference = DecodeOptions { half_weights: false, split_attention: false, record: false };
+    let reference = DecodeOptions::default();
     let sets = [
         ("reference (F32, one workgroup per head, eager)", reference),
         ("split attention", DecodeOptions { split_attention: true, ..reference }),
         ("split attention + recorded", DecodeOptions { split_attention: true, record: true, ..reference }),
         ("fp16 weights", DecodeOptions { half_weights: true, ..reference }),
-        ("all three", DecodeOptions { half_weights: true, split_attention: true, record: true }),
+        ("all three", DecodeOptions { half_weights: true, split_attention: true, record: true, ..reference }),
     ];
     // Short: bytes PROMPT..1024. Long: the last 512 bytes before the window is full.
     let ranges = [PROMPT..t.min(1024), (t - 512).max(PROMPT)..t - 1];

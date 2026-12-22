@@ -27,8 +27,9 @@
 //! Configurations without this path are refused by [`unsupported`] with the reason;
 //! they keep `generate::Generator`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::time::Instant;
 
 use iara_hip::dispatch::{GpuContext, GpuPtr};
 use iara_hip::kernel::Args;
@@ -64,6 +65,19 @@ const LEVELS: usize = RATIO.len();
 /// Cached rows per workgroup of the split attention (`BD_PART`).
 const PART: usize = 64;
 
+/// How the kernels of one step are launched (see `bd_fused` in brasa_decode.hip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Fused {
+    /// About ten kernels per block (the original step).
+    #[default]
+    Off,
+    /// One launch per block (front with the first, head with the last), its stages
+    /// separated by barriers in device memory.
+    Block,
+    /// One launch for the whole step.
+    Step,
+}
+
 /// Choices of the cached step. The default is the original step, bit for bit: every
 /// option is off. On the RX 6750 XT (177 M, 2026-12-19) split attention and the recorded
 /// step measured slower (363 and 377 bytes/s against 386); they stay for other cards.
@@ -81,10 +95,99 @@ pub struct DecodeOptions {
     /// Record the kernels of a step once and replay them with one call (same
     /// results bit for bit; off while `IARA_KPROF` times every kernel). Off by default.
     pub record: bool,
+    /// Fewer launches per step: one per block or one in all (same logits bit for bit).
+    /// One sequence, one level, no copier ([`fused_unsupported`]). Off by default.
+    pub fused: Fused,
+    /// [`CachedGenerator::generate`] picks the bytes on the device and feeds them to the
+    /// next step itself: no copy and no wait per byte. Same conditions as `fused`.
+    pub device_pick: bool,
+    /// Wall time per stage of the step (embedding, norms, attention, liquid, MLP,
+    /// scales, head, copies), with a device synchronization at every stage boundary,
+    /// which slows the step down. Read it with [`CachedGenerator::stages`]. Off by default.
+    pub diagnose: bool,
+    /// Workgroups of a fused launch, 0 = one per compute unit.
+    pub groups: u16,
 }
 
 impl Default for DecodeOptions {
-    fn default() -> Self { Self { half_weights: false, split_attention: false, record: false } }
+    fn default() -> Self {
+        Self { half_weights: false, split_attention: false, record: false, fused: Fused::Off, device_pick: false, diagnose: false, groups: 0 }
+    }
+}
+
+/// Stages timed by `DecodeOptions::diagnose`.
+pub const STAGES: [&str; 12] =
+    ["H2D record", "embedding", "norms", "attention", "liquid", "MLP", "second scale", "head", "D2H logits", "fused launches", "device pick", "host pick"];
+const ST_RECORD: usize = 0;
+const ST_FRONT: usize = 1;
+const ST_NORM: usize = 2;
+const ST_ATTN: usize = 3;
+const ST_LIQUID: usize = 4;
+const ST_MLP: usize = 5;
+const ST_SCALES: usize = 6;
+const ST_HEAD: usize = 7;
+const ST_LOGITS: usize = 8;
+const ST_FUSED: usize = 9;
+const ST_PICK: usize = 10;
+const ST_HOST_PICK: usize = 11;
+
+/// Accumulated stage times of the diagnostic mode.
+struct Diag {
+    last: Instant,
+    seconds: [f64; STAGES.len()],
+    steps: u64,
+}
+
+/// How [`CachedGenerator::generate`] chooses each byte.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampler {
+    /// Bytes drawn from (1 = greedy). At most 256.
+    pub top_k: usize,
+    /// Temperature over the `top_k` best (ignored when greedy).
+    pub temperature: f32,
+    /// Seed of the uniform numbers (`generate::uniform24(seed, index)`).
+    pub seed: u64,
+}
+
+impl Sampler {
+    /// The byte with the largest logit.
+    pub const GREEDY: Sampler = Sampler { top_k: 1, temperature: 1.0, seed: 0 };
+}
+
+/// u32 words of the sync block of the fused step (`BD_SYNC_*` of brasa_decode.hip).
+const SYNC_WORDS: usize = 9;
+const SYNC_FAIL: usize = 4;
+const SYNC_BAD: usize = 5;
+const SYNC_HUNG: usize = 7;
+const SYNC_INJECT: usize = 8;
+/// Attempts after a cancelled fused launch before giving up.
+const FUSED_RETRIES: usize = 5;
+/// u64 words of `BdStepDesc` and of one `BdBlockDesc`.
+const DESC_WORDS: usize = 24;
+const BLOCK_WORDS: usize = 14;
+/// Bytes of LDS a workgroup may use (RDNA2 and CDNA: 64 KB) and the static part of `bd_fused`.
+const LDS_LIMIT: usize = 65536;
+const FUSED_STATIC_LDS: usize = 5120;
+
+/// Why the fused step or the device pick cannot run for `model` with `used` sequences.
+pub fn fused_unsupported(model: &BrasaModel, used: usize) -> Option<String> {
+    if let Some(why) = unsupported(model) { return Some(why); }
+    if used != 1 { return Some(format!("{used} sequences (the fused step is for one)")); }
+    if model.arch.as_ref().is_some_and(|a| a.copy.is_some()) { return Some("copier".into()); }
+    fused_config_unsupported(&model.config)
+}
+
+/// The shape conditions of the fused step and the device pick, from the configuration alone.
+/// The window must be a multiple of 4: `bd_fused` keeps the normalised input right after
+/// the scores of the window in its LDS and reads it as float4.
+pub fn fused_config_unsupported(c: &BrasaConfig) -> Option<String> {
+    if c.arch.coarse != 0 { return Some("second and third scales".into()); }
+    if c.arch.copier != Copier::Off { return Some("copier".into()); }
+    if !c.max_seq_len.is_multiple_of(4) { return Some(format!("window of {} bytes (the fused step needs a multiple of 4)", c.max_seq_len)); }
+    let dh = c.d_model / c.n_heads;
+    if ![8, 16, 32, 64].contains(&dh) { return Some(format!("heads of {dh}")); }
+    if (c.max_seq_len + c.d_model) * 4 + FUSED_STATIC_LDS > LDS_LIMIT { return Some("window + width too large for the LDS".into()); }
+    None
 }
 
 /// fp16 copies of the matrices of the step, one allocation.
@@ -271,7 +374,44 @@ pub struct CachedGenerator {
     recorded_f32: [usize; 1 << LEVELS],
     /// A step ran eagerly since the recordings were last dropped.
     warm: bool,
+    /// Second joint and mixed rows of the fused step (the parallel liquid layer).
+    joint2: GpuPtr,
+    mixed2: GpuPtr,
+    /// Sync words of the fused step, right after the logits of `out`.
+    sync: GpuPtr,
+    /// Bytes picked on the device, one i32 per byte of a run of [`generate`](Self::generate).
+    picked: GpuPtr,
+    /// Device description of the fused step (`BdStepDesc` and the blocks), rebuilt when dirty.
+    desc: Option<Tensor>,
+    desc_host: Vec<u64>,
+    desc_dirty: bool,
+    /// Serial number of the next fused launch.
+    serial: u32,
+    /// Workgroups of a fused launch.
+    groups: u32,
+    /// Fused launches that were cancelled and repeated.
+    retries: u64,
+    /// Steps finished by the separate kernels after FUSED_RETRIES cancelled launches.
+    fallbacks: u64,
+    /// Test hook (`inject_cancels`): fused launches to run normally before the device count
+    /// of launches to cancel (sync word SYNC_INJECT) is set to `inject_count`; `inject_armed`
+    /// then passes the hook flag to every fused launch.
+    inject_skip: u32,
+    inject_count: u32,
+    inject_armed: bool,
+    /// Fused mode the breaker turned off (`fused_tripped`).
+    tripped: Option<Fused>,
+    /// Stage waits that timed out (`fused_hangs`).
+    hangs: u64,
+    /// Test hook (`inject_hang`).
+    inject_hung: bool,
+    diag: RefCell<Diag>,
+    /// Bytes of the picked-byte buffer read back after a run.
+    picked_host: Vec<i32>,
 }
+
+#[path = "cache_fused.rs"]
+mod fused;
 
 fn at(p: GpuPtr, floats: usize) -> GpuPtr { GpuPtr((p.0 as usize + floats * 4) as *mut c_void) }
 
@@ -305,8 +445,10 @@ impl CachedGenerator {
         let by_byte = piece(lags * 256 * d);
         let by_row = if c.arch.no_positions { None } else { Some(piece(t * d)) };
         let levels: [[usize; 3]; LEVELS] = std::array::from_fn(|_| std::array::from_fn(|_| piece(slots * d)));
-        let shared = [slots * d, slots * d, slots * ((c.n_heads + 2 * c.n_kv_heads) * dh).max(3 * s), slots * d.max(s),
-            slots * c.d_ff, slots * BrasaConfig::VOCAB_SIZE, slots, slots * SEQ, t.div_ceil(4)].map(&mut piece);
+        let joint_floats = slots * ((c.n_heads + 2 * c.n_kv_heads) * dh).max(3 * s);
+        let shared = [slots * d, slots * d, joint_floats, slots * d.max(s),
+            slots * c.d_ff, slots * BrasaConfig::VOCAB_SIZE + SYNC_WORDS, slots, slots * SEQ, t.div_ceil(4),
+            joint_floats, slots * d.max(s), t].map(&mut piece);
         let memory = zeros(sizes.iter().sum());
         let mut used_floats = 0;
         let place: Vec<GpuPtr> = sizes.iter().map(|&n| { used_floats += n; at(tp(&memory), used_floats - n) }).collect();
@@ -317,7 +459,7 @@ impl CachedGenerator {
             (None, Some(h)) => Kept::Liquid(place[h]),
             (None, None) => unreachable!("every block keeps something"),
         }).collect();
-        let [n, tmp, joint, mixed, hidden, out, losses, ctl, input] = shared.map(|k| place[k]);
+        let [n, tmp, joint, mixed, hidden, out, losses, ctl, input, joint2, mixed2, picked] = shared.map(|k| place[k]);
         Ok(Self {
             used, slots, width: d, kept,
             by_byte: place[by_byte], by_row: by_row.map_or(GpuPtr::null(), |k| place[k]),
@@ -330,7 +472,7 @@ impl CachedGenerator {
                 context: Vec::with_capacity(t), blocks: Reading::default(),
                 finder: (c.arch.copier != Copier::Off).then(|| Finder::new(t)), candidates: [0; CANDIDATES], read: 0,
             }).collect(),
-            logits: vec![0.0; slots * BrasaConfig::VOCAB_SIZE],
+            logits: vec![0.0; slots * BrasaConfig::VOCAB_SIZE + SYNC_WORDS],
             generation: 0,
             rebuilds: 0,
             options: DecodeOptions::default(),
@@ -342,6 +484,23 @@ impl CachedGenerator {
             recorded: std::array::from_fn(|_| None),
             recorded_f32: [0; 1 << LEVELS],
             warm: false,
+            joint2, mixed2, picked,
+            sync: at(out, slots * BrasaConfig::VOCAB_SIZE),
+            desc: None,
+            desc_host: Vec::new(),
+            desc_dirty: true,
+            serial: 0,
+            groups: 0,
+            retries: 0,
+            fallbacks: 0,
+            inject_skip: 0,
+            inject_count: 0,
+            inject_armed: false,
+            tripped: None,
+            hangs: 0,
+            inject_hung: false,
+            diag: RefCell::new(Diag { last: Instant::now(), seconds: [0.0; STAGES.len()], steps: 0 }),
+            picked_host: vec![0; t],
         })
     }
 
@@ -379,11 +538,60 @@ impl CachedGenerator {
             let (t, dh) = (c.max_seq_len, c.d_model / c.n_heads);
             self.parts = Some(zeros(self.slots * c.n_heads * t.div_ceil(PART) * (dh + 4)));
         }
+        if options.fused != Fused::Off || options.device_pick {
+            if let Some(why) = fused_unsupported(model, self.used) { panic!("fused step or device pick: {why}"); }
+        }
         if options.half_weights && self.half.is_none() { self.map_half(model); }
         self.options = options;
+        self.tripped = None;
         if options.half_weights { self.refresh_half(model, false, gpu); }
         self.recorded = std::array::from_fn(|_| None);
         self.warm = false;
+        self.desc_dirty = true;
+        self.groups = match options.groups {
+            // One per compute unit: max_grid_blocks is 8 x the resident 256-thread blocks,
+            // which are 4 per compute unit.
+            0 => (iara_hip::kernel::max_grid_blocks() / 32).max(1),
+            g => g as u32,
+        };
+    }
+
+    /// Seconds per stage of [`STAGES`] and the steps they cover (`DecodeOptions::diagnose`).
+    pub fn stages(&self) -> ([f64; STAGES.len()], u64) {
+        let d = self.diag.borrow();
+        (d.seconds, d.steps)
+    }
+
+    /// Zero the stage times.
+    pub fn reset_stages(&self) {
+        let mut d = self.diag.borrow_mut();
+        d.seconds = [0.0; STAGES.len()];
+        d.steps = 0;
+    }
+
+    /// Fused launches cancelled (some workgroup not resident in time) and repeated.
+    pub fn fused_retries(&self) -> u64 { self.retries }
+
+    /// Steps that the separate kernels finished after repeated cancelled fused launches.
+    pub fn fused_fallbacks(&self) -> u64 { self.fallbacks }
+
+    /// Test hook: the next `skip` fused launches run normally; from then on the next `count`
+    /// launches that reach their handshake are cancelled by it (as when a workgroup is not
+    /// resident in time). Launches that skip their work because an earlier launch of the same
+    /// run failed do not count, so all `count` cancels happen (natural ones come on top).
+    pub fn inject_cancels(&mut self, skip: u32, count: u32) {
+        (self.inject_skip, self.inject_count, self.inject_armed) = (skip, count, false);
+    }
+
+    /// Diagnostic mode: wait for the device and charge the time since the last mark to `stage`
+    /// (`None`: only restart the clock).
+    fn mark(&self, stage: Option<usize>, gpu: &GpuContext) {
+        if !self.options.diagnose { return; }
+        gpu.synchronize().expect("synchronize (diagnose)");
+        let mut d = self.diag.borrow_mut();
+        let now = Instant::now();
+        if let Some(s) = stage { d.seconds[s] += (now - d.last).as_secs_f64(); }
+        d.last = now;
     }
 
     /// Bytes of the fp16 weight copies (0 without them).
@@ -433,6 +641,7 @@ impl CachedGenerator {
                 self.map_half(model);
                 (self.recorded, self.warm) = (std::array::from_fn(|_| None), false);
             }
+            self.desc_dirty = true;
         }
         let Some(h) = &self.half else { return };
         for &(w, c, n) in &h.map {
@@ -486,7 +695,10 @@ impl CachedGenerator {
         unsafe { gpu.copy_d2d(at(model.logits_dev(), (len - 1) * v), at(self.out, slot * v), v * 4).expect("keep logits"); }
         if tables || self.generation != model.batch_generation() {
             model.front_tables(self.by_byte, self.by_row, self.input, t, gpu);
-            if self.generation != model.batch_generation() { (self.recorded, self.warm) = (std::array::from_fn(|_| None), false); }
+            if self.generation != model.batch_generation() {
+                (self.recorded, self.warm) = (std::array::from_fn(|_| None), false);
+                self.desc_dirty = true;
+            }
             self.generation = model.batch_generation();
         }
         // The weights changed since the copies were made after a pass: forward_eval above
@@ -571,8 +783,17 @@ impl CachedGenerator {
             for j in 0..MAX_LAGS { r[BYTES + j] = if j < n { seq.context[n - 1 - j] as i32 } else { -1 }; }
         }
         if self.on[0] {
+            if self.options.fused != Fused::Off { self.settle_serial(); }
+            let first = self.serial;
             self.row(model, gpu);
-            unsafe { gpu.copy_d2h(self.out, &mut self.logits).expect("D2H logits"); }
+            if self.options.fused == Fused::Off {
+                let v = self.slots * BrasaConfig::VOCAB_SIZE;
+                unsafe { gpu.copy_d2h(self.out, &mut self.logits[..v]).expect("D2H logits"); }
+            } else {
+                self.read_fused(model, first, gpu);
+            }
+            self.mark(Some(ST_LOGITS), gpu);
+            self.diag.borrow_mut().steps += 1;
         }
         for (b, byte) in bytes.iter().enumerate() {
             let (Some(byte), false) = (*byte, self.record[b * SEQ + ON] != 0) else { continue };
@@ -600,11 +821,17 @@ impl CachedGenerator {
 
     /// The new row of every slot through the model: `ctl` to `out`.
     fn row(&mut self, model: &BrasaModel, gpu: &mut GpuContext) {
+        self.mark(None, gpu);
         // SAFETY: `ctl` holds one record per slot.
         unsafe { gpu.copy_h2d_i32(&self.record[..self.slots * SEQ], self.ctl).expect("H2D step record"); }
         // Weights written since the copies were made (a step without a new text).
         if self.half_stale(model, false) { self.refresh_half(model, false, gpu); }
-        if !self.options.record || iara_hip::kprof::enabled() { return self.kernels(model, gpu); }
+        self.mark(Some(ST_RECORD), gpu);
+        if self.options.fused != Fused::Off {
+            self.fused_launches(model, 0, gpu);
+            return self.mark(Some(ST_FUSED), gpu);
+        }
+        if !self.options.record || iara_hip::kprof::enabled() || self.options.diagnose { return self.kernels(model, gpu); }
         let key = self.on.iter().enumerate().fold(0, |k, (l, &on)| k | (on as usize) << l);
         if self.recorded[key].is_none() && !self.warm {
             // The first step runs eagerly: kernels are looked up and loaded outside a recording.
@@ -633,26 +860,36 @@ impl CachedGenerator {
     }
 
     /// The kernels of one step, `ctl` already on the device.
-    fn kernels(&self, model: &BrasaModel, gpu: &mut GpuContext) {
+    fn kernels(&self, model: &BrasaModel, gpu: &mut GpuContext) { self.kernels_from(model, 0, gpu) }
+
+    /// The kernels of one step from block `from` on. `from > 0` finishes a step whose
+    /// blocks before `from` ran as fused launches (one level only): x already holds every
+    /// residual addition of those blocks, so nothing is added before block `from`.
+    pub(super) fn kernels_from(&self, model: &BrasaModel, from: usize, gpu: &mut GpuContext) {
         self.f32_products.set(0);
         let c = &model.config;
         let (nb, d, dh) = (self.slots, c.d_model, c.d_model / c.n_heads);
         let (n, tmp) = (self.n, self.tmp);
         let lags = *c.conv_kernels.iter().max().expect("conv kernels");
-        let mut a = Args::new().ptr(self.ctl.0).ptr(model.front_bias().0).ptr(self.by_byte.0).ptr(self.by_row.0).ptr(self.x[0].0)
-            .dim(nb).dim(d).dim(lags);
-        run("bd_front", grid(nb * d, 4), 0, &mut a, gpu);
+        assert!(from == 0 || c.arch.coarse == 0, "resuming a step inside needs one level");
+        if from == 0 {
+            let mut a = Args::new().ptr(self.ctl.0).ptr(model.front_bias().0).ptr(self.by_byte.0).ptr(self.by_row.0).ptr(self.x[0].0)
+                .dim(nb).dim(d).dim(lags);
+            run("bd_front", grid(nb * d, 4), 0, &mut a, gpu);
+            self.mark(Some(ST_FRONT), gpu);
+        }
 
         // What the next norm adds to the residual stream.
         let mut add = GpuPtr::null();
         let blocks = model.blocks.len();
-        for (i, (blk, kept)) in model.blocks.iter().zip(&self.kept).enumerate() {
+        for (i, (blk, kept)) in model.blocks.iter().zip(&self.kept).enumerate().skip(from) {
             let link = |l: usize| &model.arch.as_ref().expect("scales").links[l];
             match c.arch.enter(i, blocks) {
                 Enter::Up(l) if self.on[l] => {
                     self.norm(l, add, wp(&link(l).up_norm), c.norm_eps, false, true, gpu);
                     self.gemv(l + 1, n, wp(&link(l).up), tmp, d, d, false, gpu);
                     add = tmp;
+                    self.mark(Some(ST_SCALES), gpu);
                 }
                 Enter::Down(l) if self.on[l] => {
                     if self.on[l + 1] {
@@ -660,6 +897,7 @@ impl CachedGenerator {
                         self.gemv(l + 1, n, wp(&link(l).down), self.down[l], d, d, false, gpu);
                     }
                     add = self.down[l];
+                    self.mark(Some(ST_SCALES), gpu);
                 }
                 _ => {}
             }
@@ -667,12 +905,14 @@ impl CachedGenerator {
             if !self.on[l] { continue; }
             let at = &blk.attention;
             self.norm(l, add, rms(&blk.norm1), c.norm_eps, c.is_liquid(i), false, gpu);
+            self.mark(Some(ST_NORM), gpu);
             match *kept {
                 Kept::Liquid(h) => {
                     let s = c.liquid_dim();
                     self.gemv(l, n, wp(&at.q_proj.weight), self.joint, 3 * s, d, false, gpu);
                     self.liquid(l, model.liquid_const_dev, false, h, s, gpu);
                     self.gemv(l, self.mixed, wp(&at.out_proj.weight), tmp, d, s, false, gpu);
+                    self.mark(Some(ST_LIQUID), gpu);
                 }
                 Kept::Attention { keys, values, parallel } => {
                     let (h, kv) = (c.n_heads, c.n_kv_heads);
@@ -694,20 +934,24 @@ impl CachedGenerator {
                         run("bd_attn", (nb * h) as u32, rows * 4, &mut a, gpu);
                     }
                     self.gemv(l, self.mixed, model.attention_out(Precision::F32, i), tmp, d, d, false, gpu);
+                    self.mark(Some(ST_ATTN), gpu);
                     if let Some(state) = parallel {
                         let q = model.arch.as_ref().and_then(|a| a.liquid[i].as_ref()).expect("parallel liquid");
                         let s = c.parallel_dim();
                         self.gemv(l, n, wp(&q.input), self.joint, 3 * s, d, false, gpu);
                         self.liquid(l, wp(&q.bias), true, state, s, gpu);
                         self.gemv(l, self.mixed, tp(&q.folded_liquid), tmp, d, s, true, gpu);
+                        self.mark(Some(ST_LIQUID), gpu);
                     }
                 }
             }
             self.norm(l, tmp, rms(&blk.norm2), c.norm_eps, false, false, gpu);
+            self.mark(Some(ST_NORM), gpu);
             let MlpBlock::Swiglu(mlp) = &blk.mlp else { panic!("cached step needs SwiGLU") };
             self.product(true, l, n, wp(&mlp.gate_proj.weight), self.hidden, c.d_ff, d, false, gpu);
             self.gemv(l, self.hidden, wp(&mlp.down_proj.weight), tmp, d, c.d_ff, false, gpu);
             add = tmp;
+            self.mark(Some(ST_MLP), gpu);
         }
         self.norm(0, add, wp(&model.final_norm.weight), model.final_norm.eps, false, false, gpu);
         self.gemv(0, n, wp(&model.head.weight), self.out, BrasaConfig::VOCAB_SIZE, d, false, gpu);
@@ -719,6 +963,7 @@ impl CachedGenerator {
                 .ptr(self.losses.0).ptr(null).ptr(null).ptr(null).dim(nb).dim(1).dim(1).dim(2 * SEQ).f32(1.0);
             launch("cp_mix_f32", nb.div_ceil(BLOCK / gpu.wave_size() as usize) as u32, BLOCK, &mut a, gpu);
         }
+        self.mark(Some(ST_HEAD), gpu);
     }
 
     /// `x[l] += add`, `n = RMSNorm(x[l])`; with `sum` also the sum of the open block

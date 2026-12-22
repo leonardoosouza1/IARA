@@ -92,7 +92,7 @@ cargo test --features gpu-tests
 
 Checkpoints, runs, corpora and models do not belong in the repository, and no path of one machine
 belongs in the source: programs take folders as options, tests read them from the environment
-(`IARA_TEST_TEXT`, `IARA_QWEN_DIR`, `IARA_GGUF`, ...). Heavy data goes to the disk the owner of
+(`IARA_TEST_TEXT`, `IARA_QWEN_DIR`, `IARA_GGUF`, ...). Heavy data goes to the disk the user of
 the machine sets aside for it, never to `/tmp`.
 
 ## Contributing
@@ -101,7 +101,7 @@ the machine sets aside for it, never to `/tmp`.
 - Keep the crate dependency chain clean. No circular dependencies.
 - One concern per crate. If a change doesn't fit an existing crate, propose a new one.
 
-## GPU Architecture Rules (MANDATORY for all agents)
+## GPU Architecture Rules (mandatory)
 
 The training/inference hot loop MUST NOT touch the CPU. CPU loads data and orchestrates; once data is in VRAM, everything runs on GPU until end of step. The only D2H allowed in the hot loop is 1 loss scalar (4 bytes) per step.
 

@@ -71,6 +71,154 @@ fn cancelled_line(cancelled: u64, steps: u64, step_groups: usize) -> String {
 }
 
 /// Run the benchmark and print a short report.
+/// Index of the first largest value.
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// `--seqs`: aggregate greedy decode speed of `decode_batch` with `n` sequences (logits of every
+/// row read to the host and argmax there, as the token server does) against the single-sequence
+/// path, with its argmax on the device and with its logits read to the host. Every sequence
+/// starts from its own `prompt` variant; sequence 0's prompt is `prompt` itself, so its tokens
+/// are compared with those of the single-sequence path.
+fn seqs_speed(model: &mut iara_serve::QuantModel, prompt: &[u32], args: &BenchArgs) -> Result<(), String> {
+    let vocab = model.config().vocab;
+    let most = *args.seqs.iter().max().ok_or("--seqs is empty")?;
+    model.set_sequences(most)?;
+    model.select(0)?;
+    let n_tok = args.n_tokens;
+    let mut row = vec![0.0f32; vocab];
+    let (mut device, mut host) = (Vec::new(), Vec::new());
+    let mut single_tokens = Vec::new();
+    for step in 0..args.warmup_steps + args.bench_steps {
+        model.seq_rm(0, 0)?;
+        let mut tok = model.feed(prompt);
+        let t = Instant::now();
+        for _ in 0..n_tok {
+            tok = model.feed(&[tok]);
+        }
+        let d = n_tok as f64 / t.elapsed().as_secs_f64();
+        model.seq_rm(0, 0)?;
+        model.feed(prompt);
+        model.read_logits_into(&mut row)?;
+        let mut tok = argmax(&row);
+        let mut toks = vec![tok];
+        let t = Instant::now();
+        for _ in 0..n_tok {
+            model.feed(&[tok]);
+            model.read_logits_into(&mut row)?;
+            tok = argmax(&row);
+            toks.push(tok);
+        }
+        let h = n_tok as f64 / t.elapsed().as_secs_f64();
+        if step >= args.warmup_steps {
+            device.push(d);
+            host.push(h);
+        }
+        single_tokens = toks;
+    }
+    let ((d, ds), (h, hs)) = (mean_sd(&device), mean_sd(&host));
+    println!("seqs single path, argmax on device      {d:9.2} +- {ds:5.2} tok/s");
+    println!("seqs single path, logits to host        {h:9.2} +- {hs:5.2} tok/s");
+    // A cancelled single-launch step waits for the handshake, then reruns on separate kernels.
+    println!("seqs single path CANCELS cancelled={} fallback={} (step_retries {})", model.cancelled_steps, model.fallback_steps, model.step_retries);
+    let mut rows = vec![0.0f32; most * vocab];
+    for &n in &args.seqs {
+        let mut agg = Vec::new();
+        let mut launches = 0;
+        let mut same = 0;
+        for step in 0..args.warmup_steps + args.bench_steps {
+            let mut toks: Vec<u32> = Vec::with_capacity(n);
+            for s in 0..n {
+                model.seq_rm(s, 0)?;
+                model.select(s)?;
+                let mut p = prompt.to_vec();
+                p[0] = ((p[0] as usize + s * 7919) % vocab) as u32;
+                model.feed(&p);
+                model.read_logits_into(&mut row)?;
+                toks.push(argmax(&row));
+            }
+            model.select(0)?;
+            let mut seq0 = vec![toks[0]];
+            let mut items: Vec<(usize, u32)> = toks.iter().enumerate().map(|(s, &t)| (s, t)).collect();
+            iara_hip::reset_launch_count();
+            let t = Instant::now();
+            for _ in 0..n_tok {
+                model.decode_batch(&items, &mut rows[..n * vocab])?;
+                for (s, it) in items.iter_mut().enumerate() {
+                    it.1 = argmax(&rows[s * vocab..(s + 1) * vocab]);
+                }
+                seq0.push(items[0].1);
+            }
+            let secs = t.elapsed().as_secs_f64();
+            launches = iara_hip::launch_count() / n_tok as u64;
+            if step >= args.warmup_steps {
+                agg.push((n * n_tok) as f64 / secs);
+            }
+            same = seq0.iter().zip(&single_tokens).take_while(|(a, b)| a == b).count();
+        }
+        if args.kernel_times {
+            kernel_times(model, n, &mut rows, vocab)?;
+        }
+        let (m, sd) = mean_sd(&agg);
+        println!(
+            "seqs decode_batch n={n:<2} aggregate {m:9.2} +- {sd:5.2} tok/s ({:.2}x the single path to host), {launches} launches/step, sequence 0 equal to the single path for {same} of {} tokens",
+            m / h, n_tok + 1,
+        );
+    }
+    Ok(())
+}
+
+/// `--kernel-times`: a few more `decode_batch` steps of `n` rows (after the timed ones, which
+/// are not affected) with a sync after every launch, and per kernel tag: launches per step,
+/// microseconds per launch, milliseconds per step. Each time includes one launch and one
+/// sync (about 10-20 us of host overhead per launch): a ranking, not a profile.
+fn kernel_times(model: &mut iara_serve::QuantModel, n: usize, rows: &mut [f32], vocab: usize) -> Result<(), String> {
+    let room = (0..n).map(|s| model.max_seq() - model.seq_len(s)).min().unwrap_or(0);
+    let steps = 8.min(room);
+    if steps == 0 {
+        println!("seqs kernel-times n={n}: no room left in the cache, skipped");
+        return Ok(());
+    }
+    let mut items: Vec<(usize, u32)> = (0..n).map(|s| (s, 0)).collect();
+    for it in items.iter_mut() {
+        it.1 = argmax(&rows[it.0 * vocab..(it.0 + 1) * vocab]);
+    }
+    model.profile = Some(Default::default());
+    let t = Instant::now();
+    let mut run = || -> Result<(), String> {
+        for _ in 0..steps {
+            model.decode_batch(&items, &mut rows[..n * vocab])?;
+            for (s, it) in items.iter_mut().enumerate() {
+                it.1 = argmax(&rows[s * vocab..(s + 1) * vocab]);
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    let wall = t.elapsed().as_secs_f64() * 1e3 / steps as f64;
+    // Off again whatever happened: the timer syncs after every launch.
+    let prof = model.profile.take().unwrap_or_default();
+    r?;
+    let mut v: Vec<_> = prof.into_iter().collect();
+    v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let total: f64 = v.iter().map(|(_, (_, us))| us).sum::<f64>() / 1e3 / steps as f64;
+    println!("seqs kernel-times n={n} steps={steps} synced step {wall:.2} ms, sum of kernels {total:.2} ms (sync after each launch)");
+    for (tag, (count, us)) in v {
+        println!(
+            "seqs kernel-times n={n} {tag:<14} {:6.1} launches/step {:8.1} us/launch {:7.3} ms/step",
+            count as f64 / steps as f64, us / count as f64, us / 1e3 / steps as f64,
+        );
+    }
+    Ok(())
+}
+
 pub fn run(args: &BenchArgs) -> Result<(), String> {
     let format = args.format.as_deref().or(args.quantize.then_some("q4_0"));
     let context = (args.seq_len + args.n_tokens + 1).max(1024);
@@ -119,6 +267,13 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
         }
     }
     let guided = (args.prompt != BenchArgs::DEFAULT_PROMPT).then(|| lookup_speed(model, &text_ids, args)).transpose()?;
+    if !args.seqs.is_empty() {
+        model.multi_attn_rows = args.multi_attn_rows;
+        model.multi_single_below = args.multi_single_below;
+        model.multi_fused = args.multi_fused;
+        println!("seqs options: multi_attn_rows={} multi_fused={} multi_single_below={}", model.multi_attn_rows, model.multi_fused, model.multi_single_below);
+        seqs_speed(model, &prompt, args)?;
+    }
     let (w, s) = model.vram_bytes();
     let (free, total) = iara_hip::mem_info().map_err(|e| e.to_string())?;
     let show = |name: &str, v: &[f64], unit: &str| {

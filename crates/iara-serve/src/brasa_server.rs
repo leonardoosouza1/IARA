@@ -179,6 +179,10 @@ pub struct BrasaServeConfig {
     pub chat_turns: (String, String),
     /// Stop strings added to every chat request.
     pub chat_stops: Vec<String>,
+    /// Limits per client identity (answers in progress, grammar work per window).
+    pub key_limits: crate::key_limits::KeyLimits,
+    /// The same limits per client address (see [`crate::key_limits`]).
+    pub peer_limits: crate::key_limits::KeyLimits,
 }
 
 impl Default for BrasaServeConfig {
@@ -196,6 +200,8 @@ impl Default for BrasaServeConfig {
             limits: Limits::default(),
             chat_turns: ("Pergunta: ".into(), "Resposta:".into()),
             chat_stops: vec!["\n\n".into(), "\nPergunta:".into()],
+            key_limits: crate::key_limits::KeyLimits::server(),
+            peer_limits: crate::key_limits::KeyLimits::peer(),
         }
     }
 }
@@ -215,6 +221,8 @@ pub struct Parsed {
     pub stream: bool,
     /// Send a usage chunk at the end of a stream.
     pub include_usage: bool,
+    /// Grammar (GBNF text) over bytes, from `grammar`, `json_schema` or `response_format`.
+    pub grammar: Option<String>,
 }
 
 /// Most stop strings and their longest length.
@@ -293,7 +301,13 @@ pub fn parse_request(body: &[u8], chat: bool, cfg: &BrasaServeConfig) -> Result<
     if !matches!(j, Json::Object(_)) {
         return Err("the body must be a JSON object".into());
     }
-    refuse_unsupported(&j)?;
+    // Grammars are supported here (over bytes); everything else refused as before.
+    let mut rest = j.clone();
+    if let Json::Object(m) = &mut rest {
+        m.retain(|(k, _)| !matches!(k.as_str(), "grammar" | "json_schema" | "response_format"));
+    }
+    refuse_unsupported(&rest)?;
+    let grammar = crate::token_server::grammar_of(&j)?;
     let prompt = if chat {
         let m = j.get("messages").and_then(Json::as_list).ok_or("messages must be a list")?;
         chat_prompt(m, &cfg.chat_turns)?
@@ -321,7 +335,7 @@ pub fn parse_request(body: &[u8], chat: bool, cfg: &BrasaServeConfig) -> Result<
     sampling_settings(&j, &mut s)?;
     let stream = j.get("stream").map(|v| v.as_bool().ok_or("stream must be true or false")).transpose()?.unwrap_or(false);
     let include_usage = j.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Json::as_bool).unwrap_or(false);
-    Ok(Parsed { prompt: prompt.into_bytes(), sampling: s, stops, max_bytes, stream, include_usage })
+    Ok(Parsed { prompt: prompt.into_bytes(), sampling: s, stops, max_bytes, stream, include_usage, grammar })
 }
 
 /// Read the llama.cpp sampler settings of a request body into `s` (keys missing
@@ -414,7 +428,7 @@ pub fn sampling_settings_for(j: &Json, s: &mut SamplingParams, n_vocab: usize, t
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
-        405 => "Method Not Allowed", 408 => "Request Timeout", 413 => "Payload Too Large", 429 => "Too Many Requests",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 413 => "Payload Too Large", 422 => "Unprocessable Content", 429 => "Too Many Requests",
         431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "Service Unavailable",
     }
 }
@@ -430,7 +444,7 @@ fn respond(s: &mut impl Write, code: u16, kind: &str, body: &str) {
 }
 
 fn error(s: &mut impl Write, code: u16, message: &str) {
-    let kind = if code >= 500 { "server_error" } else { "invalid_request_error" };
+    let kind = if code >= 500 { "server_error" } else { crate::key_limits::limit_status(message).map_or("invalid_request_error", |(_, k)| k) };
     respond(s, code, "application/json", &format!(r#"{{"error":{{"message":{},"type":"{kind}"}}}}"#, quoted(message)));
 }
 
@@ -463,6 +477,8 @@ pub fn metrics_text(m: &Metrics, busy: usize, slots: usize) -> String {
 // ── Server ──────────────────────────────────────────────────────────────────
 
 struct Shared {
+    keys: Arc<crate::key_limits::KeyLedger>,
+    peers: Arc<crate::key_limits::KeyLedger>,
     cfg: BrasaServeConfig,
     jobs: SyncSender<Job>,
     stats: Arc<Mutex<(Metrics, usize)>>,
@@ -519,6 +535,12 @@ fn admit_client(req: &Request, cfg: &BrasaServeConfig) -> Result<(), (u16, &'sta
     Ok(())
 }
 
+/// The byte vocabulary: token `i` is byte `i`.
+pub fn byte_vocab() -> Arc<Vec<Vec<u8>>> {
+    static V: std::sync::OnceLock<Arc<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| Arc::new((0..=255u8).map(|b| vec![b]).collect())).clone()
+}
+
 fn client(mut tcp: TcpStream, sh: &Shared) {
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
@@ -530,7 +552,23 @@ fn client(mut tcp: TcpStream, sh: &Shared) {
     if let Err((code, m)) = admit_client(&req, &sh.cfg) {
         return error(&mut tcp, code, m);
     }
+    // Identity from how the request was admitted and where it came from, never from its body.
+    let mut ledgers = vec![(sh.keys.clone(), crate::key_limits::identity(sh.cfg.api_key.is_some()).to_string())];
+    if let Some(who) = tcp.peer_addr().ok().and_then(|p| crate::key_limits::remote_identity(p.ip())) {
+        ledgers.push((sh.peers.clone(), who));
+    }
+    // Held until the engine drops the job (it moves into the job).
+    let mut in_progress = if req.method == "POST" {
+        match crate::key_limits::enter_all(&ledgers) {
+            Ok(g) => g,
+            Err(m) => return error(&mut tcp, 429, &m),
+        }
+    } else {
+        Vec::new()
+    };
+    let fault = sh.stats.lock().map(|g| g.0.engine_fault).unwrap_or(true);
     let chat = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") if fault => return error(&mut tcp, 503, crate::token_sched::ENGINE_FAULT),
         ("GET", "/health") => return respond(&mut tcp, 200, "application/json", r#"{"status":"ok"}"#),
         ("GET", "/v1/models") => {
             let body = format!(r#"{{"object":"list","data":[{{"id":{},"object":"model","owned_by":"iara"}}]}}"#, quoted(&sh.cfg.model_name));
@@ -545,14 +583,29 @@ fn client(mut tcp: TcpStream, sh: &Shared) {
         (_, "/health" | "/v1/models" | "/metrics" | "/v1/completions" | "/v1/chat/completions") => return error(&mut tcp, 405, "method not allowed"),
         _ => return error(&mut tcp, 404, "not found"),
     };
+    if fault {
+        return error(&mut tcp, 503, crate::token_sched::ENGINE_FAULT);
+    }
     let p = match parse_request(&req.body, chat, &sh.cfg) {
         Ok(p) => p,
         Err(m) => return error(&mut tcp, 400, &m),
     };
+    let constraint = match &p.grammar {
+        None => None,
+        Some(g) => match crate::token_server::grammar_constraint(g, byte_vocab(), Vec::new(), crate::token_server::GrammarBudget {
+            ledgers,
+            ..Default::default()
+        })
+        .and_then(|make| make()) {
+            Ok(c) => Some(c),
+            Err(e) => return error(&mut tcp, 400, &format!("grammar: {e}")),
+        },
+    };
     let (tx, rx) = channel();
     let job = Job {
         prompt: p.prompt, sampling: p.sampling, stops: p.stops, max_bytes: p.max_bytes,
-        deadline: Instant::now() + Duration::from_secs(sh.cfg.request_seconds), events: tx,
+        deadline: Instant::now() + Duration::from_secs(sh.cfg.request_seconds), events: tx, constraint,
+        guards: std::mem::take(&mut in_progress),
     };
     if let Err(m) = offer(&sh.jobs, job) {
         let code = if m.starts_with("busy") { 429 } else { 503 };
@@ -592,6 +645,14 @@ fn client(mut tcp: TcpStream, sh: &Shared) {
                     chunk(Some(&t), None) + "\n\n"
                 }
                 Event::Done(f) => {
+                    // An error (a limit, an engine fault) is an error event with its type and code,
+                    // as in the token server (before: only finish_reason "error").
+                    if let crate::bytes_sched::FinishReason::Error(m) = &f.reason {
+                        let (code, kind) = crate::key_limits::limit_status(m).unwrap_or((500, "server_error"));
+                        let e = format!("data: {{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"code\":{code}}}}}\n\ndata: [DONE]\n\n", quoted(m));
+                        let _ = tcp.write_all(e.as_bytes()).and_then(|_| tcp.flush());
+                        return;
+                    }
                     let mut out = chunk(None, Some(f.reason.api_name())) + "\n\n";
                     if p.include_usage {
                         out += &format!("data: {{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":{model},\"choices\":[],\"usage\":{}}}\n\n", usage(&f));
@@ -612,6 +673,11 @@ fn client(mut tcp: TcpStream, sh: &Shared) {
             Event::Text(t) => text.push_str(&trim(t)),
             Event::Done(f) => {
                 if let crate::bytes_sched::FinishReason::Error(m) = &f.reason {
+                    // A limit the client went over is its error (4xx), with the text so far.
+                    if let Some((code, kind)) = crate::key_limits::limit_status(m) {
+                        let body = format!(r#"{{"error":{{"message":{},"type":"{kind}","code":{code},"partial_text":{}}}}}"#, quoted(m), quoted(&text));
+                        return respond(&mut tcp, code, "application/json", &body);
+                    }
                     return error(&mut tcp, 500, m);
                 }
                 let choice = if chat {
@@ -670,7 +736,10 @@ where
     }).map_err(|e| e.to_string())?;
     let slots = ready_rx.recv().map_err(|_| "the engine thread ended".to_string())??;
     eprintln!("[iara-brasa-serve] {slots} slots, listening on {addr}");
-    let shared = Arc::new(Shared { cfg, jobs: jobs_tx, stats, slots, connections: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared {
+        keys: crate::key_limits::KeyLedger::new(cfg.key_limits.clone()),
+        peers: crate::key_limits::KeyLedger::for_peers(cfg.peer_limits.clone()),
+        cfg, jobs: jobs_tx, stats, slots, connections: AtomicUsize::new(0) });
     accept_loop(listener, shared);
     Ok(())
 }

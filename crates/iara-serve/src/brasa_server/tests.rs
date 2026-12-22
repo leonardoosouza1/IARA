@@ -319,3 +319,25 @@ fn review_repeated_logit_bias_key() {
     let p = parse_request(br#"{"prompt":"x","logit_bias":{"65":50,"65":1}}"#, false, &cfg()).unwrap();
     assert_eq!(p.sampling.logit_bias, vec![(65, 1.0)]);
 }
+
+// A streamed BRASA answer that a limit ended sent only finish_reason
+// "error", while the docs promise an error event with type and code in both servers. Here the
+// identity's grammar time (1 ns) runs out after the first byte: a 429 error event, then [DONE].
+#[test]
+fn streamed_limit_end_is_an_error_event() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let limits = crate::key_limits::KeyLimits { grammar_time: Duration::from_nanos(1), ..crate::key_limits::KeyLimits::server() };
+    let c = BrasaServeConfig { key_limits: limits, ..cfg() };
+    std::thread::spawn(move || {
+        serve_listener(l, c, || Ok(Cycle { ctx: vec![Vec::new(); 2], logits: vec![vec![0.0; 256]; 2] }), 64).unwrap();
+    });
+    let r = call(addr, &post("/v1/completions", r#"{"prompt":"o","max_tokens":20,"temperature":0,"stream":true,"grammar":"root ::= [a-z ]+"}"#));
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.contains(r#""type":"rate_limit_exceeded","code":429"#), "{r}");
+    assert!(!r.contains(r#""finish_reason":"error""#), "{r}");
+    assert!(r.trim_end().ends_with("data: [DONE]"), "{r}");
+    // Not streamed: the 429 with the text so far.
+    let r = call(addr, &post("/v1/completions", r#"{"prompt":"o","max_tokens":20,"temperature":0,"grammar":"root ::= [a-z ]+"}"#));
+    assert!(r.starts_with("HTTP/1.1 429") && r.contains("partial_text"), "{r}");
+}

@@ -1,0 +1,901 @@
+# Accept/reject cases ported from llama.cpp tests/test-grammar-integration.cpp (MIT license).
+# PASS/FAIL lines: JSON arrays; strings are text, integers are special token ids.
+### KIND schema
+### NAME min 0
+### SOURCE
+{
+            "type": "integer",
+            "minimum": 0
+        }
+### PASS
+["0"]
+["10"]
+["12"]
+["10000"]
+### FAIL
+["-1"]
+["-10"]
+["-10000"]
+["-100000000000000000000000000000000"]
+["100000000000000000000000000000000"]
+["00"]
+["01"]
+["-0"]
+### END
+### KIND schema
+### NAME min 2
+### SOURCE
+{
+            "type": "integer",
+            "minimum": 2
+        }
+### PASS
+["2"]
+["3"]
+["4"]
+["10"]
+["20"]
+["1234567890000000"]
+### FAIL
+["0"]
+["1"]
+["-1"]
+["-100"]
+["0"]
+["1"]
+["01"]
+["02"]
+["12345678900000000"]
+### END
+### KIND schema
+### NAME min 456
+### SOURCE
+{
+            "type": "integer",
+            "minimum": 456
+        }
+### PASS
+["456"]
+["4560"]
+["457"]
+["460"]
+["500"]
+### FAIL
+["455"]
+["356"]
+["50"]
+["050"]
+["-1"]
+["-456"]
+### END
+### KIND schema
+### NAME min -123
+### SOURCE
+{
+            "type": "integer",
+            "minimum": -123
+        }
+### PASS
+["-123"]
+["-122"]
+["-11"]
+["-1"]
+["0"]
+["1"]
+["123"]
+["1234"]
+["2345"]
+### FAIL
+["-1234"]
+["-124"]
+### END
+### KIND schema
+### NAME max 9999
+### SOURCE
+{
+            "type": "integer",
+            "maximum": 9999
+        }
+### PASS
+["-99999"]
+["0"]
+["9999"]
+### FAIL
+["10000"]
+["99991"]
+### END
+### KIND schema
+### NAME max -9999
+### SOURCE
+{
+            "type": "integer",
+            "maximum": -9999
+        }
+### PASS
+["-10000"]
+["-9999"]
+### FAIL
+["-9998"]
+["0"]
+["9999"]
+### END
+### KIND schema
+### NAME min 5 max 30
+### SOURCE
+{
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 30
+        }
+### PASS
+["5"]
+["10"]
+["30"]
+### FAIL
+["05"]
+["4"]
+["-1"]
+["31"]
+["123"]
+["0123"]
+### END
+### KIND schema
+### NAME min 1 max 900719925474091
+### SOURCE
+{
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 900719925474091
+        }
+### PASS
+["1"]
+["2"]
+["10"]
+["900719925474090"]
+["900719925474091"]
+### FAIL
+["0"]
+["01"]
+["900719925474092"]
+["9007199254740910"]
+### END
+### KIND schema
+### NAME min -1 max 1
+### SOURCE
+{
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 1
+        }
+### PASS
+["-1"]
+["0"]
+["1"]
+### FAIL
+["-11"]
+["-10"]
+["-2"]
+["2"]
+["10"]
+["11"]
+### END
+### KIND schema
+### NAME min -123 max 42
+### SOURCE
+{
+            "type": "integer",
+            "minimum": -123,
+            "maximum": 42
+        }
+### PASS
+["-123"]
+["-122"]
+["-13"]
+["-11"]
+["-2"]
+["-1"]
+["0"]
+["1"]
+["5"]
+["10"]
+["39"]
+["40"]
+["42"]
+### FAIL
+["-0123"]
+["-124"]
+["-1123"]
+["-200"]
+["43"]
+["123"]
+["0123"]
+### END
+### KIND schema
+### NAME exclusive min / max
+### SOURCE
+{
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 10000
+        }
+### PASS
+["1"]
+["9999"]
+### FAIL
+["0"]
+["01"]
+["10000"]
+["99999"]
+### END
+### KIND grammar
+### NAME simple grammar
+### SOURCE
+root ::= expr
+            expr ::= term ("+" term)*
+            term ::= number
+            number ::= [0-9]+
+### PASS
+["42"]
+["1+2+3+4+5"]
+["123+456"]
+### FAIL
+["+"]
+["/ 3"]
+["1+2+3+4+5+"]
+["12a45"]
+### END
+### KIND grammar
+### NAME simple grammar with tokens
+### SOURCE
+root ::= <[10]> content <[11]>
+            content ::= (!<[11]>)*
+### PASS
+[10, "hello world", 11]
+[10, "text with ", 12, " other tokens ", 13, " mixed in", 11]
+[10, 11]
+[10, 12, 13, 14, 15, 11]
+[10, "a", 11]
+### FAIL
+[10, "missing end token"]
+[10]
+["missing start token", 11]
+[10, 11, 11]
+[11, "wrong order", 10]
+### END
+### KIND grammar
+### NAME medium complexity grammar
+### SOURCE
+root ::= expression
+            expression ::= term ws (("+"|"-") ws term)*
+            term ::= factor ws (("*"|"/") ws factor)*
+            factor ::= number | variable | "(" expression ")" | function-call
+            number ::= [0-9]+
+            variable ::= [a-zA-Z_][a-zA-Z0-9_]*
+            function-call ::= variable ws "(" (expression ("," ws expression)*)? ")"
+            ws ::= [ \t\n\r]?
+### PASS
+["42"]
+["1*2*3*4*5"]
+["x"]
+["x+10"]
+["x1+y2"]
+["(a+b)*(c-d)"]
+["func()"]
+["func(x,y+2)"]
+["a*(b+c)-d/e"]
+["f(g(x),h(y,z))"]
+["x + 10"]
+["x1 + y2"]
+["(a + b) * (c - d)"]
+["func()"]
+["func(x, y + 2)"]
+["a * (b + c) - d / e"]
+["f(g(x), h(y, z))"]
+["123+456"]
+["123*456*789-123/456+789*123"]
+["123+456*789-123/456+789*123-456/789+123*456-789/123+456*789-123/456+789*123-456"]
+### FAIL
+["+"]
+["/ 3x"]
+["x + + y"]
+["a * / b"]
+["func(,)"]
+["func(x y)"]
+["(a + b"]
+["x + y)"]
+["a + b * (c - d"]
+["42 +"]
+["x +"]
+["x + 10 +"]
+["(a + b) * (c - d"]
+["func("]
+["func(x, y + 2"]
+["a * (b + c) - d /"]
+["f(g(x), h(y, z)"]
+["123+456*789-123/456+789*123-456/789+123*456-789/123+456*789-123/456+789*123-456/"]
+### END
+### KIND grammar
+### NAME complex grammar with tokens
+### SOURCE
+root ::= reasoning+ content tool-call*
+            reasoning ::= <[10]> (!<[11]>)* <[11]>
+            content ::= <[20]> (!<[21]>)* <[21]>
+            tool-call ::= <[12]> name <[13]> args <[14]>
+            name ::= (!<[13]>)+
+            args ::= (!<[14]>)*
+### PASS
+[10, "I am thinking", 11, 20, "hello world!", 21, 12, "search", 13, "query=test", 14]
+[10, "reasoning 1", 11, 10, "reasoning 2", 11, 20, 21, 12, "tool", 13, 14]
+[10, 11, 20, "content", 21]
+[10, "think", 12, " nested", 11, 20, 10, "more content", 21, 12, "fn", 13, "x=1,y=2", 14, 12, "fn2", 13, 14]
+[10, "reasoning", 11, 10, "more", 11, 10, "even more", 11, 20, "text", 21, 12, "a", 13, "b", 14, 12, "c", 13, "d", 14]
+### FAIL
+[20, "content only", 21]
+[10, "no closing reasoning"]
+[10, 11, 20, "no closing content"]
+[10, 11, 20, 21, 12, "incomplete tool"]
+[10, 11, 11, 20, 21]
+### END
+### KIND grammar
+### NAME special characters
+### SOURCE
+root ::= ... "abc" ...
+### PASS
+["abcabcabc"]
+["aaaabcccc"]
+["🔵🟠✅abc❌🟠🔵"]
+### FAIL
+["aaabcccc"]
+["aaaaabcccc"]
+["aaaabccc"]
+["aaaabccccc"]
+["🔵🟠✅❌abc❌✅🟠🔵"]
+["🔵🟠abc🟠🔵"]
+### END
+### KIND grammar
+### NAME * quantifier
+### SOURCE
+root ::= "a"*
+### PASS
+[""]
+["a"]
+["aaaaa"]
+["aaaaaaaaaaaaaaaaaa"]
+["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+### FAIL
+["b"]
+["ab"]
+["aab"]
+["ba"]
+["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"]
+### END
+### KIND grammar
+### NAME + quantifier
+### SOURCE
+root ::= "a"+
+### PASS
+["a"]
+["aaaaa"]
+["aaaaaaaaaaaaaaaaaa"]
+["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+### FAIL
+[""]
+["b"]
+["ab"]
+["aab"]
+["ba"]
+["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"]
+### END
+### KIND grammar
+### NAME ? quantifier
+### SOURCE
+root ::= "a"?
+### PASS
+[""]
+["a"]
+### FAIL
+["b"]
+["ab"]
+["aa"]
+["ba"]
+### END
+### KIND grammar
+### NAME mixed quantifiers
+### SOURCE
+root ::= cons+ vowel* cons? (vowel cons)*
+            vowel ::= [aeiouy]
+            cons ::= [bcdfghjklmnpqrstvwxyz]
+### PASS
+["yes"]
+["no"]
+["noyes"]
+["crwth"]
+["four"]
+["bryyyy"]
+### FAIL
+["yess"]
+["yesno"]
+["forty"]
+["catyyy"]
+### END
+### KIND grammar
+### NAME simple exact repetition
+### SOURCE
+root ::= [ab]{4}
+### PASS
+["aaaa"]
+["bbbb"]
+["abab"]
+### FAIL
+["a"]
+["b"]
+["aaaaa"]
+### END
+### KIND grammar
+### NAME simple min repetition
+### SOURCE
+root ::= [ab]{4,}
+### PASS
+["aaaa"]
+["aaaaab"]
+["bbbb"]
+["ababab"]
+### FAIL
+[""]
+["aba"]
+### END
+### KIND grammar
+### NAME simple max repetition
+### SOURCE
+root ::= [ab]{0,4}
+### PASS
+[""]
+["a"]
+["aa"]
+["aaa"]
+["aaab"]
+### FAIL
+["aaaaa"]
+### END
+### KIND grammar
+### NAME min / max repetition
+### SOURCE
+root ::= ("0x" [A-F0-9]{2} " "?){3,5}
+### PASS
+["0xFF 0x12 0xAB"]
+["0xFF 0x12 0xAB 0x00 0x00"]
+### FAIL
+[""]
+["0xFF"]
+["0xFF 0x12"]
+["0xFF 0x12 0xAB 0x00 0x00 0x00"]
+### END
+### KIND grammar
+### NAME segfault
+### SOURCE
+root ::= ( [x]* )*
+### PASS
+[""]
+["x"]
+["xx"]
+### FAIL
+["y"]
+["yy"]
+### END
+### KIND schema
+### NAME empty schema (object)
+### SOURCE
+{}
+### PASS
+["{}"]
+["{\"foo\": \"bar\"}"]
+### FAIL
+[""]
+["[]"]
+["null"]
+["\"\""]
+["true"]
+### END
+### KIND schema
+### NAME exotic formats (list)
+### SOURCE
+{
+            "items": [
+                { "format": "date" },
+                { "format": "uuid" },
+                { "format": "time" },
+                { "format": "date-time" }
+            ]
+        }
+### PASS
+["[\"2012-04-23\", \"12345678-1234-1234-1234-1234567890ab\", \"18:25:43.511Z\", \"2012-04-23T18:25:43.511Z\"]"]
+### FAIL
+["[\"foo\", \"bar\"]"]
+["[\"12345678-1234-1234-1234-1234567890ab\"]"]
+### END
+### KIND schema
+### NAME string
+### SOURCE
+{
+            "type": "string"
+        }
+### PASS
+["\"foo\""]
+["\"bar\""]
+["\"\""]
+### FAIL
+["{}"]
+["\"foo\": \"bar\""]
+### END
+### KIND schema
+### NAME string w/ min length 1
+### SOURCE
+{
+            "type": "string",
+            "minLength": 1
+        }
+### PASS
+["\"foo\""]
+["\"bar\""]
+### FAIL
+["\"\""]
+["{}"]
+["\"foo\": \"bar\""]
+### END
+### KIND schema
+### NAME string w/ min length 3
+### SOURCE
+{
+                "type": "string",
+                "minLength": 3
+        }
+### PASS
+["\"foo\""]
+["\"bar\""]
+["\"foobar\""]
+### FAIL
+["\"\""]
+["\"f\""]
+["\"fo\""]
+### END
+### KIND schema
+### NAME string w/ max length
+### SOURCE
+{
+            "type": "string",
+            "maxLength": 3
+        }
+### PASS
+["\"foo\""]
+["\"bar\""]
+["\"\""]
+["\"f\""]
+["\"fo\""]
+### FAIL
+["\"foobar\""]
+### END
+### KIND schema
+### NAME string w/ min & max length
+### SOURCE
+{
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4
+        }
+### PASS
+["\"foo\""]
+["\"bar\""]
+["\"f\""]
+["\"barf\""]
+### FAIL
+["\"\""]
+["\"barfo\""]
+["\"foobar\""]
+### END
+### KIND schema
+### NAME boolean
+### SOURCE
+{
+            "type": "boolean"
+        }
+### PASS
+["true"]
+["false"]
+### FAIL
+["\"\""]
+["\"true\""]
+["True"]
+["FALSE"]
+### END
+### KIND schema
+### NAME integer
+### SOURCE
+{
+            "type": "integer"
+        }
+### PASS
+["0"]
+["12345"]
+["1234567890123456"]
+### FAIL
+[""]
+["01"]
+["007"]
+["12345678901234567  "]
+### END
+### KIND schema
+### NAME string const
+### SOURCE
+{
+            "const": "foo"
+        }
+### PASS
+["\"foo\""]
+### FAIL
+["foo"]
+["\"bar\""]
+### END
+### KIND schema
+### NAME non-string const
+### SOURCE
+{
+            "const": true
+        }
+### PASS
+["true"]
+### FAIL
+[""]
+["foo"]
+["\"true\""]
+### END
+### KIND schema
+### NAME non-string const
+### SOURCE
+{
+            "enum": ["red", "amber", "green", null, 42, ["foo"]]
+        }
+### PASS
+["\"red\""]
+["null"]
+["42"]
+["[\"foo\"]"]
+### FAIL
+[""]
+["420"]
+["true"]
+["foo"]
+### END
+### KIND schema
+### NAME simple pattern
+### SOURCE
+{
+            "pattern": "^[a-zA-Z0-9_-]*$"
+        }
+### PASS
+["\"\""]
+["\"He_llo-12\""]
+### FAIL
+["\"!\""]
+["\"Hello World\""]
+### END
+### KIND schema
+### NAME pattern with escapes
+### SOURCE
+{
+            "pattern": "^a\\^\\$\\.\\[\\]\\(\\)\\|\\{\\}\\*\\+\\?b$"
+        }
+### PASS
+["\"a^$.[]()|{}*+?b\""]
+### FAIL
+["\"ab\""]
+### END
+### KIND schema
+### NAME 
+### SOURCE
+{
+                "type": ["array", "null"],
+                "items": { "type": "string" }
+            }
+### PASS
+["null"]
+["[]"]
+["[\"123\"]"]
+["[\"foo\", \"bar\"]"]
+### FAIL
+[""]
+["[123]"]
+["\"foo\""]
+["[\"foo\", 42]"]
+### END
+### KIND schema
+### NAME min+max items
+### SOURCE
+{
+            "items": {
+                "type": ["number", "integer"]
+            },
+            "minItems": 3,
+            "maxItems": 5
+        }
+### PASS
+["[1, 2, 3]"]
+["[1, 2, 3, 4]"]
+["[1, 2, 3, 4, 5]"]
+### FAIL
+["[1, 2]"]
+["[1, 2, 3, 4, 5, 6]"]
+["1"]
+### END
+### KIND schema
+### NAME object properties
+### SOURCE
+{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            }
+        }
+### PASS
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\"}"]
+["{ \"street_name\": \"Pennsylvania\" }"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\" }"]
+["{}"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\": \"Avenue\" }"]
+### FAIL
+["{ \"number\": \"1600\", \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\"}"]
+["{ \"street_name\": \"Pennsylvania\", \"number\": 1600 }"]
+["{ \"number\": \"1600\", \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\"}"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\", \"direction\":\"NW\"}"]
+### END
+### KIND schema
+### NAME additional properties can't override other properties
+### SOURCE
+{
+            "properties": {
+                "a": {"type": "integer"},
+                "b": {"type": "integer"}
+            },
+            "additionalProperties": true
+        }
+### PASS
+["{\"a\": 42}"]
+["{\"c\": \"\"}"]
+["{\"a\": 42, \"c\": \"\"}"]
+["{\"a_\": \"\"}"]
+### FAIL
+[""]
+["{\"a\": \"\"}"]
+["{\"a\": \"\", \"b\": \"\"}"]
+### END
+### KIND schema
+### NAME object properties, additionalProperties: true
+### SOURCE
+{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            },
+            "additionalProperties": true
+        }
+### PASS
+["{}"]
+["{\"number\":1600,\"street_name\":\"Pennsylvania\",\"street_type\":\"Avenue\"}"]
+["{ \"street_name\": \"Pennsylvania\" }"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\" }"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\", \"direction\":\"NW\"}"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\": \"Avenue\" }"]
+### FAIL
+["{ \"number\": \"1600\", \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\"}"]
+["{ \"street_name\": \"Pennsylvania\", \"number\": 1600, \"street_type\":\"Avenue\"}"]
+### END
+### KIND schema
+### NAME required + optional props each in original order
+### SOURCE
+{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            },
+            "additionalProperties": false
+        }
+### PASS
+["{ \"street_name\": \"Pennsylvania\" }"]
+["{ \"number\": 1600, \"street_type\":\"Avenue\"}"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\" }"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\":\"Avenue\"}"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\": \"Avenue\" }"]
+### FAIL
+["{ \"street_type\": \"Avenue\", \"number\": 1600 }"]
+["{ \"number\": 1600, \"street_name\": \"Pennsylvania\", \"street_type\": \"Avenue\", \"direction\": \"NW\" }"]
+### END
+### KIND schema
+### NAME required + optional props each in original order
+### SOURCE
+{
+            "properties": {
+                "b": {"type": "string"},
+                "a": {"type": "string"},
+                "d": {"type": "string"},
+                "c": {"type": "string"}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }
+### PASS
+["{\"b\": \"foo\", \"a\": \"bar\"}"]
+["{\"b\":\"foo\",\"a\":\"bar\",\"d\":\"qux\"}"]
+["{\"b\":\"foo\", \"a\":\"bar\", \"d\":\"qux\", \"c\":\"baz\"}"]
+### FAIL
+["{\"a\": \"foo\", \"b\": \"bar\"}"]
+["{\"b\": \"bar\"}"]
+["{\"a\": \"foo\", \"c\": \"baz\"}"]
+["{\"a\":\"foo\", \"b\":\"bar\", \"c\":\"baz\", \"d\":\"qux\"}"]
+### END
+### KIND schema
+### NAME required props
+### SOURCE
+{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/product.schema.json",
+            "title": "Product",
+            "description": "A product from Acme's catalog",
+            "type": "object",
+            "properties": {
+                "productId": {
+                "description": "The unique identifier for a product",
+                "type": "integer"
+                },
+                "productName": {
+                "description": "Name of the product",
+                "type": "string"
+                },
+                "price": {
+                "description": "The price of the product",
+                "type": "number",
+                "exclusiveMinimum": 0
+                },
+                "tags": {
+                "description": "Tags for the product",
+                "type": "array",
+                "items": {
+                    "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+                },
+                "dimensions": {
+                "type": "object",
+                "properties": {
+                    "length": {
+                    "type": "number"
+                    },
+                    "width": {
+                    "type": "number"
+                    },
+                    "height": {
+                    "type": "number"
+                    }
+                },
+                "required": [ "length", "width", "height" ]
+                }
+            },
+            "required": [ "productId", "productName", "price" ]
+        }
+### PASS
+["{\"productId\": 1, \"productName\": \"A green door\", \"price\": 12.50}"]
+["{\"productId\": 1, \"productName\": \"A green door\", \"price\": 12.50, \"tags\": [\"home\", \"green\"]}"]
+["{\"productId\": 1, \"productName\": \"A green door\", \"price\": 12.50, \"tags\": [\"home\", \"green\"], \"dimensions\": {\"length\": 785, \"width\": 250.5, \"height\": -0.359}}"]
+### FAIL
+["{}"]
+["{\"productName\": \"A green door\", \"price\": 12.50, \"productId\": 1}"]
+["{\"productId\": 1, \"productName\": \"A green door\"}"]
+["{\"productName\": \"A green door\", \"price\": 12.50}"]
+["{\"productId\": 1, \"productName\": \"A green door\", \"price\": 12.50, \"tags\": []}"]
+["{\"productId\": 1, \"productName\": \"A green door\", \"price\": 12.50, \"dimensions\": {\"length\": 785, \"width\": 250.5, \"height\": -0.359}, \"tags\": [\"home\", \"green\"]}"]
+### END

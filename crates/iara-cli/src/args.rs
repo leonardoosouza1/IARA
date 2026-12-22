@@ -17,6 +17,8 @@ pub enum Cli {
     /// `iara finetune`: raw arguments, parsed by the command itself.
     Finetune(Vec<String>),
     Info,
+    /// `iara inspect`: raw arguments.
+    Inspect(Vec<String>),
     Check(CheckArgs),
     Version,
 }
@@ -54,8 +56,20 @@ pub struct ServeArgs {
     pub context: usize,
     /// Keep the KV cache between requests and reuse the common prefix.
     pub prompt_reuse: bool,
+    /// `--slots` server: time the phases of every batched step (wall clock, in `/metrics`).
+    pub phase_timing: bool,
+    /// `--slots` server: answer `/slots` and `/metrics` (`None`: only when listening on this
+    /// machine; they show the length and timing of other clients' requests).
+    pub stats_endpoints: Option<bool>,
+    /// `--slots` server: run each batched step's attention for all rows in one launch per layer.
+    pub multi_attn_rows: bool,
+    /// `--slots` server: batched steps of up to 4 rows run as one single-launch step.
+    pub multi_fused: bool,
     /// File holding the API key clients must send.
     pub api_key_file: Option<String>,
+    /// Parallel slots with continuous batching (quantised engine); `None` keeps the
+    /// one-request-at-a-time server.
+    pub slots: Option<usize>,
 }
 
 /// Benchmark configuration parsed from CLI arguments.
@@ -81,6 +95,16 @@ pub struct BenchArgs {
     pub format: Option<String>,
     /// Folder of earlier results: compare with the newest, then add this one.
     pub save: Option<String>,
+    /// Quantised engine: also measure `decode_batch` with each of these numbers of sequences.
+    pub seqs: Vec<usize>,
+    /// `--seqs`: run each batched step's attention for all rows in one launch per layer.
+    pub multi_attn_rows: bool,
+    /// `--seqs`: batches of up to 4 rows run as one single-launch step.
+    pub multi_fused: bool,
+    /// `--seqs`: batches of fewer rows than this run each row on the single-sequence path.
+    pub multi_single_below: usize,
+    /// `--seqs`: after each timed batch size, time every kernel of a few steps (sync per launch).
+    pub kernel_times: bool,
 }
 
 impl BenchArgs {
@@ -394,6 +418,14 @@ pub struct BrasaGenerateArgs {
     pub sampling: Option<String>,
     /// Stop strings: generation ends before the first one.
     pub stops: Vec<String>,
+    /// Cached step reads fp16 copies of the matrices (`DecodeOptions::half_weights`).
+    pub half_weights: bool,
+    /// Fused cached step: `block` (one launch per block) or `step` (one launch per byte).
+    pub fused: Option<String>,
+    /// The byte is drawn on the device (top-k with temperature) and fed to the next step.
+    pub device_pick: bool,
+    /// Top-k of the device draw (default 40).
+    pub top_k: usize,
 }
 
 /// Arguments for `iara brasa bench`.
@@ -430,6 +462,7 @@ COMMANDS:
     brasa   BRASA byte-level model (train, generate, bench, info)
     finetune  Fine-tune a pretrained Qwen2.5 model (train, eval, merge, sample)
     info    Show GPU device information
+    inspect Show a model file: architecture, tokenizer, chat template, tensors
     check   Verify checkpoint integrity (FNV-1a hash)
     version Print version and build info
 
@@ -481,8 +514,24 @@ OPTIONS:
     --quantize          Same as --format q4_0
     --prompt-reuse      Keep the KV cache between requests and compute only what
                         follows the prefix shared with the previous request
+    --phase-timing      With --slots: time each batched step's phases (wall clock, one
+                        extra sync per step) and report them in /metrics
+    --stats-endpoints <on|off>
+                        With --slots: answer /slots and /metrics (default: on only when
+                        listening on 127.0.0.1; they show other clients' request lengths).
+                        Behind a reverse proxy on this host pass off, and limit clients at
+                        the proxy: every proxied client arrives from loopback
+    --multi-attn-rows   With --slots: the attention of all rows of a batched step in one
+                        launch per layer instead of two launches per row (experimental)
+    --multi-fused       With --slots: batched steps of up to 4 rows as ONE single-launch
+                        step for all rows (experimental)
     --api-key-file <F>  Clients must send this key (Authorization: Bearer); also
-                        read from IARA_API_KEY. Needed for addresses other than 127.0.0.1
+                        read from IARA_API_KEY. Needed for addresses other than 127.0.0.1.
+                        The file must be readable by its owner only (chmod 600)
+    --slots <N>         N parallel requests (1-16) with continuous batching on the
+                        quantised engine, llama.cpp-style server: /v1/chat/completions,
+                        /v1/completions, /v1/models, /health, /tokenize, /detokenize,
+                        /slots, /metrics; grammar, json_schema, logprobs, context shift
     --help              Show this help message
 
 EXAMPLES:
@@ -515,6 +564,15 @@ OPTIONS:
     --save <DIR>        HuggingFace directories: write the result to DIR as JSON and
                         compare it with the newest one there (default: nothing is written)
     --quantize          Same as --format q4_0
+    --seqs <LIST>       Quantised engine: aggregate decode speed of decode_batch with each
+                        number of sequences in LIST (e.g. 1,2,4,8,16), against the
+                        single-sequence path with and without the logits read to the host
+    --multi-attn-rows   With --seqs: the attention of all rows in one launch per layer
+    --multi-fused       With --seqs: batches of up to 4 rows as one single-launch step
+    --kernel-times      With --seqs: then time each kernel of a few batched steps (a sync
+                        after every launch; ranking only, not a profile)
+    --multi-single-below <N>  With --seqs: batches of fewer than N rows run each row on
+                        the single-sequence path (default 0: never)
     --help              Show this help message
 
 EXAMPLES:
@@ -749,6 +807,17 @@ OPTIONS:
                         '{\"top_k\":40,\"min_p\":0.05,\"repeat_penalty\":1.1,\"dry_multiplier\":0.8}'
                         (default: temperature alone, the whole distribution)
     --stop <TEXT>       End before this text (repeatable)
+    --half-weights      Cached step reads fp16 copies of the matrices (sums stay F32): faster,
+                        logits move by about 5e-4 relative, so sampled text can differ
+    --fused <block|step>
+                        Cached step in one launch per block or one launch per byte (same
+                        logits bit for bit; one sequence, one scale, no copier)
+    --device-pick       Draw each byte on the device (top-k with --temperature, --top-k) and
+                        feed it to the next step: no host round-trip per byte; the text is
+                        printed at the end. Not with --sampling. NOTE: its random stream is
+                        not that of the default sampler, so the same --seed gives a DIFFERENT
+                        sampled text than without --device-pick (greedy text is the same)
+    --top-k <N>         Top-k of --device-pick (default: 40)
     --help              Show this help message
 
 EXAMPLES:
@@ -814,6 +883,13 @@ pub fn parse() -> Cli {
         "brasa" => parse_brasa(&args[2..]),
         "finetune" => Cli::Finetune(args[2..].to_vec()),
         "info" => parse_info(&args[2..]),
+        "inspect" => {
+            if args.len() < 3 || has_help(&args[2..]) {
+                println!("iara inspect <model.gguf | model dir> [--tensors]\n\nPrint architecture, tokenizer, chat template, metadata and tensor types without loading weights.");
+                process::exit(0);
+            }
+            Cli::Inspect(args[2..].to_vec())
+        }
         "check" => parse_check(&args[2..]),
         "version" | "--version" | "-V" => parse_version(&args[2..]),
         other => {
@@ -902,11 +978,24 @@ fn parse_serve(args: &[String]) -> Cli {
     let mut format = None;
     let mut context = iara_serve::model_server::DEFAULT_CONTEXT;
     let mut prompt_reuse = false;
+    let mut multi_attn_rows = false;
+    let mut multi_fused = false;
+    let mut phase_timing = false;
+    let mut stats_endpoints = None;
     let mut api_key_file = None;
+    let mut slots = None;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--slots" => {
+                let n = parse_positive_usize(&take_val::<String>(args, &mut i, "--slots"), "--slots");
+                if n > 16 {
+                    eprintln!("error: --slots must be 1 to 16");
+                    process::exit(1);
+                }
+                slots = Some(n);
+            }
             "--port" => {
                 i += 1;
                 if i >= args.len() {
@@ -942,6 +1031,17 @@ fn parse_serve(args: &[String]) -> Cli {
                 quantize = true;
             }
             "--prompt-reuse" => prompt_reuse = true,
+            "--phase-timing" => phase_timing = true,
+            "--stats-endpoints" => stats_endpoints = match take_val::<String>(args, &mut i, "--stats-endpoints").as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                v => {
+                    eprintln!("error: --stats-endpoints takes on or off, not '{v}'");
+                    std::process::exit(2);
+                }
+            },
+            "--multi-attn-rows" => multi_attn_rows = true,
+            "--multi-fused" => multi_fused = true,
             "--api-key-file" => api_key_file = Some(take_val(args, &mut i, "--api-key-file")),
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option '{arg}' for serve");
@@ -967,7 +1067,7 @@ fn parse_serve(args: &[String]) -> Cli {
         process::exit(1);
     };
 
-    Cli::Serve(ServeArgs { model_path, port, host, quantize, format, context, prompt_reuse, api_key_file })
+    Cli::Serve(ServeArgs { model_path, port, host, quantize, format, context, prompt_reuse, phase_timing, stats_endpoints, multi_attn_rows, multi_fused, api_key_file, slots })
 }
 
 fn parse_bench(args: &[String]) -> Cli {
@@ -986,11 +1086,31 @@ fn parse_bench(args: &[String]) -> Cli {
     let mut quantize = false;
     let mut format = None;
     let mut save = None;
+    let mut seqs = Vec::new();
+    let mut multi_attn_rows = false;
+    let mut multi_fused = false;
+    let mut multi_single_below = 0;
+    let mut kernel_times = false;
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
             "--save" => save = Some(take_val(args, &mut i, "--save")),
+            "--multi-attn-rows" => multi_attn_rows = true,
+            "--multi-fused" => multi_fused = true,
+            "--kernel-times" => kernel_times = true,
+            "--multi-single-below" => {
+                let v: String = take_val(args, &mut i, "--multi-single-below");
+                multi_single_below = parse_positive_usize(v.trim(), "--multi-single-below");
+            }
+            "--seqs" => {
+                let v: String = take_val(args, &mut i, "--seqs");
+                seqs = v.split(',').map(|s| parse_positive_usize(s.trim(), "--seqs")).collect();
+                if seqs.iter().any(|&n| n > 16) {
+                    eprintln!("error: --seqs takes 1 to 16 sequences per batch");
+                    process::exit(1);
+                }
+            }
             "--format" => {
                 i += 1;
                 if i >= args.len() || !matches!(args[i].as_str(), "bf16" | "q8_0" | "q4_0" | "q5_0" | "q5_k") {
@@ -1085,6 +1205,11 @@ fn parse_bench(args: &[String]) -> Cli {
         quantize,
         format,
         save,
+        seqs,
+        multi_attn_rows,
+        multi_fused,
+        multi_single_below,
+        kernel_times,
     })
 }
 
@@ -1539,11 +1664,16 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
     let mut seed: u64 = 1;
     let (mut liquid_layers, mut liquid_frozen) = (0, false);
     let (mut sampling, mut stops) = (None, Vec::new());
+    let (mut half_weights, mut fused, mut device_pick, mut top_k) = (false, None, false, 40usize);
     let mut i = 0;
 
     while i < args.len() {
         match args[i].as_str() {
             "--sampling" => sampling = Some(take_val::<String>(args, &mut i, "--sampling")),
+            "--half-weights" => half_weights = true,
+            "--fused" => fused = Some(take_val::<String>(args, &mut i, "--fused")),
+            "--device-pick" => device_pick = true,
+            "--top-k" => top_k = take_val(args, &mut i, "--top-k"),
             "--stop" => stops.push(take_val::<String>(args, &mut i, "--stop")),
             "--checkpoint" => {
                 i += 1;
@@ -1623,6 +1753,7 @@ fn parse_brasa_generate(args: &[String]) -> Cli {
 
     Cli::Brasa(BrasaArgs::Generate(BrasaGenerateArgs {
         checkpoint, preset, config, liquid_layers, liquid_frozen, prompt, max_bytes, temperature, seed, sampling, stops,
+        half_weights, fused, device_pick, top_k,
     }))
 }
 
@@ -1881,6 +2012,24 @@ mod tests {
 #[cfg(test)]
 mod serve_tests {
     use super::*;
+
+    /// `brasa generate` parses the cached-step flags; they are off without them.
+    #[test]
+    fn brasa_generate_parses_the_step_flags() {
+        let args = |extra: &[&str]| -> Vec<String> {
+            ["--checkpoint", "w.safetensors", "--preset", "tiny"].iter().chain(extra).map(|s| s.to_string()).collect()
+        };
+        match parse_brasa_generate(&args(&[])) {
+            Cli::Brasa(BrasaArgs::Generate(a)) => assert!(!a.half_weights && a.fused.is_none() && !a.device_pick && a.top_k == 40),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_brasa_generate(&args(&["--half-weights", "--fused", "step", "--device-pick", "--top-k", "7"])) {
+            Cli::Brasa(BrasaArgs::Generate(a)) => {
+                assert!(a.half_weights && a.fused.as_deref() == Some("step") && a.device_pick && a.top_k == 7)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     /// Prompt reuse is opt-in: by default no slot state is kept for a later
     /// request (from a review: reuse tells one client what another one asked).

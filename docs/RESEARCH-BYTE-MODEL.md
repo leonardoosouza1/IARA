@@ -350,7 +350,7 @@ Same text corpus works for BRASA as for any byte model — it reads raw UTF-8.
 | Web crawl (OSCAR PT, mC4 PT) | 50-200 GB | Needs download approval |
 
 For 40M experiments: wiki_pt is enough.
-For 1B+ training: need more data (Leonardo's approval required).
+For 1B+ training: more data is needed (not collected yet).
 
 ---
 
